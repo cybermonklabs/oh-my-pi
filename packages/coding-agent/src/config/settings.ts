@@ -5104,7 +5104,7 @@ export const settings = new Proxy({} as Settings, {
 	},
 });
 
-setDaemonSettingsLoader(() => Settings.loadReadOnly());
+setDaemonSettingsLoader(configFiles => Settings.loadReadOnly({ configFiles: [...configFiles] }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Helpers

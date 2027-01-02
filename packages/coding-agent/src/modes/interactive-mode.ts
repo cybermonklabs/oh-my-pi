@@ -59,6 +59,7 @@ import {
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
+import { restartEnvironment } from "../daemon/paths";
 import type {
 	AutocompleteProviderFactory,
 	ContextUsage,
@@ -7134,11 +7135,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (process.platform !== "win32") {
 			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
+				const env = restartEnvironment(process.env);
 				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
 				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 				execReplace(cmd[0], cmd, env, []); // never returns on success
@@ -7151,7 +7148,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
+				env: { ...restartEnvironment(process.env), ...(resumeToken ? { [OSC_7577_TOKEN_ENV]: resumeToken } : {}) },
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

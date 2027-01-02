@@ -95,7 +95,7 @@ Common environment fallbacks:
 - `MNEMOPI_EMBEDDING_INPUT_TYPE=1`: send `input_type` (`query` for recall queries, `passage` for stored memories) with embedding API requests, as NVIDIA NIM asymmetric embedders require. Runtime option: `embeddings.inputType`.
 - `MNEMOPI_LLM_ENABLED=1`, `MNEMOPI_LLM_BASE_URL`, `MNEMOPI_LLM_API_KEY`, `MNEMOPI_LLM_MODEL`: OpenAI-compatible LLM endpoint.
 
-`embeddings.onRequestFailed` receives every failed embedding API request (`baseUrl`, `model`, `status`, provider `message`); the embedding call itself still returns null and recall falls back to keywords.
+`embeddings.onRequestFailed` receives every failed embedding API request (`baseUrl`, `model`, `status`, provider `message`) and every local embedding model that fails to load (`baseUrl` is `local`, `message` is the load error); the embedding call itself still returns null and recall falls back to keywords.
 
 Local embeddings use the `fastembed` npm package. Its default `BGESmallENV15` model is 384-dimensional and uses the package's CLS pooling plus vector normalization path. Local GGUF LLMs are not available in this package.
 

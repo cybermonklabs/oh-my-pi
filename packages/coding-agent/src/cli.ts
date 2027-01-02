@@ -68,6 +68,7 @@ import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { storeFault } from "./session/sql-store-fault";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as SessionLeaseClient from "./session/lease-client";
+import type * as DaemonOff from "./daemon/off";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureHibernationWake } from "./utils/hibernation-wake";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
@@ -161,6 +162,17 @@ async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
 		process.stdout.write(`\n${extra}\n`);
 	}
 }
+/**
+ * Decide `daemon.enabled` for a subcommand once its module has loaded, before it runs, from the
+ * config and its `--config` overlays, so every daemon check in the command (synchronous ones
+ * included) agrees. `launch` applies the setting from the session's own settings instead.
+ */
+async function decideDaemonBeforeCommand(command: string, args: readonly string[]): Promise<void> {
+	if (command === "launch") return;
+	const { daemonTurnedOff }: typeof DaemonOff = require("./daemon/off");
+	await daemonTurnedOff(undefined, scanPrepaintArgv(args).overlays);
+}
+
 /**
  * Smoke-test entry. Exercises bundled workers and serves the stats dashboard once.
  *
@@ -718,7 +730,14 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 		runningCommand = resolved.argv[0];
-		await run({ bin: APP_NAME, version: BUILD_VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
+		await run({
+			bin: APP_NAME,
+			version: BUILD_VERSION,
+			argv: resolved.argv,
+			commands,
+			metadataHelp: showHelp,
+			beforeRun: decideDaemonBeforeCommand,
+		});
 	} finally {
 		stopStartupComposer?.();
 	}

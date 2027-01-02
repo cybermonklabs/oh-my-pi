@@ -42,6 +42,7 @@ import {
 import {
 	compareDaemonBuilds,
 	DAEMON_DIR_ENV,
+	DAEMON_ENABLED_ENV,
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_TCP_ENV,
 	DAEMON_WORKER_ARG,
@@ -237,7 +238,10 @@ function dial(): Promise<IpcConnection> {
  * fallback pins a cwd, because its entry path is relative to it. For the same
  * reason it starts without the launch project's dotenv values, which every unit
  * it spawns would otherwise inherit for the daemon's whole life (issue #22264),
- * and without the tag of a bash call it was started from.
+ * and without the tag of a bash call it was started from. It starts with
+ * `OMP_DAEMON=on`: this process decided the daemon is on, and the new daemon
+ * does not decide again from a config that this process read differently
+ * (a `--config` overlay, or a setting saved after this process started).
  *
  * It also leaves this process's tree, so a host that kills this session's
  * descendants does not take down the daemon every other session shares:
@@ -254,7 +258,7 @@ function spawnDaemon(): number {
 	return spawnBreakaway({
 		application,
 		args,
-		env: withoutBashSession(filterChildShellEnv(Bun.env, getDotenvProjectDir())),
+		env: { ...withoutBashSession(filterChildShellEnv(Bun.env, getDotenvProjectDir())), [DAEMON_ENABLED_ENV]: "on" },
 		cwd: spawn.cwd ?? daemonDir(),
 	});
 }

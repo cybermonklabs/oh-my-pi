@@ -68,7 +68,7 @@ let providerOverride: EmbeddingProvider | null = null;
 // in one process configured with different local models must each load their own
 // encoder instead of reusing whichever model happened to initialize first. A failed
 // init evicts only that model's entry so other models' encoders stay warm.
-const localModelPromises = new Map<string, Promise<LocalEmbeddingModel>>();
+const localModelPromises = new Map<string, Promise<LocalEmbeddingModel | null>>();
 const readyLocalModels = new Set<string>();
 let localModelInitializer: LocalModelInitializer = defaultLocalModelInitializer;
 let apiCallCount = 0;
@@ -414,24 +414,27 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 
 	const cacheDir = getFastembedCacheDir();
 	mkdirSync(cacheDir, { recursive: true });
-	const loading = localModelInitializer({
+	const loading: Promise<LocalEmbeddingModel | null> = localModelInitializer({
 		model: modelName,
 		cacheDir,
 		showDownloadProgress: false,
-	});
+	}).then(
+		model => {
+			if (localModelPromises.get(modelName) === loading) readyLocalModels.add(modelName);
+			return model;
+		},
+		(error: unknown) => {
+			logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: local embedding model failed to load", {
+				model: modelName,
+				error: String(error),
+			});
+			if (localModelPromises.get(modelName) === loading) localModelPromises.delete(modelName);
+			reportRequestFailure("local", undefined, error instanceof Error ? error.message : String(error));
+			return null;
+		},
+	);
 	localModelPromises.set(modelName, loading);
-	try {
-		const model = await loading;
-		if (localModelPromises.get(modelName) === loading) readyLocalModels.add(modelName);
-		return model;
-	} catch (error) {
-		logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: local embedding model failed to load", {
-			model: modelName,
-			error: String(error),
-		});
-		if (localModelPromises.get(modelName) === loading) localModelPromises.delete(modelName);
-		return null;
-	}
+	return loading;
 }
 
 const DEFAULT_LOCAL_EMBEDDING_BATCH_SIZE = 8;

@@ -398,4 +398,67 @@ describe("omp commands with daemon.enabled false in config.yml only", () => {
 			server.stop(true);
 		}
 	}, 60_000);
+
+	test("omp gc --archive archives an old transcript without dialing the daemon", async () => {
+		using temp = TempDir.createSync("omp-daemon-off-gc-");
+		const { server } = scriptedProvider([]);
+		const sentinel = daemonSentinel(temp.join("daemon"));
+		const id = Bun.randomUUIDv7();
+		const journal = temp.join("home", ".omp", "agent", "sessions", "project", `${id}.jsonl`);
+		const old = new Date(Date.now() - 90 * 86_400_000);
+		const records = [
+			{ type: "session", version: 3, id, timestamp: old.toISOString(), cwd: temp.path() },
+			{ type: "message", message: { role: "assistant", content: [] } },
+		];
+		await Bun.write(journal, records.map(record => `${JSON.stringify(record)}\n`).join(""));
+		fs.utimesSync(journal, old, old);
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				off: "config",
+				argv: [
+					"gc",
+					"--archive",
+					"--apply",
+					"--cold-archive-after-days",
+					"1",
+					"--retain-newest-global",
+					"0",
+					"--retain-newest-per-cwd",
+					"0",
+					"--json",
+				],
+			});
+			expect(result.exitCode, result.stderr).toBe(0);
+			expect(JSON.parse(result.stdout)).toMatchObject({ archive: { archived: 1 } });
+			expect(fs.existsSync(journal)).toBe(false);
+			sentinel.expectUntouched();
+		} finally {
+			sentinel.stop();
+			server.stop(true);
+		}
+	}, 60_000);
+});
+
+describe("omp with daemon.enabled false in config.yml and a --config overlay that turns it on", () => {
+	test("the run starts one daemon that serves it and leaves no launch claim", async () => {
+		using temp = TempDir.createSync("omp-daemon-overlay-on-");
+		const { server, requests } = scriptedProvider([]);
+		const overlay = temp.join("enable.yml");
+		await Bun.write(overlay, JSON.stringify({ daemon: { enabled: true } }));
+		try {
+			const result = await runCli(temp, {
+				baseUrl: server.url,
+				off: "config",
+				args: ["--config", overlay, "-p", "go"],
+			});
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: "done\n" });
+			expect(requests).toHaveLength(1);
+			const daemons = processesOf(result.daemonDir).filter(({ cmdline }) => cmdline.includes("__omp_worker_daemon"));
+			expect(daemons).toHaveLength(1);
+			expect(fs.existsSync(path.join(result.daemonDir, "launch.claim"))).toBe(false);
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
 });

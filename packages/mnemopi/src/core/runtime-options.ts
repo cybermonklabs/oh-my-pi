@@ -49,7 +49,10 @@ export interface MnemopiDispatchOptions {
 	readonly dispatchHeld?: () => boolean;
 }
 
-/** A remote embedding request that produced no vectors; the embedding call returns null. */
+/**
+ * A remote embedding request that produced no vectors, or a local embedding model that failed to
+ * load (`baseUrl` is then `local`); the embedding call returns null.
+ */
 export interface EmbeddingRequestFailure {
 	baseUrl: string;
 	model: string;
@@ -91,7 +94,10 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	 * requests without it.
 	 */
 	inputType?: boolean;
-	/** Called for every failed embedding API request, so a host can surface it; exceptions are ignored. */
+	/**
+	 * Called for every failed embedding API request and every local embedding model that fails to
+	 * load, so a host can surface it; exceptions are ignored.
+	 */
 	onRequestFailed?: (failure: EmbeddingRequestFailure) => void;
 }
 

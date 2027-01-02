@@ -19,6 +19,8 @@ const DAEMON_OFF_HOW = `daemon.enabled is false or ${DAEMON_ENABLED_ENV}=off`;
 
 /** `daemon.enabled` as this process first applied it; undefined until then. */
 let appliedEnabled: boolean | undefined;
+/** Whether this process set `OMP_DAEMON=off` from `daemon.enabled: false`, not the user. */
+let exportedOff = false;
 
 /**
  * Apply the `daemon.enabled` setting to this process, once: the first value applied holds until
@@ -29,7 +31,24 @@ let appliedEnabled: boolean | undefined;
 export function setDaemonEnabled(enabled: boolean): void {
 	if (appliedEnabled !== undefined) return;
 	appliedEnabled = enabled;
-	if (!enabled && !process.env[DAEMON_ENABLED_ENV]) process.env[DAEMON_ENABLED_ENV] = "off";
+	if (enabled || process.env[DAEMON_ENABLED_ENV]) return;
+	process.env[DAEMON_ENABLED_ENV] = "off";
+	exportedOff = true;
+}
+
+/**
+ * The environment for the omp that replaces this one (`/restart`): `env` without the
+ * `OMP_DAEMON=off` this process set from its config, so the new omp reads `daemon.enabled` again.
+ * An `OMP_DAEMON` the user set stays.
+ */
+export function restartEnvironment(env: Record<string, string | undefined>): Record<string, string> {
+	const result: Record<string, string> = {};
+	for (const key in env) {
+		const value = env[key];
+		if (value !== undefined) result[key] = value;
+	}
+	if (exportedOff && result[DAEMON_ENABLED_ENV] === "off") delete result[DAEMON_ENABLED_ENV];
+	return result;
 }
 
 /** Whether this process already applied `daemon.enabled` ({@link setDaemonEnabled}). */
