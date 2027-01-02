@@ -2620,7 +2620,7 @@ fn zsh_prefix_check(
 			k.diag(cx, vp, line, Diag::Usage { msg: "redirection with no command".into() });
 			Err(Some(Flow::Discard(1)))
 		},
-		PrefixEnd::Empty { command: true, .. } if !redirs => {
+		PrefixEnd::Empty { command: true, .. } if false && !redirs => {
 			exec::zsh_stage_ran_nothing(vp);
 			let s = st(vp);
 			s.status = 0;
