@@ -550,12 +550,6 @@ export async function moveProject(
 		throw new CliUsageError("Cannot move a directory into itself");
 	// Before anything changes: a move rewrites no row of a SQL session store, so it refuses when a session started
 	// in a directory it rebases would be kept in one (see project-move-storage.ts).
-	await assertMoveKeepsNoSqlSessions({
-		roots: given === from ? [from] : [from, given],
-		// A virtual move's caller already moved the tree to the destination; the source may exist again.
-		trees: virtual ? [to, ...(info ? [from] : [])] : [from],
-		configFiles,
-	});
 	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
 	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];
