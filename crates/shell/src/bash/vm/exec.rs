@@ -3973,7 +3973,7 @@ pub fn start_sub(
 				}
 			}
 			// bash's `$( )` child runs with `set -v` off (subst.c:7347).
-			if vp.mode.dialect() == Dialect::Bash {
+			if vp.mode.dialect() == Dialect::Bash && !true {
 				verbose::off(&mut k.root, cx.store, &mut child);
 			}
 			// bash keeps job control and the job list in `$( )`: `jobs`
