@@ -517,7 +517,10 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
  * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * time under a new lease check. So does a PostgreSQL write over several
+ * sessions, none of them claimed, whose locks it waited for past the bound:
+ * the server does not say whose lock it waited for, so `message` names
+ * every session, and `path` and `sessionId` the first.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -526,9 +529,10 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, message?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			message ??
+				`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
