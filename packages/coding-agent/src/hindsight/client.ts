@@ -11,6 +11,7 @@
 import { agentPauseGate, type DispatchHold } from "@oh-my-pi/pi-agent-core";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { USER_AGENT, truncate, tryParseJson } from "@oh-my-pi/pi-utils";
+import { endpointUrl } from "../utils/endpoint-url";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import type { HindsightConfig } from "./config";
 
@@ -353,13 +354,15 @@ export class HindsightApi implements HindsightClientApi {
 	readonly #hold: DispatchHold;
 
 	constructor(options: HindsightApiOptions) {
-		this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+		this.#baseUrl = endpointUrl(options.baseUrl);
 		this.#headers = {
 			"User-Agent": options.userAgent ?? DEFAULT_USER_AGENT,
 			"Content-Type": "application/json",
 		};
-		if (options.apiKey) {
-			this.#headers.Authorization = `Bearer ${options.apiKey}`;
+		// Spaces around a token are never part of it; `fetch` would drop only the trailing ones from the header.
+		const apiKey = options.apiKey?.trim();
+		if (apiKey) {
+			this.#headers.Authorization = `Bearer ${apiKey}`;
 		}
 		const timeouts = options.timeouts;
 		this.#requestTimeoutMs = timeouts?.request ?? DEFAULT_REQUEST_TIMEOUT_MS;

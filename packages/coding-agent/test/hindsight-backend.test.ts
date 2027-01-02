@@ -13,6 +13,8 @@ import {
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightScoping } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import {
+	cfgHindsightApiToken,
+	cfgHindsightApiUrl,
 	cfgHindsightBankId,
 	cfgHindsightBankIdPrefix,
 	cfgHindsightBankMission,
@@ -404,6 +406,64 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 			}
 		},
 	);
+
+	it.each([
+		{
+			name: "capitals and a trailing slash",
+			key: "hindsight.apiUrl",
+			from: "http://localhost:8888",
+			to: "HTTP://LocalHost:8888/",
+		},
+		{
+			name: "the default port",
+			key: "hindsight.apiUrl",
+			from: "https://h.example/api",
+			to: "https://h.example:443/api/",
+		},
+		{ name: "spaces around the token", key: "hindsight.apiToken", from: "secret", to: " secret " },
+		{
+			name: "another server",
+			key: "hindsight.apiUrl",
+			from: "http://localhost:8888",
+			to: "http://localhost:9999",
+			rebuilds: true,
+		},
+		{ name: "another token", key: "hindsight.apiToken", from: "secret", to: "other", rebuilds: true },
+	] as const)(
+		"keeps the primary state for a respelled server or token, and rebuilds for another: $name",
+		async ({ key, from, to, ...row }) => {
+			const setting = key === "hindsight.apiUrl" ? cfgHindsightApiUrl : cfgHindsightApiToken;
+			// Without `hsSettings`' `hindsight.apiUrl` override, which a live `set` of the URL cannot change.
+			const settings = Settings.isolated({ "memory.backend": "hindsight" });
+			setting.set(settings, from);
+			const session = await startSession(settings, { sessionId: "s-respelled" });
+			const initial = state(session);
+
+			setting.set(settings, to);
+			await hindsightBackend.applySettings!(session as never, [key]);
+
+			if ("rebuilds" in row) expect(state(session)).not.toBe(initial);
+			else {
+				expect(state(session)).toBe(initial);
+				expect(session.proposeHeadRefresh).not.toHaveBeenCalled();
+			}
+		},
+	);
+
+	it("keeps the bank confirmations when a respelled server comes with another change", async () => {
+		const settings = Settings.isolated({ "memory.backend": "hindsight" });
+		cfgHindsightApiUrl.set(settings, "http://localhost:8888");
+		cfgHindsightRecallBudget.set(settings, "low");
+		const session = await startSession(settings, { sessionId: "s-respelled-banks" });
+		const initial = state(session);
+
+		cfgHindsightApiUrl.set(settings, "http://LOCALHOST:8888/");
+		cfgHindsightRecallBudget.set(settings, "high");
+		await hindsightBackend.applySettings!(session as never, ["hindsight.apiUrl", "hindsight.recallBudget"]);
+
+		expect(state(session)).not.toBe(initial);
+		expect(state(session).banksSet).toBe(initial.banksSet);
+	});
 
 	it("applies a mid-session recall budget change to the next recall", async () => {
 		const recallSpy = stubRecall();
