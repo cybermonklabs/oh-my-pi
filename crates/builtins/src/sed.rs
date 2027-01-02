@@ -8548,12 +8548,12 @@ impl NamedWriter {
 			_ => {
 				let resolved = paths.resolve(&path);
 				let block = block_before_open(paths.fs(), &resolved);
-				crate::held::check_limit(held.saturating_add(block), limit)
-					.map_err(|e| cannot_open(&e))?;
 				let file = paths
 					.fs()
 					.open_with(resolved, OpenOptions::new().create(true).write(true).truncate(true))
 					.map_err(|e| cannot_open(&strip_errno(&e)))?;
+				crate::held::check_limit(held.saturating_add(block), limit)
+					.map_err(|e| cannot_open(&e))?;
 				let mut writer = BlockWriter::new(file, block);
 				writer.buffer.reserve_exact(block);
 				let opened = writer.buffer.capacity();
