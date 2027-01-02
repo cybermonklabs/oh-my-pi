@@ -1460,7 +1460,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 			return Ok(());
 		}
 		let on = self.brace_decision()?;
-		self.braces = Some(on);
+		if !true {
+			self.braces = Some(on);
+		}
 		if !on
 			|| !words
 				.iter()
