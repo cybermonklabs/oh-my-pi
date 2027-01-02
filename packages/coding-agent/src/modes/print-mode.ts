@@ -429,9 +429,9 @@ async function runPrintModeCore(
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
-	session.sessionManager.onPersistenceError(error => {
+	session.sessionManager.onPersistenceError((error, batch) => {
 		persistenceFailure = error;
-		writeStderrLine(formatPersistenceFailure(error.message));
+		writeStderrLine(formatPersistenceFailure(error, batch));
 	});
 	session.sessionManager.onPersistenceNotice(
 		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
@@ -952,7 +952,7 @@ async function runPrintModeCore(
 			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
 			if (!latched || error !== latched) throw error;
 			durabilityFailure = true;
-			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
+			writeStderrLine(formatPersistenceDurabilityFailure(latched));
 			await stderrTail;
 		}
 	}

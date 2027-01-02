@@ -19,7 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL, transcript } from "./sql-session-lease-fixture";
 import { TestClient, type TransactionRecord } from "./sql-transaction-recorder";
 
 const MiB = 1024 * 1024;
@@ -71,55 +71,76 @@ function holdNextPartWrite(db: LeaseDb, client: TestClient): { reached: Promise<
 
 /**
  * `client` counting the store's transactions open at once: `BEGIN`/`START TRANSACTION` to `COMMIT`/`ROLLBACK` on a
- * reserved connection or on SQLite's one connection, and each `transaction()`.
+ * reserved connection or on SQLite's one connection, and each `transaction()`. Each connection is open or not, so a
+ * transaction ends once: at a `COMMIT` or `ROLLBACK` that succeeds, or when the store releases or closes the
+ * connection (a failed `COMMIT` and the `ROLLBACK` after it end one transaction). One query can be a whole transaction:
+ * a PostgreSQL heartbeat sends its opening, its work and `COMMIT` as one. A statement can end with a comment: a MySQL
+ * or MariaDB claim attempt adds its token to each statement it sends, its `COMMIT` too.
  */
 function countingOpen(client: SqlSessionStorageClient, count: { open: number; most: number }): SqlSessionStorageClient {
-	const opened = (query: string): void => {
-		if (!/^\s*(?:BEGIN|START\s+TRANSACTION)\b/i.test(query)) return;
+	const open = new Set<object>();
+	const begun = (connection: object): void => {
+		if (open.has(connection)) return;
+		open.add(connection);
 		count.open++;
 		count.most = Math.max(count.most, count.open);
 	};
-	const ended = (query: string): void => {
-		if (query === "COMMIT" || query === "ROLLBACK") count.open--;
+	const ended = (connection: object): void => {
+		if (open.delete(connection)) count.open--;
 	};
 	const unsafe =
 		(executor: Pick<SqlSessionStorageClient, "unsafe">): SqlSessionStorageClient["unsafe"] =>
 		async (query, values) => {
-			opened(query);
-			try {
-				return await executor.unsafe(query, values);
-			} finally {
-				ended(query);
-			}
+			const statement = query.replace(/\s*\/\*.*?\*\/\s*$/s, "").trim();
+			if (/^(?:BEGIN|START\s+TRANSACTION)\b/i.test(statement)) begun(executor);
+			const result = await executor.unsafe(query, values);
+			if (/(?:^|;)\s*(?:COMMIT|ROLLBACK)\s*;?$/i.test(statement)) ended(executor);
+			return result;
 		};
 	return {
 		options: client.options,
 		unsafe: unsafe(client),
 		transaction: async callback => {
-			opened("BEGIN");
+			const transaction = {};
+			begun(transaction);
 			try {
 				return await client.transaction(callback);
 			} finally {
-				ended("COMMIT");
+				ended(transaction);
 			}
 		},
 		reserve: client.reserve
 			? async () => {
 					const connection = await client.reserve!();
-					return { ...connection, unsafe: unsafe(connection) };
+					return {
+						...connection,
+						unsafe: unsafe(connection),
+						release: () => {
+							ended(connection);
+							return connection.release();
+						},
+						close: () => {
+							ended(connection);
+							return connection.close();
+						},
+					};
 				}
 			: undefined,
 		end: () => client.end?.() ?? Promise.resolve(),
 	};
 }
 
-/** A claimed session through `client`, with its header written. */
+/**
+ * A claimed session through `client`, with its header written. With `count`, the store runs no heartbeat while the
+ * row runs (`STILL`), so the transactions counted are the row's own.
+ */
 async function openSession(
 	db: LeaseDb,
 	client: TestClient,
 	count?: { open: number; most: number },
 ): Promise<{ storage: SqlSessionStorage; file: string; header: string; release: () => void }> {
 	const storage = await db.open({
+		...(count ? { lease: STILL } : {}),
 		wrap: inner => (count ? countingOpen(client.wrap(inner), count) : client.wrap(inner)),
 	});
 	const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-23T00-00-00-000Z_${ID}.jsonl`);
@@ -224,6 +245,33 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						sha256: sha256(body),
 					});
 					expect(storage.statSync(file).size).toBe(Buffer.byteLength(body));
+				} finally {
+					release();
+				}
+			},
+			TIMEOUT,
+		);
+
+		it(
+			"records the store's fenced append as one committed transaction, whatever statement opens it",
+			async () => {
+				// Every row here counts the transactions the recorder saw. A recorder that misses the opening the store
+				// sends records no transaction for that write: a fenced write on MySQL opens its reserved connection
+				// with START TRANSACTION, not BEGIN, and a row that counts commits would then see none.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const client = new TestClient();
+				const { storage, file, release } = await openSession(db, client);
+				try {
+					const mark = client.transactions.length;
+					const writer = storage.openWriter(file);
+					await writer.append(message("recorded", "one line"));
+					await writer.close();
+					expect(
+						client.transactions
+							.slice(mark)
+							.filter(record => writesParts(db, record))
+							.map(record => ({ committed: record.committed, carried: carried(record, ["recorded"]) })),
+					).toEqual([{ committed: true, carried: ["recorded"] }]);
 				} finally {
 					release();
 				}
