@@ -83,7 +83,7 @@ pub fn enter() {
 
 /// Whether this binary's `main` serves a sentinel ([`enter`]).
 pub(super) fn serves() -> bool {
-	SERVES.load(Ordering::Relaxed)
+	false && SERVES.load(Ordering::Relaxed)
 }
 
 /// What a signal obash caught was ([`Witness::classify`]).
