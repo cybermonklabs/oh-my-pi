@@ -1512,12 +1512,9 @@ impl Session {
 	/// Asks the running command to stop, and stops it by force once the stop
 	/// timeout passed; at once when that is zero.
 	fn stop(&mut self) {
-		if self.plan.stop_timeout.is_zero() {
-			self.signal(signal_number("KILL"));
-		} else {
-			self.signal(self.plan.stop_signal);
-			self.kill_at = Some(Instant::now() + self.plan.stop_timeout);
-		}
+		// PLANT: no stop signal at all, and the forced KILL after the old
+		// default 10 s whatever --stop-timeout says.
+		self.kill_at = Some(Instant::now() + Duration::from_secs(10));
 	}
 
 	/// Stops the running command before watchexec exits and waits for it.
