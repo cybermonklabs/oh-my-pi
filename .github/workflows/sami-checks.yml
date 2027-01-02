@@ -87,14 +87,16 @@
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     omp-shell, omp-vcs, omp-vfs, omp-xfs, omp-builtins and omp-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
-#     crate fails only on findings beyond .github/sami-checks/clippy-baseline.txt, the findings the
-#     release already has (the cut's rule, at no second build); its header says how to regenerate
+#     crate fails only on findings beyond the tree's .github/sami-checks/clippy-baseline.txt, the
+#     findings the release already has (the cut's rule, at no second build; the gate's baseline for a
+#     tree without one); its header says how to regenerate
 #     it. It lints Linux code only; code built only for macOS is compiled, not linted, in the macOS
 #     row. cargo builds no unit whose dependency did not compile, so each unit of a
 #     crate (its lib, bins and tests, from cargo metadata) that the log shows was not linted reads
 #     UNKNOWN, named; a finding the crate's run did read still fails it.
 #   - rustfmt: cargo fmt --all --check -v in each cargo workspace the gate builds, the root one and
-#     each one .github/sami/rust-test-cargo-workspaces.txt lists (sdk/rust/omp-rpc), one unit per
+#     each one the tree's .github/sami/rust-test-cargo-workspaces.txt lists (sdk/rust/omp-rpc; the
+#     gate's list for a tree without one), one unit per
 #     workspace, each place rustfmt would change named by path and line (.github/sami-checks/
 #     rustfmt.sh). rustfmt reads the rustfmt.toml nearest each file, so those workspaces take the
 #     root's, as a developer's cargo fmt there does. A place on lines the fork left as they are,
@@ -168,7 +170,10 @@
 # next cut's summary compares with), sc-res-<job> (each unit's result and log), sc-build, and the
 # platform checks' own (pc-report, pc-results-*, pc-build-*; the summary reads the last two).
 # Known failures: .github/sami-checks/known-failures.txt names tests that fail on every tree for a
-# reason the tree does not own yet; the summary shows each failure KNOWN (with the reason) or NEW, a
+# reason the tree does not own yet, so it is the gate's, unlike the clippy baseline, the rustfmt
+# row's workspaces (sc.py tree_list) and the Rust gate's lists (.github/sami/gate-in-tree.sh),
+# which are lists of what the tree holds and so the tree's; the summary shows each failure KNOWN
+# (with the reason) or NEW, a
 # unit whose only failures are known reads KNOWN unless a test in it skipped itself and passed as no
 # other user, an entry of unit `*` names its test in any unit (shard) of its row, and an entry whose
 # test passed is listed for removal and fails the summary, unless its reason starts `flaky: `. A
@@ -1513,12 +1518,21 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists.
+          # .github/sami: the gate's rust-test-cargo-workspaces.txt, for a tree without its own.
           # .github/platform-checks: the platform rows read the legs' artifacts by pc.py's own evaluate.
           sparse-checkout: |
             .github/sami-checks
             .github/sami
             .github/platform-checks
+      # The rustfmt row's units are the workspaces the tree's rust-test-cargo-workspaces.txt lists
+      # (sc.py tree_list), and the clippy baseline the tree's, as the rustfmt and clippy jobs read
+      # them: from a whole checkout, since a list may be a link to a file elsewhere in the tree,
+      # which a checkout of .github/sami alone would leave dangling.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
       # Each artifact lands in a folder of its own name (no merge), so no job's files replace another's.
       - name: Results
         continue-on-error: true
@@ -1603,6 +1617,8 @@ jobs:
           SC_RUST_JOBS: "rust-test=${{ needs.rust-test.result }} rust-test-cold=${{ needs.rust-test-cold.result }} rust-test-drift=${{ needs.rust-test-drift.result }} rust-test-compare=${{ needs.rust-test-compare.result }} rust-test-macos=${{ needs.rust-test-macos.result }}"
         run: |
           mkdir -p "$SC/report" "$SC/results/sc-skip-lines" "$SC/build" "$SC/pc"
+          # Where the rustfmt row's list of workspaces (the units the summary expects) was read from.
+          python3 tool/.github/sami-checks/sc.py tree-lists || true
           # The control `silent=platforms`: the platform results are not read, so the macOS row must read UNKNOWN.
           # A run that does not run the macOS row has no platform report to read.
           if [ -n "$SC_PLATFORMS" ] && [ "$SC_SILENT" != platforms ]; then
@@ -1873,6 +1889,8 @@ jobs:
         with:
           path: tool
           persist-credentials: false
+          # .github/sami: the gate's rust-test-cargo-workspaces.txt, for a tree without its own (the
+          # row reads the tree's; sc.py tree_list).
           sparse-checkout: |
             .github/sami-checks
             .github/sami

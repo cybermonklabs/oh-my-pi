@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The rustfmt row: `cargo fmt --all --check -v` in each cargo workspace the gate builds (sc.py
-# rustfmt-workspaces: the root one, and each one .github/sami/rust-test-cargo-workspaces.txt lists),
+# rustfmt-workspaces: the root one, and each one the tree's .github/sami/rust-test-cargo-workspaces.txt
+# lists, or the gate's for a tree without one: sc.py tree_list, printed below),
 # from the workspace's own directory, on the tree's own toolchain (the workflow's Toolchain step).
 # rustfmt reads the rustfmt.toml nearest each file, so a workspace with none of its own takes the
 # root's, as a developer's `cargo fmt` there does. One unit per workspace, named by its Cargo.toml.
@@ -25,6 +26,7 @@ mkdir -p "$logs"
 # shellcheck source=.github/sami-checks/upstream-base.sh
 . "$tool/upstream-base.sh"
 echo "TOOLCHAIN $(cd "$SC_TREE" && rustc -V) | $(cd "$SC_TREE" && cargo fmt --version)"
+python3 "$tool/sc.py" tree-lists | awk '/rust-test-cargo-workspaces/ { print "LIST " $0 }'
 mapfile -t manifests < <(python3 "$tool/sc.py" rustfmt-workspaces)
 if [ "${#manifests[@]}" = 0 ]; then
 	echo "::error::sc.py named no cargo workspace to check"

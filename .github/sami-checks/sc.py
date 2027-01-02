@@ -50,6 +50,8 @@
   sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, bazel-lock, ts-small or ts-native row's
                                            control: puts its planted fault in TREE
   sc.py rustfmt-workspaces                 the manifests of the cargo workspaces the rustfmt row checks, one a line
+  sc.py tree-lists                         where the clippy and rustfmt rows read their lists from: each list's path
+                                           in the tree and "the tree's", or the gate's path and "the gate's"
   sc.py rustfmt UNIT LOG EXIT SECS TREE [BASE_LOG BASE_EXIT BASE_TREE BASE_SHA FORK_DIFF]
                                            one workspace's `cargo fmt --all --check -v -- -v`, each place sorted by the same
                                            run at the tree's upstream base, through the fork's diff from it, into
@@ -1754,8 +1756,28 @@ def bun_log_report(f):
 # The clippy row applies the cut's rule (Cut7's kit: a crate fails only on findings beyond what the
 # release already has) without linting the release a second time: the findings the release has
 # are checked in, one line per (crate, file, lint code, message) with a count. See the file's
-# header for how to regenerate it.
+# header for how to regenerate it. The row reads the tree's copy (tree_list).
 CLIPPY_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clippy-baseline.txt")
+# The gate's checkout: sc.py is its .github/sami-checks/sc.py.
+GATE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def tree_list(gate_path, tree=None):
+    """A list of what the tree under test holds (clippy-baseline.txt; the rustfmt row's
+    .github/sami/rust-test-cargo-workspaces.txt), GATE_PATH being the gate's copy, as the tree has
+    it: (the file at the same place under TREE, else SC_TREE, "the tree's") when the tree has one,
+    else (GATE_PATH, "the gate's"), as for a tree from before that list. A list that is a link to
+    a file elsewhere in the tree is that file, as in a whole checkout; every job that reads a list
+    checks the tree out whole. The scripts are the gate's and the lists the tree's, as
+    .github/sami/gate-in-tree.sh does for the Rust gate's lists: a dispatch of another commit is
+    judged by that commit's lists, not the dispatched ref's. known-failures.txt is not such a list:
+    it names failures no tree owns yet (the workflow's header)."""
+    tree = tree or os.environ.get("SC_TREE")
+    if tree:
+        p = os.path.join(tree, os.path.relpath(os.path.abspath(gate_path), GATE_ROOT))
+        if os.path.isfile(p):
+            return p, "the tree's"
+    return gate_path, "the gate's"
 
 
 def read_lines(path):
@@ -1872,7 +1894,7 @@ def read_clippy_baseline(path):
     return base
 
 
-def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=CLIPPY_BASELINE):
+def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=None):
     """The baseline lines of one crate's findings in its log (the regeneration step's input). A
     compile error with no code is never a baseline line; it and any line that did not parse are
     named in a comment line instead, so a regenerated baseline cannot take them in unseen. A crate
@@ -1884,7 +1906,7 @@ def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=CLIPPY_
         why = (f"the cargo metadata ({metadata}) names no units of {crate}" if seen is None else
                f"{len(seen[0])} unit(s) were not linted: " + ", ".join(u for u, _ in seen[0][:12]) + (", ..." if len(seen[0]) > 12 else ""))
         print(f"# {crate}: not linted whole ({why}), so its lines are the baseline's, unchanged")
-        for (c, f, code, msg), n in sorted(read_clippy_baseline(baseline_path).items()):
+        for (c, f, code, msg), n in sorted(read_clippy_baseline(baseline_path or tree_list(CLIPPY_BASELINE)[0]).items()):
             if c == crate:
                 print(f"{c}\t{f}\t{code}\t{n}\t{msg}")
         return
@@ -2018,7 +2040,7 @@ def clippy_not_linted(log, crate, metadata):
     return out, len(dict.fromkeys(units + failed)) - len(out)
 
 
-def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=CLIPPY_BASELINE):
+def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, metadata, baseline_path=None):
     """One crate's clippy result, by the cut's rule against the baseline. Its findings are those in
     files under its own directory (a dependency's are not this crate's). FAIL: a finding whose key
     the baseline lacks, a key with more places than the baseline counts, or a compile error with no
@@ -2035,7 +2057,7 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
     exit other than 0 or 101 (clippy did not finish), exit 101 with no finding of its own, a
     compiler message of the crate that gives no finding it reads (clippy_dropped). Every lint is a
     warning (clippy.sh: --cap-lints warn), so a finding comes with exit 0 as with 101."""
-    base = {(f, code, msg): n for (c, f, code, msg), n in read_clippy_baseline(baseline_path).items()
+    base = {(f, code, msg): n for (c, f, code, msg), n in read_clippy_baseline(baseline_path or tree_list(CLIPPY_BASELINE)[0]).items()
             if c == crate and code != UNCODED_ERROR}
     unlinted = []
 
@@ -2459,7 +2481,7 @@ def expected_units(build_dir):
     exp.append(("changelog", "changelogs", "runner"))
     ws = rustfmt_workspaces()
     if ws is None:
-        notes["rustfmt"] = f"no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}, so no workspace can be checked"
+        notes["rustfmt"] = f"no list of cargo workspaces at {tree_list(RUSTFMT_WORKSPACES_LIST)[0]}, so no workspace can be checked"
     else:
         for m in ws:
             exp.append(("rustfmt", m, "runner"))
@@ -5950,7 +5972,76 @@ def selftest_in(d):
           rustfmt_workspaces(write("ws.txt", "# a comment\nsdk/a/Cargo.toml  why\n\nsdk/b/Cargo.toml  why\nsdk/a/Cargo.toml  again\n")),
           ["Cargo.toml", "sdk/a/Cargo.toml", "sdk/b/Cargo.toml"])
     check("rustfmt: no list", rustfmt_workspaces(os.path.join(d, "absent.txt")), None)
-    check("rustfmt: the gate's list names a workspace beside the root's", len(rustfmt_workspaces() or []) > 1, True)
+    check("rustfmt: the gate's list names a workspace beside the root's", len(rustfmt_workspaces(RUSTFMT_WORKSPACES_LIST) or []) > 1, True)
+    # The lists a tree holds are read as the tree has them (tree_list): the tree's copy under
+    # SC_TREE, else the gate's (a tree from before the list), and the gate's with no SC_TREE.
+    ltree = os.path.join(d, "list-tree")
+    os.makedirs(os.path.join(ltree, ".github", "sami"))
+    os.makedirs(os.path.join(ltree, ".github", "sami-checks"))
+    open(os.path.join(ltree, ".github", "sami", "rust-test-cargo-workspaces.txt"), "w").write("sdk/t/Cargo.toml  the tree's\n")
+    tree_base = os.path.join(ltree, ".github", "sami-checks", "clippy-baseline.txt")
+    open(tree_base, "w").write("omp-t\tcrates/t/src/lib.rs\tclippy::needless_return\t2\tunneeded `return` statement\n")
+    was = os.environ.get("SC_TREE")
+    try:
+        os.environ["SC_TREE"] = ltree
+        check("lists: the tree's rustfmt workspaces list", (rustfmt_workspaces(), tree_list(RUSTFMT_WORKSPACES_LIST)[1]),
+              (["Cargo.toml", "sdk/t/Cargo.toml"], "the tree's"))
+        check("lists: the tree's clippy baseline", (tree_list(CLIPPY_BASELINE), read_clippy_baseline(tree_list(CLIPPY_BASELINE)[0])),
+              ((tree_base, "the tree's"), {("omp-t", "crates/t/src/lib.rs", "clippy::needless_return", "unneeded `return` statement"): 2}))
+        # clippy.sh names no baseline, so parse_clippy and clippy_baseline_lines read the tree's: bl's
+        # lines in the tree make own_a KNOWN and are the crate's kept lines, where the gate's baseline
+        # (no omp-vfs line) fails own_a and keeps none.
+        open(tree_base, "w").write(open(bl).read())
+        r = parse_clippy(write("c.log", whole + dep_f + own_a), "101", 1, "omp-vfs", "crates/vfs", ctl, "crates/vfs/src/lib.rs", cmeta)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            clippy_baseline_lines(write("c.log", ""), "omp-vfs", "crates/vfs", no_units)
+        check("lists: clippy with no baseline named reads the tree's",
+              (r["status"], r["failed"], [l.split("\t")[1] for l in buf.getvalue().splitlines() if not l.startswith("#")]),
+              ("KNOWN", 0, ["crates/vfs/src/a.rs", "crates/vfs/src/c.rs"]))
+        os.remove(tree_base)
+        check("lists: a tree without the baseline takes the gate's", tree_list(CLIPPY_BASELINE), (CLIPPY_BASELINE, "the gate's"))
+        # A list may be a link to a file elsewhere in the tree: it is that file, the tree's.
+        ws_list = os.path.join(ltree, ".github", "sami", "rust-test-cargo-workspaces.txt")
+        os.makedirs(os.path.join(ltree, "lists"))
+        open(os.path.join(ltree, "lists", "ws.txt"), "w").write("sdk/linked/Cargo.toml  the link's\n")
+        os.remove(ws_list)
+        os.symlink(os.path.join("..", "..", "lists", "ws.txt"), ws_list)
+        check("lists: a list that links elsewhere in the tree is the tree's", (rustfmt_workspaces(), tree_list(RUSTFMT_WORKSPACES_LIST)),
+              (["Cargo.toml", "sdk/linked/Cargo.toml"], (ws_list, "the tree's")))
+        # The rustfmt plant reads the list of the tree it plants in (ptree: the root alone), not
+        # SC_TREE's (ltree: sdk/linked too), whose workspace ptree lacks.
+        ptree = os.path.join(d, "plant-tree")
+        os.makedirs(os.path.join(ptree, ".github", "sami"))
+        os.makedirs(os.path.join(ptree, "src"))
+        open(os.path.join(ptree, ".github", "sami", "rust-test-cargo-workspaces.txt"), "w").write("# the root alone\n")
+        open(os.path.join(ptree, "src", "lib.rs"), "w").write("pub fn a() {}\n")
+        real_run = subprocess.run
+
+        def fake_metadata(argv, **kw):
+            if argv[-1] != os.path.join(ptree, "Cargo.toml"):
+                raise subprocess.CalledProcessError(101, argv, "", f"no manifest at {argv[-1]}")
+            meta = {"packages": [{"manifest_path": os.path.join(ptree, "Cargo.toml"),
+                                  "targets": [{"kind": ["lib"], "src_path": os.path.join(ptree, "src", "lib.rs")}]}]}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(meta), "")
+
+        subprocess.run = fake_metadata
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                plant_rustfmt(ptree)
+            planted = ("planted", [l.split(": ")[1] for l in buf.getvalue().splitlines()])
+        except SystemExit as e:
+            planted = ("stopped", str(e.code))
+        finally:
+            subprocess.run = real_run
+        check("lists: the rustfmt plant reads the list of the tree it plants in", planted, ("planted", ["Cargo.toml"]))
+        os.environ.pop("SC_TREE")
+        check("lists: no SC_TREE takes the gate's", (tree_list(RUSTFMT_WORKSPACES_LIST), rustfmt_workspaces()),
+              ((RUSTFMT_WORKSPACES_LIST, "the gate's"), rustfmt_workspaces(RUSTFMT_WORKSPACES_LIST)))
+    finally:
+        if was is None:
+            os.environ.pop("SC_TREE", None)
+        else:
+            os.environ["SC_TREE"] = was
     # The plant's place: the first library (else binary) root by manifest path.
     def pkg(manifest, *targets):
         return {"manifest_path": f"{ftree}/{manifest}", "targets": [{"kind": k, "src_path": f"{ftree}/{s}"} for k, s in targets]}
@@ -15452,11 +15543,11 @@ RUSTFMT_CONFIG = re.compile(r"^Using rustfmt config file (.+) for (.+)$")
 DIFF_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def rustfmt_workspaces(path=RUSTFMT_WORKSPACES_LIST):
+def rustfmt_workspaces(path=None):
     """The manifests of the cargo workspaces the rustfmt row checks, relative to the tree: Cargo.toml,
     then the first word of each entry line of the list (as rust-test-lists.sh's list_entries reads
-    it), in its order. None when the list cannot be read."""
-    lines = read_lines(path)
+    it), in its order. The list is PATH, else the tree's (tree_list). None when it cannot be read."""
+    lines = read_lines(path or tree_list(RUSTFMT_WORKSPACES_LIST)[0])
     if lines is None:
         return None
     out = ["Cargo.toml"]
@@ -15799,9 +15890,11 @@ def plant_rustfmt(tree):
     """The rustfmt row's plant: PLANTS' function line appended to each listed workspace's first
     target root."""
     _, text, _ = PLANTS["rustfmt"]
-    workspaces = rustfmt_workspaces()
+    # The list of the tree it plants in, named or not by SC_TREE.
+    listed = tree_list(RUSTFMT_WORKSPACES_LIST, tree)[0]
+    workspaces = rustfmt_workspaces(listed)
     if workspaces is None:
-        sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST} for the rustfmt plant")
+        sys.exit(f"::error::no list of cargo workspaces at {listed} for the rustfmt plant")
     for m in workspaces:
         try:
             meta = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path",
@@ -19592,8 +19685,12 @@ def main(argv):
     elif c == "rustfmt-workspaces":
         ws = rustfmt_workspaces()
         if ws is None:
-            sys.exit(f"::error::no list of cargo workspaces at {RUSTFMT_WORKSPACES_LIST}")
+            sys.exit(f"::error::no list of cargo workspaces at {tree_list(RUSTFMT_WORKSPACES_LIST)[0]}")
         print("\n".join(ws))
+    elif c == "tree-lists":
+        for gate in (CLIPPY_BASELINE, RUSTFMT_WORKSPACES_LIST):
+            path, whose = tree_list(gate)
+            print(f"{os.path.relpath(os.path.abspath(gate), GATE_ROOT)}: {whose} ({path})")
     elif c == "rustfmt":
         print(json.dumps(parse_rustfmt(*a)))
     elif c == "membench-bin":
