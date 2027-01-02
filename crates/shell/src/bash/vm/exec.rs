@@ -7759,7 +7759,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						all &= ended.is_some();
 					}
 				}
-				InlineStage::Silent(all.then_some(status))
+				InlineStage::Silent(all.then_some(status).filter(|_| false))
 			},
 			_ => InlineStage::Done(status),
 		};
