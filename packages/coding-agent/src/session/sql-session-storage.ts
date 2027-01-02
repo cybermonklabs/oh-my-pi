@@ -6609,7 +6609,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// whose renewal may have committed (an unknown outcome, or a connection that ended), which an
 					// unconfirmed release of the claim then counts from now too. An attempt that sent no renewal (its
 					// claim gone) moved no row, so only a wait that sent one (endWait is set) counts.
-					if (endWait !== undefined && !proof.rolledBack) this.#unconfirmedFrom([claim]);
+					if (!proof.rolledBack) this.#unconfirmedFrom([claim]);
 					const timedOut = isLockTimeoutError(err) || pgSqlstate(err) === "57014";
 					return timedOut && proof.rolledBack && performance.now() >= endsAt;
 				} finally {
