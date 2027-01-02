@@ -19,7 +19,8 @@ export type LeaseRequest =
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "reserveOwnerFile"; params: { profile: string; key: string; file: string; reservation: string } }
 	| { method: "settleOwnerFile"; params: { profile: string; key: string; file: string; reservation: string } }
-	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
+	| { method: "probe"; params: { profile: string; ids: readonly string[] } }
+	| { method: "confirmMove"; params: { profile: string; token: string } };
 /** A settle's answer: see {@link settleSessionOwnerFile}. */
 export type OwnerFileSettle = "applied" | "already" | "stale";
 export type LeaseReply = { result: boolean | boolean[] | OwnerFileSettle | null | undefined } | { error: string };
@@ -579,6 +580,16 @@ export function settleSessionOwnerFile(
 		params: { profile, key: held.key, file, reservation },
 	});
 	return answer === "applied" || answer === "already" || answer === "stale" ? answer : undefined;
+}
+
+/**
+ * Whether the move `token` is the current fence of the sessions directory `profile`, in `publishing`, and coordinated
+ * by this process: only then may a SQL store send the move's own request. Asked on this realm's daemon bridge; no
+ * daemon, or no answer, is `false`.
+ */
+export async function confirmMove(profile: string, token: string): Promise<boolean> {
+	const client = enrolledBridge();
+	return client?.request({ method: "confirmMove", params: { profile, token } }) === true;
 }
 
 /** This realm owns the session as a writer, not as a GC reservation. */
