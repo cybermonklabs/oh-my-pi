@@ -780,6 +780,46 @@ describe("SessionManager.flushSyncThenConfirm", () => {
 		await session.close();
 	});
 
+	it("settles once the store holds the entries it was called with, while the session goes on writing", async () => {
+		// If this regresses, the wait lasts until no write is queued on the session file, which a session that keeps
+		// writing (a running turn, its subagents' reports) does not give it, though the store holds the exit record.
+		const { backend, session, stored, file } = await storedSession();
+		let hold = backend.hold(file);
+		session.appendMessage(assistant("a report on the wire"));
+		await until(() => hold.waiting() > 0, "the report reaching the store");
+		session.appendMessage(assistant("the exit record"));
+		let settled = false;
+		const confirmed = session.flushSyncThenConfirm()?.then(() => {
+			settled = true;
+		});
+		try {
+			// Each line is queued before the one ahead of it lands: the session file always has a write queued.
+			for (let line = 1; line <= 10 && !settled; line++) {
+				session.appendMessage(assistant(`later report ${line}`));
+				hold.release();
+				hold = backend.hold(file);
+				await until(() => hold.waiting() > 0 || settled, `later report ${line} reaching the store`);
+			}
+			expect({ settled, stored: stored().includes("the exit record") }).toEqual({ settled: true, stored: true });
+		} finally {
+			hold.release();
+			await confirmed;
+		}
+		await session.close();
+	});
+
+	it("rejects when the store refused an entry it was called with, though the session recorded more since", async () => {
+		const { backend, session, file } = await storedSession();
+		backend.failing = file;
+		session.appendMessage(assistant("the refused exit record"));
+		const confirmed = Promise.try(() => session.flushSyncThenConfirm());
+		session.appendMessage(assistant("a later report"));
+		await expect(confirmed).rejects.toThrow("the store refused a write");
+
+		backend.failing = undefined;
+		await session.close();
+	});
+
 	it("on a local file has written every entry when it returns, and gives back undefined", async () => {
 		using dir = TempDir.createSync("@omp-flush-confirm-");
 		const session = SessionManager.create(dir.path(), dir.join("sessions"));

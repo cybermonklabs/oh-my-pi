@@ -5371,6 +5371,16 @@ export class SessionManager {
 	}
 
 	/**
+	 * {@link #hasUnsavedEntries} for the first `count` entries of the entry array of `generation`, not for an entry
+	 * recorded after them; once that array was replaced, for every entry of the live one.
+	 */
+	#hasUnsavedEntriesOf(generation: number, count: number): boolean {
+		if (generation !== this.#entriesGeneration) return this.#hasUnsavedEntries();
+		const durable = this.#durable;
+		return !(durable?.generation === generation && durable.issued >= count) && this.#shouldHaveSessionFile();
+	}
+
+	/**
 	 * Verify a failed acknowledgement chunk by chunk: file bytes exactly, other
 	 * storage by stored size and {@link snapshotFingerprint}, from its stored
 	 * view, so stored bytes a title slot covers are compared too. A full rewrite
@@ -9863,8 +9873,8 @@ export class SessionManager {
 	 * session that keeps writing does not keep its flush waiting.
 	 *
 	 * A caller that leaves the session next, stops writing it, or lets another
-	 * reader open its file (a branch, a move, an exit, a fork into another
-	 * terminal, a /tan clone) passes `untilIdle`: each drain then waits for the
+	 * reader open its file (a branch, a move, a fork into another terminal, a
+	 * /tan clone) passes `untilIdle`: each drain then waits for the
 	 * writes queued while it waits too, until none is queued on the file. An
 	 * entry appended during the flush could otherwise be refused after it
 	 * returns, when nothing writes the session to store that entry again, or
@@ -10034,9 +10044,12 @@ export class SessionManager {
 	/**
 	 * {@link flushSync}, then, on a storage that only queues the publish
 	 * (indexed backends such as SQL), the wait for that publish: the promise
-	 * settles once {@link flush} has seen the store take every queued write, and
-	 * rejects when one failed. `undefined` when the synchronous flush alone made
-	 * the session durable (file and memory storage).
+	 * settles once {@link flush} has seen the store take the writes queued on
+	 * the session file when this is called, and rejects when one failed. A write
+	 * queued after the call is not waited for, so a session that keeps writing (a
+	 * running turn, its subagents' reports) does not keep the wait going; at exit
+	 * the store's own exit wait takes those. `undefined` when the synchronous
+	 * flush alone made the session durable (file and memory storage).
 	 *
 	 * On such a storage a rewrite queued while this manager's own earlier
 	 * publish is unconfirmed fails the store's size check. That publish's
@@ -10052,31 +10065,32 @@ export class SessionManager {
 	 * refused entries, or under `OMP_SESSION_EXCLUSIVE=1` stops the session,
 	 * which writes them nowhere. A PostgreSQL fence timeout instead latches a
 	 * temporary store refusal and keeps the session ID. So the promise also
-	 * rejects when the session stopped, or when storage still lacks an entry
-	 * once the flush has settled.
+	 * rejects when the session stopped, or when storage still lacks an entry the
+	 * session had when this was called, once the flush has settled.
 	 *
 	 * A session with a whole rewrite queued ({@link #pendingWholeRewrite}) is
 	 * not made durable synchronously: on any storage the promise is then
 	 * {@link flush}'s, which waits for it.
 	 */
 	flushSyncThenConfirm(): Promise<void> | undefined {
+		const [generation, count] = [this.#entriesGeneration, this.#entries.length];
 		if (!this.#storage.defersSyncPublish) {
 			this.flushSync();
-			return this.#pendingWholeRewrite ? this.flush({ untilIdle: true }) : undefined;
+			return this.#pendingWholeRewrite ? this.flush() : undefined;
 		}
 		let flushed: Promise<void>;
 		try {
 			this.flushSync();
-			flushed = this.flush({ untilIdle: true });
+			flushed = this.flush();
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
 			// The drain hands back (and clears) the first failure of this manager's
 			// own writes, and the conflict latched first keeps that failure out of the
 			// persistence log: report it in place of the conflict when the flush fails too.
-			flushed = this.#drainOwnWrites().then(
-				() => this.flush({ untilIdle: true }),
+			flushed = this.#drainOwnWrites("queued").then(
+				() => this.flush(),
 				drainError =>
-					this.flush({ untilIdle: true }).catch(() => {
+					this.flush().catch(() => {
 						throw drainError;
 					}),
 			);
@@ -10085,7 +10099,8 @@ export class SessionManager {
 			if (this.#exclusiveStop) {
 				throw new Error("The session stopped under OMP_SESSION_EXCLUSIVE=1 before storage held its last entries.");
 			}
-			if (this.#hasUnsavedEntries()) throw new Error("Storage does not hold every entry of the session.");
+			if (this.#hasUnsavedEntriesOf(generation, count))
+				throw new Error("Storage does not hold every entry of the session.");
 		});
 	}
 
