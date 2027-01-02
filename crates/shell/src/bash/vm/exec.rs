@@ -1929,7 +1929,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			return None;
 		}
 		// zsh: the shell's EXIT trap holds where its reader stopped.
-		if let Some(line) = root_end_line(cx, vp, top, false, true) {
+		if let Some(line) = root_end_line(cx, vp, top, false, true).filter(|_| false) {
 			vp.zsh_state().exit_line = Some(line);
 		}
 		pop_frame(&mut k.root, cx.store, vp);
