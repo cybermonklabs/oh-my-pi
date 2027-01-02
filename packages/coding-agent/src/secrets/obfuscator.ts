@@ -812,6 +812,47 @@ export class SecretObfuscator {
 		}
 	}
 
+	/**
+	 * Registers, as a plain secret of its own, each run of `text` where occurrences of plain secrets overlap and none
+	 * holds the rest, such as a rotated credential-file bearer that begins with the end of the one before it. The plain
+	 * phase replaces one secret at a time, longest first, so the first secret of such a run would take the start of the
+	 * next one and leave its end in clear. A run is longer than each secret in it, so it is replaced whole, and its
+	 * placeholder restores the whole run.
+	 */
+	#registerOverlappingSecretRuns(text: string): void {
+		const occurrences: Array<[start: number, end: number]> = [];
+		for (const [secret] of this.#plainEntries) {
+			if (secret.length === 0) continue;
+			for (let at = text.indexOf(secret); at !== -1; at = text.indexOf(secret, at + 1)) {
+				occurrences.push([at, at + secret.length]);
+			}
+		}
+		if (occurrences.length < 2) return;
+		occurrences.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+		const runs: string[] = [];
+		let [start, end] = occurrences[0];
+		let joined = false;
+		for (const [nextStart, nextEnd] of occurrences.slice(1)) {
+			if (nextStart < end) {
+				if (nextEnd > end) {
+					end = nextEnd;
+					joined = true;
+				}
+				continue;
+			}
+			if (joined) runs.push(text.slice(start, end));
+			start = nextStart;
+			end = nextEnd;
+			joined = false;
+		}
+		if (joined) runs.push(text.slice(start, end));
+		for (const run of runs) {
+			if (this.#plainMappings.has(run) || this.#replaceMappings.has(run)) continue;
+			this.#configuredSecretValues.add(run);
+			this.#plainMappings.set(run, this.#createPlaceholder(run));
+		}
+	}
+
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
 	obfuscates(): boolean {
 		return (this.#obfuscating || this.#forcingOutputRedaction) && this.hasSecrets();
@@ -1209,6 +1250,7 @@ export class SecretObfuscator {
 		// already proved every plain replacement is a no-op.
 		if (needsLiteralPhases) {
 			({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
+			this.#registerOverlappingSecretRuns(result);
 			for (const [secret, placeholder] of this.#plainEntries) {
 				({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(
 					result,

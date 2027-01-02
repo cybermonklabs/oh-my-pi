@@ -1035,17 +1035,19 @@ function stringHoldsBearer(value: string, kind: SchemaStringKind): boolean {
  * `val` with `redact` applied to each string value it holds. Copy-on-write: history is re-redacted on every request
  * and almost never contains a credential, so unchanged subtrees are returned as-is.
  *
- * Each observed credential-file bearer takes one alias for the whole walk ({@link authBrokerFileBearerAliases}), and
- * every string that holds bearers, a field name or a value alike, has each of them replaced by its alias in one scan
+ * Each part of the walk's strings that observed credential-file bearers cover, one bearer or bearers that overlap,
+ * takes one alias for the whole walk ({@link authBrokerFileBearerAliases}), and every string that holds bearers, a
+ * field name or a value alike, has each such part replaced by its alias in one scan
  * ({@link replaceAuthBrokerFileBearers}): a tool schema's property names and a tool call's argument names are text
  * the provider receives, and a schema names its properties again in `required`, `dependentRequired`, `$ref`
  * pointers, `enum` and other keywords. Two bearers in one walk become `«auth broker token masked»` and
- * `«auth broker token masked 2»`, in the order the bearers are held in, not the order of the document. No alias
- * appears in a field name the walk holds, so equal strings stay equal, distinct field names stay distinct, and none
- * becomes empty or takes the name of a field already there. No alias holds a run of 8 printable ASCII characters or
- * starts or ends with one, and every bearer a credential file may hold is such a run, so no output string holds an
- * observed bearer, also none formed across an alias and the text beside it. Field names that hold no
- * credential-file bearer stay as written.
+ * `«auth broker token masked 2»`, in the order the bearers are held in, not the order of the document; a part where
+ * bearers overlap, such as a rotated bearer that begins with the end of the one before it, takes an alias after
+ * them, so no character of either stays. No alias appears in a field name the walk holds, so equal strings stay
+ * equal, distinct field names stay distinct, and none becomes empty or takes the name of a field already there. No
+ * alias holds a run of 8 printable ASCII characters or starts or ends with one, and every bearer a credential file
+ * may hold is such a run, so no output string holds an observed bearer, also none formed across an alias and the
+ * text beside it. Field names that hold no credential-file bearer stay as written.
  *
  * The value of a `$ref`, `$dynamicRef`, `$recursiveRef`, `$id` or `$schema` field is a URI reference, masked in its
  * decoded form and encoded again ({@link maskReference}), so a pointer that spells a masked field name

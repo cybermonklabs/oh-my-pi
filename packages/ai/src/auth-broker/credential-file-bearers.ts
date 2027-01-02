@@ -145,28 +145,44 @@ export function authBrokerFileBearerAlias(n: number): string {
 }
 
 /**
- * `text` with its bearers replaced in one scan from left to right: at each position, the longest of `bearers` that
- * starts there becomes `aliasOf(bearer)`, and the scan goes on after it. So the text between two replacements holds
- * no bearer: one that started in it would have been replaced. With aliases that hold no run of
- * {@link AUTH_BROKER_BEARER_MIN_LENGTH} printable ASCII characters and start and end outside that set, the result
- * holds none of `bearers` that are such runs ({@link isAuthBrokerFileBearerShape}), also none formed across an alias.
+ * The parts of `text` that occurrences of `bearers` cover, in text order, as `[start, end)`. Occurrences that overlap
+ * make one part, from the start of the first to the end of the last, so a bearer that begins inside another, such as
+ * a rotated bearer that begins with the end of the one before it, is in the same part as that one. Occurrences that
+ * only touch make separate parts. So every character of every occurrence is inside a part, and the text between two
+ * parts holds no occurrence.
  */
-function replaceBearers(text: string, bearers: readonly string[], aliasOf: (bearer: string) => string): string {
-	const longest = new Map<number, string>();
+function bearerSpans(text: string, bearers: readonly string[]): Array<[start: number, end: number]> {
+	const ends = new Map<number, number>();
 	for (const bearer of bearers) {
 		for (let at = text.indexOf(bearer); at !== -1; at = text.indexOf(bearer, at + 1)) {
-			const known = longest.get(at);
-			if (known === undefined || known.length < bearer.length) longest.set(at, bearer);
+			ends.set(at, Math.max(ends.get(at) ?? at, at + bearer.length));
 		}
 	}
-	if (longest.size === 0) return text;
+	const spans: Array<[start: number, end: number]> = [];
+	for (const [start, end] of [...ends].sort((a, b) => a[0] - b[0])) {
+		const last = spans.at(-1);
+		if (last !== undefined && start < last[1]) last[1] = Math.max(last[1], end);
+		else spans.push([start, end]);
+	}
+	return spans;
+}
+
+/**
+ * `text` with its bearers replaced in one scan from left to right: each part of the text that occurrences of `bearers`
+ * cover ({@link bearerSpans}) becomes `aliasOf(part)`, where `part` is the covered text: one bearer, or bearers that
+ * overlap. So no character of any occurrence stays in the result, and the text between two replacements holds no
+ * bearer. With aliases that hold no run of {@link AUTH_BROKER_BEARER_MIN_LENGTH} printable ASCII characters and start
+ * and end outside that set, the result holds none of `bearers` that are such runs
+ * ({@link isAuthBrokerFileBearerShape}), also none formed across an alias.
+ */
+function replaceBearers(text: string, bearers: readonly string[], aliasOf: (part: string) => string): string {
+	const spans = bearerSpans(text, bearers);
+	if (spans.length === 0) return text;
 	const parts: string[] = [];
 	let from = 0;
-	for (const at of [...longest.keys()].sort((a, b) => a - b)) {
-		if (at < from) continue;
-		const bearer = longest.get(at)!;
-		parts.push(text.slice(from, at), aliasOf(bearer));
-		from = at + bearer.length;
+	for (const [start, end] of spans) {
+		parts.push(text.slice(from, start), aliasOf(text.slice(start, end)));
+		from = end;
 	}
 	parts.push(text.slice(from));
 	return parts.join("");
@@ -174,8 +190,9 @@ function replaceBearers(text: string, bearers: readonly string[], aliasOf: (bear
 
 /**
  * `text` with each of `forms` replaced by `mask` in one scan ({@link replaceBearers}), for a store that masks every
- * bearer alike. With forms that are bearer-shaped ({@link isAuthBrokerFileBearerShape}) and a mask that holds no run
- * of {@link AUTH_BROKER_BEARER_MIN_LENGTH} printable ASCII characters and starts and ends outside that set, such as
+ * bearer alike; forms that overlap become one mask. No character of an occurrence of a form stays. With forms that
+ * are bearer-shaped ({@link isAuthBrokerFileBearerShape}) and a mask that holds no run of
+ * {@link AUTH_BROKER_BEARER_MIN_LENGTH} printable ASCII characters and starts and ends outside that set, such as
  * {@link AUTH_BROKER_BEARER_REDACTION}, the result holds none of them.
  */
 export function maskAuthBrokerBearerForms(text: string, forms: readonly string[], mask: string): string {
@@ -184,10 +201,10 @@ export function maskAuthBrokerBearerForms(text: string, forms: readonly string[]
 
 /**
  * `text` with each of `bearers`, such as the bearers an auth broker client has sent, replaced by one mask in one scan
- * ({@link replaceBearers}): {@link AUTH_BROKER_BEARER_REDACTION}, or for a bearer that is not bearer-shaped
- * ({@link isAuthBrokerFileBearerShape}) and fits in it, the first alias that holds none of `bearers`. Only such a
- * bearer can remain after the scan, so a text that still holds one is returned empty: the result never holds one of
- * `bearers`.
+ * ({@link replaceBearers}), bearers that overlap by one mask: {@link AUTH_BROKER_BEARER_REDACTION}, or for a bearer
+ * that is not bearer-shaped ({@link isAuthBrokerFileBearerShape}) and fits in it, the first alias that holds none of
+ * `bearers`. No character of an occurrence stays. Only such a bearer can remain after the scan, so a text that still
+ * holds one is returned empty: the result never holds one of `bearers`.
  */
 export function redactAuthBrokerBearers(text: string, bearers: readonly string[]): string {
 	if (!holdsAny(text, bearers)) return text;
@@ -205,47 +222,55 @@ export function redactAuthBrokerBearers(text: string, bearers: readonly string[]
 
 /**
  * `text` with every observed credential-file bearer replaced by {@link AUTH_BROKER_BEARER_REDACTION} in one scan
- * ({@link replaceBearers}): the result holds no observed bearer.
+ * ({@link replaceBearers}), bearers that overlap by one mask: the result holds no observed bearer and no character of
+ * an occurrence of one.
  */
 export function redactObservedAuthBrokerFileBearers(text: string): string {
 	return maskAuthBrokerBearerForms(text, redactionOrder, AUTH_BROKER_BEARER_REDACTION);
 }
 
 /**
- * One alias for each observed bearer that `texts` hold, for masking a set of strings that name each other, such as
- * a tool schema's property names and the `required` lists and `$ref` pointers that repeat them. The bearers take
- * aliases in the order they are held in (longest first, then first observed), whatever the order of `texts`. A
- * bearer's alias is the first {@link authBrokerFileBearerAlias} that no other bearer took and that appears in none
- * of `fieldNames` (the field names among `texts`).
+ * One alias for each part of `texts` that observed bearers cover ({@link bearerSpans}), for masking a set of strings
+ * that name each other, such as a tool schema's property names and the `required` lists and `$ref` pointers that
+ * repeat them. A part is one bearer, or bearers that overlap. Parts that are one bearer take aliases first, in the
+ * order the bearers are held in (longest first, then first observed), then parts where bearers overlap, in code unit
+ * order, whatever the order of `texts`. A part's alias is the first {@link authBrokerFileBearerAlias} that no other
+ * part took and that appears in none of `fieldNames` (the field names among `texts`).
  *
  * So with {@link replaceAuthBrokerFileBearers}, equal strings stay equal and distinct field names stay distinct: an
  * alias starts and ends with a character it holds nowhere else, so in a masked field name each alias is found
- * exactly where it was put, the original can be read back, and a name that held a bearer now holds an alias, which
- * no other field name holds. None becomes empty, and none takes the name of a field already in the object. A lone
- * bearer gets {@link AUTH_BROKER_BEARER_REDACTION} unless a field name holds it, so a value masked before the walk
- * and one the walk masks read alike.
+ * exactly where it was put, each alias stands for one part, the original can be read back, and a name that held a
+ * bearer now holds an alias, which no other field name holds. None becomes empty, and none takes the name of a field
+ * already in the object. A lone bearer gets {@link AUTH_BROKER_BEARER_REDACTION} unless a field name holds it, so a
+ * value masked before the walk and one the walk masks read alike.
  */
 export function authBrokerFileBearerAliases(
 	texts: readonly string[],
 	fieldNames: readonly string[],
 ): ReadonlyMap<string, string> {
+	const parts = new Set<string>();
+	for (const text of texts) {
+		if (!holdsObservedAuthBrokerFileBearer(text)) continue;
+		for (const [start, end] of bearerSpans(text, redactionOrder)) parts.add(text.slice(start, end));
+	}
+	const bearers = redactionOrder.filter(bearer => parts.has(bearer));
+	const overlaps = [...parts].filter(part => !redactionOrder.includes(part)).sort();
 	const aliases = new Map<string, string>();
-	const present = redactionOrder.filter(bearer => holdsBearer(texts, bearer));
 	let n = 1;
-	for (const bearer of present) {
+	for (const part of [...bearers, ...overlaps]) {
 		while (holdsBearer(fieldNames, authBrokerFileBearerAlias(n))) n++;
-		aliases.set(bearer, authBrokerFileBearerAlias(n));
+		aliases.set(part, authBrokerFileBearerAlias(n));
 		n++;
 	}
 	return aliases;
 }
 
 /**
- * `text` with each observed bearer replaced by its alias in `aliases` ({@link authBrokerFileBearerAliases}), or by
- * {@link AUTH_BROKER_BEARER_REDACTION} for a bearer it has none for, in one scan ({@link replaceBearers}): the result
- * holds no observed bearer.
+ * `text` with each part that observed bearers cover ({@link bearerSpans}) replaced by its alias in `aliases`
+ * ({@link authBrokerFileBearerAliases}), or by {@link AUTH_BROKER_BEARER_REDACTION} for a part it has none for, in
+ * one scan ({@link replaceBearers}): the result holds no observed bearer and no character of an occurrence of one.
  */
 export function replaceAuthBrokerFileBearers(text: string, aliases: ReadonlyMap<string, string>): string {
 	if (!holdsObservedAuthBrokerFileBearer(text)) return text;
-	return replaceBearers(text, redactionOrder, bearer => aliases.get(bearer) ?? AUTH_BROKER_BEARER_REDACTION);
+	return replaceBearers(text, redactionOrder, part => aliases.get(part) ?? AUTH_BROKER_BEARER_REDACTION);
 }

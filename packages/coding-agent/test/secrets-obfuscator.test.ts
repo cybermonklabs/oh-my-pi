@@ -585,6 +585,41 @@ describe("SecretObfuscator message transforms", () => {
 		}
 	});
 
+	it("keeps no part of an old and a rotated broker bearer that overlap out of a provider request, and restores both", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-provider-bearer-overlap-"));
+		const file = path.join(dir, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const old = "XXXXXXXXabcdefgh";
+		const current = "abcdefghYYYYYYYY";
+		const run = `${old}YYYYYYYY`;
+		const windows = [old, current].flatMap(bearer =>
+			Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8)),
+		);
+		const publish = async (token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url: "https://fixture-broker.example", token }), {
+				mode: 0o600,
+			});
+			await fs.rename(`${file}.new`, file);
+		};
+		try {
+			await publish(old);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator({ cwd: dir, agentDir: dir, keyDir: dir, includeScanner: true });
+			obfuscateProviderContext(obfuscator, { messages: [{ role: "user", content: `before ${old}`, timestamp: 1 }] });
+			await publish(current);
+			const rotated: Context = {
+				messages: [{ role: "user", content: `note ${run} and ${current} end`, timestamp: 2 }],
+			};
+			const sent = JSON.stringify(obfuscateProviderContext(obfuscator, rotated));
+			expect(windows.filter(window => sent.includes(window))).toEqual([]);
+			expect(obfuscator?.deobfuscate(sent)).toContain(`note ${run} and ${current} end`);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("redacts a background bash job's command and output in its agent-attributed notice", () => {
 		const job = {
 			type: "bash",

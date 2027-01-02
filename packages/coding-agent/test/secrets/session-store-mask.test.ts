@@ -875,6 +875,43 @@ describe("the broker credential file with secrets.maskSessionStore off", () => {
 			expect(errors).toEqual([]);
 		});
 	});
+
+	it("keeps no part of two bearers that overlap out of the stored text, in written text and in a marker's text", async () => {
+		const first = "REDACTED:file";
+		const rotated = "file:OMP_AUTH";
+		const windows = [first, rotated].flatMap(bearer =>
+			Array.from({ length: bearer.length - 7 }, (_, at) => bearer.slice(at, at + 8)),
+		);
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: first }));
+		await fs.promises.chmod(file, 0o600);
+		await withProcessEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const manager = unmaskedManager();
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			await manager.ensureOnDisk();
+			manager.appendMessage({ role: "user", content: "before the rotation", timestamp: NOW });
+			await manager.flush();
+			await Bun.write(file, JSON.stringify({ url, token: rotated }));
+			manager.appendMessage({ role: "user", content: "Bearer REDACTED:file:OMP_AUTH, then file", timestamp: NOW });
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			await manager.close();
+			if (!sessionFile) throw new Error("Expected a session file");
+			const stored = await Bun.file(sessionFile).text();
+			const contents = stored
+				.split("\n")
+				.filter(line => line.length > 0)
+				.map(line => JSON.parse(line) as { type?: string; message?: { content?: unknown } })
+				.filter(entry => entry.type === "message")
+				.map(entry => entry.message?.content);
+			expect(contents).toEqual([
+				"before the rotation",
+				`Bearer [${AUTH_BROKER_BEARER_REDACTION}_BROKER_TOKEN_FILE], then file`,
+			]);
+			expect(windows.filter(window => stored.includes(window))).toEqual([]);
+			expect(errors).toEqual([]);
+		});
+	});
 });
 
 describe("K24: matches that overlap", () => {
