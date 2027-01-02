@@ -61,7 +61,6 @@ pub use self::{
 	control::{ControlHandle, IoPoll, WakeToken},
 	frames::FRAMES_VERSION,
 	pattern::Cache as PatternCache,
-	probe::{absolute_on, drive_relative, names_a_path, windows_drive},
 	proc::{Run, Vproc, vproc_layout},
 	text::TextKind,
 	zsh::zpattern::Cache as ZshPatternCache,

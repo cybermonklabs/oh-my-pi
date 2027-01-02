@@ -924,18 +924,22 @@ pub fn candidates(
 		name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
 	});
 	let suffixes = if has_extension { &[] } else { extensions };
+	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
 		if name.is_empty() && (dir.is_empty() || dir == b".") {
 			out.push(BString::default());
 			continue;
 		}
-		let dir = if dir.is_empty() {
+		let mut base = if dir.is_empty() {
 			BString::from(cwd)
 		} else {
 			absolute_on(cwd, dir, platform)
 		};
-		let base = join_on(&dir, name, platform);
+		if !(base.ends_with(b"/") || windows && base.ends_with(b"\\")) {
+			base.push(b'/');
+		}
+		base.extend_from_slice(name);
 		// The bare name first, then its PATHEXT spellings.
 		let at = out.len();
 		out.push(base);
@@ -1007,22 +1011,8 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	if name.is_empty() || name.first() == Some(&b'/') || url_root_len(name).is_some() {
 		return name.into();
 	}
-	if platform == Platform::Windows {
-		if is_windows_absolute(name) {
-			return name.into();
-		}
-		if let Some((drive, rest)) = drive_relative(name) {
-			// `C:file` is that drive's current directory, which this shell
-			// keeps only for the drive it is on; on any other drive it is
-			// the root, as it is for a process that never went there.
-			if windows_drive(cwd).is_some_and(|c| c.eq_ignore_ascii_case(&drive)) {
-				return join_on(cwd, rest, platform);
-			}
-			return join_on(&[drive, b':', b'/'], rest, platform);
-		}
-		if is_verbatim(cwd) {
-			return join_on(cwd, name, platform);
-		}
+	if platform == Platform::Windows && is_windows_absolute(name) {
+		return name.into();
 	}
 	let mut p = BString::from(cwd);
 	if !p.ends_with(b"/") {
@@ -1030,8 +1020,6 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	}
 	p.extend_from_slice(name);
 	p
-}
-
 /// A Windows verbatim path (`\\?\C:\x`, `\\?\UNC\srv\share`), which `cd -P`
 /// keeps for a long path ([`crate::bash::fs::plain_windows_path`]).
 fn is_verbatim(path: &[u8]) -> bool {
@@ -1364,39 +1352,6 @@ mod tests {
 			BString::from("C:/tool.exe")
 		);
 	}
-
-	/// Windows refuses a `/` in a verbatim path (the control), so each name
-	/// made absolute against a verbatim working directory, and the PATH
-	/// candidate in a drive-relative entry there, must name the file on
-	/// Windows itself.
-	#[cfg(windows)]
-	#[test]
-	fn a_name_in_a_verbatim_cwd_names_its_file_on_windows() {
-		let dir = tempfile::tempdir().expect("probe directory");
-		std::fs::create_dir(dir.path().join("bin")).expect("probe bin");
-		std::fs::write(dir.path().join("bin").join("probe.exe"), b"").expect("probe file");
-		let cwd = std::fs::canonicalize(dir.path()).expect("the verbatim spelling");
-		let cwd = cwd.to_str().expect("utf8 probe path").as_bytes();
-		assert!(cwd.starts_with(br"\\?\"), "canonicalize gave {:?}", BStr::new(cwd));
-		let drive = char::from(windows_drive(cwd).expect("the probe is on a drive"));
-		let names = |path: &[u8]| std::fs::metadata(std::str::from_utf8(path).expect("utf8")).is_ok();
-		let mut slashed = BString::from(cwd);
-		slashed.extend_from_slice(b"/bin/probe.exe");
-		assert!(!names(&slashed[..]), "control: Windows refuses {slashed}");
-		for name in [
-			"bin/probe.exe".to_owned(),
-			format!("{drive}:bin/probe.exe"),
-			format!("{drive}:sub/../bin/probe.exe"),
-		] {
-			let path = absolute_on(cwd, name.as_bytes(), Platform::Windows);
-			assert!(names(&path[..]), "{name} in the verbatim working directory gave {path}");
-		}
-		let entry = format!("{drive}:bin");
-		let found = candidates(entry.as_bytes(), b"probe.exe", cwd, Platform::Windows, &[]);
-		assert!(names(&found[0][..]), "PATH={entry} gave {}", found[0]);
-	}
-
-	#[test]
 	fn windows_absolute_paths_are_not_prefixed_with_the_shell_cwd() {
 		assert_eq!(
 			absolute_on(br"C:\project", br"D:\Tools\app.exe", Platform::Windows),

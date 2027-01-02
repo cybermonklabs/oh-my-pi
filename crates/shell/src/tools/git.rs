@@ -262,15 +262,14 @@ enum PathRules {
 }
 
 /// The first `git` in `path`, entries relative to `cwd` (an empty one is
-/// `cwd`, a drive-relative one `C:bin` is at `cwd` on its drive, as the
-/// shell's search reads them), as the file to launch.
+/// `cwd`), as the file to launch.
 fn find_git(path: &[u8], cwd: &Path, rules: &PathRules) -> Option<PathBuf> {
 	let separator = match rules {
 		PathRules::Unix => ":",
 		PathRules::Windows(_) => ";",
 	};
 	path.split_str(separator).find_map(|dir| {
-		let git = super::extra::at_cwd(cwd, dir.to_path_lossy().as_os_str()).join("git");
+		let git = cwd.join(dir.to_path_lossy()).join("git");
 		match rules {
 			PathRules::Unix => executable(&git).then_some(git),
 			PathRules::Windows(pathext) => pathext.search(&git, |file| file != git.as_path()),
