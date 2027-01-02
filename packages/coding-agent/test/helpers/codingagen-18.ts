@@ -146,11 +146,16 @@ export interface RenderedViewer {
 /**
  * Runs the export viewer's template.js in a DOM over `entries`, as an exported HTML page would.
  * `immediateTimers` runs zero-delay timers (scrolling included) synchronously; otherwise timers never fire.
+ * `header` adds to or replaces fields of the session header the page holds.
  */
 export function renderExportViewer(
 	entries: unknown[],
 	leafId: string,
-	{ subSessions, immediateTimers = false }: { subSessions?: unknown; immediateTimers?: boolean } = {},
+	{
+		subSessions,
+		immediateTimers = false,
+		header: headerFields,
+	}: { subSessions?: unknown; immediateTimers?: boolean; header?: Record<string, unknown> } = {},
 ): RenderedViewer {
 	const { document, window } = parseHTML(templateHtml.replace("</body>", `${shellHtml}</body>`));
 	const header = {
@@ -159,6 +164,7 @@ export function renderExportViewer(
 		id: "export-test",
 		timestamp: "2026-01-01T00:00:00.000Z",
 		cwd: "/tmp",
+		...headerFields,
 	};
 	document.getElementById("session-data")!.textContent = Buffer.from(
 		stringifyDeepJson({ header, entries, leafId, subSessions }, { probeDepth: true })!,
