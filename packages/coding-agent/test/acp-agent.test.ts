@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, onTestFinished, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,6 +7,7 @@ import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
+import { SQL } from "bun";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -83,6 +84,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { coldDirIn } from "./helpers/account-id";
+import { fsError, installFullDisk } from "./helpers/refusing-session-stores";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
@@ -587,6 +589,13 @@ function chunkTexts(harness: AgentHarness, sessionId?: string, from = 0): string
 	return updatesOf(harness, "agent_message_chunk", sessionId, from).flatMap(update =>
 		update.content.type === "text" ? [update.content.text] : [],
 	);
+}
+
+/** The `_omp/session/persistence` notifications the client got, in order. */
+function persistenceReports(harness: AgentHarness): Array<Record<string, unknown>> {
+	return harness.extNotifications
+		.filter(entry => entry.method === "_omp/session/persistence")
+		.map(entry => entry.params);
 }
 
 function configValue(holder: { configOptions?: ReadonlyArray<{ id: string }> | null }, id: string): unknown {
@@ -1941,6 +1950,174 @@ describe("ACP agent", () => {
 			}
 		},
 	);
+
+	it("tells the client when the store refuses the session, once per failure, and when every entry is stored again", async () => {
+		const { harness, session } = await openWithFakeTimers({}, false);
+		const manager = session.sessionManager;
+		const reports = () => persistenceReports(harness);
+		const disk = installFullDisk(() => true, false);
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		disk.full = true;
+		const since = Date.now();
+		const append = async (text: string) => {
+			manager.appendMessage(userMessage(text));
+			await manager.flush().catch(() => {});
+		};
+		await append("refused before the client knows the session");
+		vi.advanceTimersByTime(20);
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(reports()).toEqual([]);
+
+		await advanceBootstrapGuard();
+		const failed = { sessionId: session.sessionId, failed: true, error: "ENOSPC" };
+		expect(reports()).toEqual([{ ...failed, since }]);
+		await append("refused again");
+		expect(reports()).toHaveLength(1);
+
+		disk.full = false;
+		await append("stored with the two before it");
+		const stored = { sessionId: session.sessionId, failed: false };
+		expect(reports()).toEqual([{ ...failed, since }, stored]);
+		await append("stored too");
+		expect(reports()).toHaveLength(2);
+
+		disk.full = true;
+		const later = Date.now();
+		await append("refused in a second failure");
+		expect(later).toBeGreaterThan(since);
+		expect(reports().slice(2)).toEqual([{ ...failed, since: later }]);
+	});
+
+	// A client library can put its connection string in its message, a file store a path: the client gets a code.
+	const secret = "postgres://example:synthetic-secret@db.invalid/example";
+	it.each([
+		{
+			named: "a file store's code",
+			refusal: () => fsError("EACCES", `EACCES: permission denied, open '/synthetic-secret/session.jsonl'`),
+			code: "EACCES",
+		},
+		{
+			named: "a database server's SQLSTATE",
+			refusal: () =>
+				new SQL.PostgresError(`cannot execute INSERT on ${secret}`, {
+					code: "ERR_POSTGRES_SERVER_ERROR",
+					errno: "25006",
+				}),
+			code: "25006",
+		},
+		{
+			named: "the class of an error without a code",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: "StoreClientError" }),
+			code: "StoreClientError",
+		},
+	])("names a refused write by $named, never by the store's message", async ({ refusal, code }) => {
+		const { harness, session } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const disk = installFullDisk(() => true, false);
+		disk.error = refusal;
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		disk.full = true;
+		manager.appendMessage(userMessage("refused"));
+		await manager.flush().catch(() => {});
+		const reports = persistenceReports(harness);
+		expect(reports).toEqual([{ sessionId: session.sessionId, failed: true, error: code, since: expect.any(Number) }]);
+		expect(JSON.stringify(reports)).not.toContain("synthetic-secret");
+	});
+
+	/** A session with one entry stored, on a disk that refuses the writes of its file while `full` is set. */
+	async function openStoredOnDisk(openDelivery = true) {
+		const opened = await openWithFakeTimers({}, openDelivery);
+		const manager = opened.session.sessionManager;
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("expected a session file");
+		const disk = installFullDisk(fpath => fpath === file, false);
+		onTestFinished(() => void vi.restoreAllMocks());
+		const append = async (text: string) => {
+			manager.appendMessage(userMessage(text));
+			await manager.flush().catch(() => {});
+		};
+		const failed = { sessionId: opened.sessionId, failed: true, error: "ENOSPC", since: expect.any(Number) };
+		const stored = { sessionId: opened.sessionId, failed: false };
+		return { ...opened, manager, disk, append, failed, stored };
+	}
+
+	it("tells a client that closes the session when the close's last save is refused, before the close's answer", async () => {
+		// Production roles close the session at every stop: the close's own entries are the last ones.
+		const { harness, session, sessionId, disk, failed } = await openStoredOnDisk();
+		const dispose = session.dispose.bind(session);
+		session.dispose = async () => {
+			disk.full = true;
+			session.sessionManager.appendMessage(userMessage("the close's last entry"));
+			await dispose();
+		};
+		await harness.agent.closeSession({ sessionId });
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("tells a client that closes the session when the close stores every entry of a failed session, before the close's answer", async () => {
+		const { harness, sessionId, disk, append, failed, stored } = await openStoredOnDisk();
+		disk.full = true;
+		await append("refused");
+		expect(persistenceReports(harness)).toEqual([failed]);
+		disk.full = false;
+		await harness.agent.closeSession({ sessionId });
+		expect(persistenceReports(harness)).toEqual([failed, stored]);
+	});
+
+	it("tells a client that closes the session before it knew it of a failure the store refused meanwhile", async () => {
+		const { harness, sessionId, disk, append, failed } = await openStoredOnDisk(false);
+		disk.full = true;
+		await append("refused before the client knows the session");
+		expect(persistenceReports(harness)).toEqual([]);
+		await harness.agent.closeSession({ sessionId });
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
+
+	it("tells the client of a failure the store repaired before the client knew the session, once it does", async () => {
+		const { harness, disk, append, failed, stored } = await openStoredOnDisk(false);
+		disk.full = true;
+		await append("refused before the client knows the session");
+		disk.full = false;
+		await append("stored with the one before it");
+		expect(persistenceReports(harness)).toEqual([]);
+		await advanceBootstrapGuard();
+		expect(persistenceReports(harness)).toEqual([failed, stored]);
+	});
+
+	const leaves: Array<{ by: string; leave: (session: FakeAgentSession, other: string) => Promise<unknown> }> = [
+		{ by: "/new", leave: session => session.newSession() },
+		{ by: "a load", leave: (session, other) => session.sessionManager.setSessionFile(other) },
+		{ by: "a switch", leave: (session, other) => session.switchSession(other) },
+	];
+	it.each(leaves)("never tells the client all is stored after leaving a refused session by $by", async ({ leave }) => {
+		// The left file still lacks the refused entries, and no write of another file stores them.
+		const { harness, session, disk, append, failed } = await openStoredOnDisk();
+		const other = await storeSession(harness, [userMessage("another session")]);
+		const otherFile = other.sessionManager.getSessionFile();
+		if (!otherFile) throw new Error("expected another session file");
+		await other.sessionManager.close();
+		const refusedFile = session.sessionManager.getSessionFile();
+		disk.full = true;
+		await append("refused");
+		expect(persistenceReports(harness)).toEqual([failed]);
+		// The first way out is refused while entries are unsaved; the second leaves them behind.
+		await leave(session, otherFile).catch(() => {});
+		if (session.sessionManager.getSessionFile() === refusedFile) await leave(session, otherFile);
+		expect(session.sessionManager.getSessionFile()).not.toBe(refusedFile);
+		expect(persistenceReports(harness)).toEqual([failed]);
+		await append("stored in the session it went to");
+		expect(session.sessionManager.getPersistenceFailure()).toBeUndefined();
+		expect(persistenceReports(harness)).toEqual([failed]);
+	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
