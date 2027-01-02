@@ -10,6 +10,8 @@
  * is directly unit-testable without instantiating the full TUI stack.
  */
 import { logger, type postmortem } from "@oh-my-pi/pi-utils";
+import { safeErrorMessage } from "@oh-my-pi/pi-utils/type-guards";
+import { throwStepErrors } from "../registry/session-close";
 
 /** Dependencies the teardown captures at construction time. */
 export interface SessionTeardownDeps {
@@ -33,13 +35,21 @@ export interface SessionTeardownDeps {
 	 * persist the real exit reason instead of the generic `"dispose"`.
 	 */
 	disposeSession: (reason?: postmortem.Reason) => Promise<void>;
+	/**
+	 * Whether the session began its dispose. A teardown that failed and left the session undisposed ended nothing (a
+	 * project move refused the session's end): it is not kept, so the next call runs it again. A start that left the
+	 * session undisposed was refused, and that refusal no longer holds once the dispose ended the session. Without
+	 * this, every settled teardown is kept, with every error of its start.
+	 */
+	isDisposed?: () => boolean;
 }
 
 /**
  * Idempotent teardown: concurrent/repeat invocations share one settled
- * promise. The optional `reason` is the postmortem reason that triggered the
- * teardown (`sigterm`, `sighup`, `uncaught_exception`, …); only the FIRST
- * call's reason is used — later callers await the same settled promise.
+ * promise, except a failed one that left the session undisposed, which the
+ * next call runs again. The optional `reason` is the postmortem reason that
+ * triggered the teardown (`sigterm`, `sighup`, `uncaught_exception`, …); only
+ * the FIRST call's reason is used — later callers await the same promise.
  */
 export type SessionTeardown = (reason?: postmortem.Reason) => Promise<void>;
 
@@ -67,22 +77,52 @@ export type SessionTeardown = (reason?: postmortem.Reason) => Promise<void>;
  *
  * `saveDraft` failures are logged but never abort the disposal chain — a
  * draft-write error must not leak background bash/task jobs or skip the
- * extension `session_shutdown` event.
+ * extension `session_shutdown` event. Nor does a throw from `beginDispose`
+ * (a session disposer's error, a project move's refusal): the draft is saved and
+ * `disposeSession` runs all the same, and the teardown then rejects with what
+ * `beginDispose` and `disposeSession` threw, in that order. A project move's
+ * refusal ends nothing (the session's dispose is refused too), so that teardown
+ * is not kept ({@link SessionTeardownDeps.isDisposed}). A move that ends while
+ * the draft is saved lets the dispose end the session: the start's refusal then
+ * refused nothing, and the teardown does not reject with it.
  */
 export function createSessionTeardown(deps: SessionTeardownDeps): SessionTeardown {
 	let pending: Promise<void> | undefined;
 	const run = async (reason?: postmortem.Reason): Promise<void> => {
 		const draftText = deps.getDraftText();
-		deps.beginDispose();
+		let startError: { error: unknown; refused: boolean } | undefined;
+		try {
+			deps.beginDispose();
+		} catch (error) {
+			// A start that marked nothing was refused (a project move held the session's writers).
+			startError = { error, refused: deps.isDisposed?.() === false };
+		}
 		try {
 			await deps.saveDraft(draftText);
 		} catch (err) {
-			logger.warn("Failed to save session draft during teardown", { error: String(err) });
+			logger.warn("Failed to save session draft during teardown", { error: safeErrorMessage(err) });
 		}
-		await deps.disposeSession(reason);
+		let disposeError: { error: unknown } | undefined;
+		try {
+			await deps.disposeSession(reason);
+		} catch (error) {
+			disposeError = { error };
+		}
+		const errors: unknown[] = [];
+		// A refused start whose end the dispose ran all the same (the move ended meanwhile) refused nothing.
+		if (startError && !(startError.refused && deps.isDisposed?.() === true)) errors.push(startError.error);
+		if (disposeError) errors.push(disposeError.error);
+		throwStepErrors(errors, "Tearing down the session failed");
 	};
 	return (reason?: postmortem.Reason) => {
-		if (!pending) pending = run(reason);
+		if (!pending) {
+			const attempt = run(reason);
+			pending = attempt;
+			// A refused end ended nothing: the next quit or signal tears the session down again.
+			attempt.catch(() => {
+				if (pending === attempt && deps.isDisposed?.() === false) pending = undefined;
+			});
+		}
 		return pending;
 	};
 }
