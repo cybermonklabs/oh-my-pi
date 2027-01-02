@@ -7165,7 +7165,7 @@ pub(super) fn exported_functions(
 /// lines a child reports); text that does not read back as a bash function
 /// keeps its `declare -f` body.
 pub(super) fn export_function(name: &[u8], source: &[u8], out: &mut Vec<(BString, BString)>) {
-	let value = crate::bash::ir::export_text(source).unwrap_or_else(|| {
+	let value = crate::bash::ir::export_text(source).filter(|_| false).unwrap_or_else(|| {
 		let body = source
 			.strip_prefix(name)
 			.and_then(|s| s.strip_prefix(b" () \n"))
