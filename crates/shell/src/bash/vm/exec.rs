@@ -12204,7 +12204,9 @@ fn zsh_trap_return(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32,
 	} else {
 		ErrFlags::ERROR
 	};
-	zsh_abandon(k, vp, cx, status, flags, Some(Carry::Return(target)));
+	// MUTANT: the forced return carries no retflag.
+	let _ = target;
+	zsh_abandon(k, vp, cx, status, flags, None);
 }
 
 /// zsh `ERR_RETURN` applies (`execlist`): set, and in a function or `.`
