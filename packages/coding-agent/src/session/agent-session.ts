@@ -25608,16 +25608,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization. Every exit of the move ends it: one left set reads as background work
-		// still running, and a project move then refuses the session.
+		// Set up abort controller for summarization. The move's summary work ends at every exit: a controller left set
+		// reads as background work still running, and a project move then refuses the session. A move that a hook runs
+		// inside this one gives the field back to this move's controller when it ends, so an abort still reaches this
+		// move's summary; this move reads its own signal, whatever the field holds after an await.
+		const enclosingSummaryAbort = this.#branchSummaryAbortController;
 		const summaryAbortController = new AbortController();
 		this.#branchSummaryAbortController = summaryAbortController;
-		using _summaryAbort = {
-			[Symbol.dispose]: () => {
-				if (this.#branchSummaryAbortController === summaryAbortController)
-					this.#branchSummaryAbortController = undefined;
-			},
+		const endSummaryWork = (): void => {
+			if (this.#branchSummaryAbortController === summaryAbortController)
+				this.#branchSummaryAbortController = enclosingSummaryAbort;
 		};
+		using _summaryAbort = { [Symbol.dispose]: endSummaryWork };
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -25626,7 +25628,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_tree",
 				preparation,
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summaryAbortController.signal,
 			})) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
@@ -25653,7 +25655,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The summary carries the branch as text: when its model or the session's cannot see images, their
 			// descriptions stand in for them.
 			const describeFor = this.#providerBoundary.imageDescriptionModel(model);
-			const summarySignal = this.#branchSummaryAbortController.signal;
+			const summarySignal = summaryAbortController.signal;
 			if (describeFor) {
 				try {
 					await this.#providerBoundary.prepareImageDescriptions(
@@ -25663,7 +25665,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 				} catch (error) {
 					if (summarySignal.aborted) {
-						this.#branchSummaryAbortController = undefined;
+						endSummaryWork();
 						return { cancelled: true, aborted: true };
 					}
 					throw error;
@@ -25672,7 +25674,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = await generateBranchSummary(entriesToSummarize, {
 				model,
 				apiKey: this.#modelRegistry.resolver(model, this.sessionId),
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summaryAbortController.signal,
 				customInstructions: this.#obfuscateTextForProvider(options.customInstructions),
 				reserveTokens: cfgBranchSummaryReserveTokens.get(this.settings),
 				metadata: this.agent.metadataForProvider(model.provider),
@@ -25691,7 +25693,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return message;
 				},
 			});
-			this.#branchSummaryAbortController = undefined;
+			endSummaryWork();
 			if (result.aborted) {
 				return { cancelled: true, aborted: true };
 			}
@@ -25842,14 +25844,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordModelPreset();
 		this.#recordModelChoice(modelChoice);
 
-		// Update agent state — build display context to populate agent messages.
+		// Update agent state — build display context to populate agent messages. The secrets the branch references load
+		// first: a result recorded on the branch while they load is then in the context built after.
+		secretsLoadAttempted = true;
+		await this.#secrets.load(branchReferences(this.sessionManager).secretIds, this.#obfuscator?.getNamedSecrets());
 		const stateContext = this.sessionManager.buildSessionContext({
 			maxFrameDataBytes: frameDataBytesBudget(this.model),
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
-		secretsLoadAttempted = true;
-		await this.#secrets.load(branchReferences(this.sessionManager).secretIds, this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their
@@ -25868,7 +25871,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		branchAdopted = true;
 
-		this.#branchSummaryAbortController = undefined;
+		endSummaryWork();
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its
@@ -25921,12 +25924,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * branch's terminal failure and unsent input are dropped first. The live preset and `modelChoice`, the newest model
 	 * change of the branch left behind, are then recorded on the branch, before its context is built, as a move that
 	 * completes records them: a resume restores them. When `loadSecrets` is set (the failed step came before the
-	 * navigation's own load), the secrets the branch references are loaded next, as the navigation loads them; a load
-	 * that fails is logged. When recording the eval-state snapshot the rebuild appends fails, the branch's own messages
-	 * replace the left branch's as any rebuild replaces them, so a run that goes on without a prompt still restores the
-	 * active modes' instructions, and the next rebuild appends the snapshot again. When the branch's context cannot be
-	 * built (the step the navigation itself can fail at), the conversation and the state built from it are not replaced
-	 * and the failure is logged. The navigation rejects with its own failure in every case.
+	 * navigation's own load), the secrets the branch references are loaded next, as the navigation loads them, and
+	 * before the context is built, so a result recorded on the branch during the load is in it; a load that fails is
+	 * logged. From the context build on, nothing awaits. When recording the eval-state snapshot the rebuild appends
+	 * fails, the branch's own messages replace the left branch's as any rebuild replaces them, so a run that goes on
+	 * without a prompt still restores the active modes' instructions, and the next rebuild appends the snapshot again.
+	 * When the branch's context cannot be built (the step the navigation itself can fail at), the conversation and the
+	 * state built from it are not replaced and the failure is logged. The navigation rejects with its own failure in
+	 * every case.
 	 */
 	async #adoptBranchAfterFailedStep(modelChoice: ModelChangeEntry | undefined, loadSecrets: boolean): Promise<void> {
 		this.#prunedTerminalFailure = undefined;
@@ -25940,19 +25945,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		attempt("preset record", () => this.#recordModelPreset());
 		attempt("model choice record", () => this.#recordModelChoice(modelChoice));
-		let context: SessionContext;
-		try {
-			context = this.sessionManager.buildSessionContext({
-				maxFrameDataBytes: frameDataBytesBudget(this.model),
-				model: this.model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
-			});
-		} catch (error) {
-			logger.error("Building the context of the branch /tree moved to failed; the conversation was not replaced", {
-				error: String(error),
-			});
-			return;
-		}
 		if (loadSecrets) {
 			try {
 				await this.#secrets.load(
@@ -25965,6 +25957,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					error: String(error),
 				});
 			}
+		}
+		let context: SessionContext;
+		try {
+			context = this.sessionManager.buildSessionContext({
+				maxFrameDataBytes: frameDataBytesBudget(this.model),
+				model: this.model,
+				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
+			});
+		} catch (error) {
+			logger.error("Building the context of the branch /tree moved to failed; the conversation was not replaced", {
+				error: String(error),
+			});
+			return;
 		}
 		const steps: [string, () => void][] = [
 			[

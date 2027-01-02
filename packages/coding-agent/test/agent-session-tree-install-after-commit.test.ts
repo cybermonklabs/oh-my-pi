@@ -5,10 +5,12 @@
  * to all the same, so the agent's conversation must be that branch's: the next request, and every request built from
  * `session.messages`, must not send the turns of the branch the leaf left. The secrets that branch references are
  * loaded, the move's summary work ends, and a run that goes on without a prompt still gets the active modes'
- * instructions, as after a move that completes.
+ * instructions, as after a move that completes. A move that a hook runs inside another leaves the outer move its own
+ * summary work.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -170,6 +172,62 @@ async function continueAfterMoveToToolResult(failSnapshotRecord: boolean) {
 	}
 }
 
+/**
+ * A `session_before_tree` hook runs a move of its own, which the hook cancels when it runs for that inner move, and the
+ * outer move then summarizes the branch it leaves. With `abortAfterInner`, the hook aborts the branch summary once the
+ * inner move has ended, and reads whether the abort reached the outer move's signal.
+ */
+async function moveAroundInnerMove(abortAfterInner: boolean) {
+	let depth = 0;
+	let keptReply = "";
+	let inner: string | undefined;
+	let abortReachedOuter: boolean | undefined;
+	const extensionRunner = {
+		hasHandlers: (eventType: string) => eventType === "session_before_tree",
+		emitBeforeAgentStart: async () => undefined,
+		emit: async (event: { type: string; signal?: AbortSignal }) => {
+			if (event.type !== "session_before_tree") return undefined;
+			if (depth > 0) return { cancel: true };
+			depth++;
+			try {
+				inner = await ctx.session.navigateTree(keptReply).then(
+					result => (result.cancelled ? "cancelled" : "moved"),
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+			} finally {
+				depth--;
+			}
+			if (abortAfterInner) {
+				ctx.session.abortBranchSummary();
+				abortReachedOuter = event.signal?.aborted;
+			}
+			return undefined;
+		},
+	} as unknown as ExtensionRunner;
+	const ctx = await createTestSession({ inMemory: true, extensionRunner });
+	try {
+		await ctx.session.prompt(KEPT);
+		await ctx.session.waitForIdle();
+		keptReply = ctx.sessionManager.getLeafId() ?? "";
+		await ctx.session.prompt(LEFT);
+		await ctx.session.waitForIdle();
+		const outer = await ctx.session.navigateTree(keptReply, { summarize: true }).then(
+			result =>
+				result.cancelled
+					? result.aborted
+						? "aborted"
+						: "cancelled"
+					: result.summaryEntry
+						? "summarized"
+						: "moved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		return { inner, outer, abortReachedOuter };
+	} finally {
+		await ctx.cleanup();
+	}
+}
+
 describe("a /tree move whose step after the commit fails", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -240,5 +298,22 @@ describe("a /tree move whose step after the commit fails", () => {
 			continuedRequests: 1,
 			heldByContinuedRun: 1,
 		});
+	});
+});
+
+describe("a /tree move a hook runs inside another", () => {
+	it("leaves the outer move its own summary work when the inner move is cancelled", async () => {
+		// If `outer` is an error, the outer move lost its summary signal when the inner move ended.
+		expect(await moveAroundInnerMove(false)).toEqual({
+			inner: "cancelled",
+			outer: "summarized",
+			abortReachedOuter: undefined,
+		});
+	});
+
+	it("lets an abort reach the outer move's summary once the inner move ended", async () => {
+		const { inner, abortReachedOuter } = await moveAroundInnerMove(true);
+		// If `abortReachedOuter` is false, the inner move's end left no summary work to abort, or the wrong one.
+		expect({ inner, abortReachedOuter }).toEqual({ inner: "cancelled", abortReachedOuter: true });
 	});
 });

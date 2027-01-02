@@ -14,6 +14,7 @@ import {
 	type BashSpawnHook,
 	createBashTool,
 } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
@@ -806,6 +807,62 @@ describe("AgentSession bash session ownership", () => {
 			lateInConversation: false,
 		});
 	});
+
+	it.each([
+		["the move completes", undefined],
+		["a step before that load fails", "record refused"],
+	] as const)(
+		"keeps in the conversation a shell result recorded on the branch the move went to while its secrets load, when %s",
+		async (_label, fault) => {
+			createSession(
+				SessionManager.create(tempDir.path(), sessionsDir()),
+				fakeRunner({ emitUserBash: vi.fn(async () => ({ result: bashResult })) }),
+			);
+			for (const text of ["first prompt", "second prompt"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const firstReply = session.sessionManager
+				.getEntries()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!firstReply) throw new Error("Expected the first turn's reply");
+
+			if (fault) {
+				// The record the move writes once the leaf is on the branch fails, before the move loads the secrets.
+				const branch = SessionManager.prototype.branch;
+				vi.spyOn(SessionManager.prototype, "branch").mockImplementation(function (
+					this: SessionManager,
+					id: string,
+				) {
+					branch.call(this, id);
+					throw new Error(fault);
+				});
+			}
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementation(async function (
+				this: SessionSecrets,
+				...args: Parameters<SessionSecrets["load"]>
+			) {
+				// A command run for the branch the move went to ends while its secrets load.
+				await session.executeBash("during-load-command");
+				return load.apply(this, args);
+			});
+			const navigated = await session.navigateTree(firstReply.id).then(
+				result => (result.cancelled ? "cancelled" : "moved"),
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			vi.restoreAllMocks();
+
+			// If `inConversation` is false, the move installed a conversation built before the result was recorded: the
+			// journal holds the result and the next request does not.
+			expect({
+				navigated,
+				onMovedToBranch:
+					findBashEntry(session.sessionManager.getBranch(), "during-load-command")?.parentId === firstReply.id,
+				inConversation: hasBashMessage("during-load-command"),
+			}).toEqual({ navigated: fault ?? "moved", onMovedToBranch: true, inConversation: true });
+		},
+	);
 });
 
 describe("legacy spawnHook shellEnv adapter", () => {
