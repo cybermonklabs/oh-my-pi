@@ -251,9 +251,6 @@ pub fn sticky_features(
 	vp: &Vproc,
 	sticky: &Sticky,
 ) -> Result<Features, StoreError> {
-	if !sticky_differs(vp, Some(sticky)) {
-		return zsh_features(root, store, vp, Features::NONE);
-	}
 	let mut opts = emulated_options(&state::zsh_options(root, store, vp)?, sticky.mode, sticky.full);
 	for &opt in &sticky.on {
 		opts.set(opt, true);
