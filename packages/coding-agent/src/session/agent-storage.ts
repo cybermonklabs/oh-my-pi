@@ -234,8 +234,19 @@ let cancelExitCleanup: (() => void) | undefined;
 export interface AgentStorageApi {
 	/** Cached value by key; null when missing or expired. */
 	getCache(key: string): string | null;
+	/**
+	 * {@link getCache} without holding the caller's thread: on a subagent worker a blocking read waits for main's
+	 * event loop, so code that runs inside a turn reads this way.
+	 */
+	getCacheAsync(key: string): Promise<string | null>;
 	/** Set a cached value with expiry time (unix seconds). */
 	setCache(key: string, value: string, expiresAtSec: number): void;
+	/**
+	 * {@link setCache} unless a live (unexpired, non-empty) value is stored for `key`, which then keeps its value and
+	 * expiry. One step on main's agent.db: on a subagent worker it is one message, ordered with the worker's other
+	 * storage calls, and does not wait for main.
+	 */
+	setCacheIfAbsent(key: string, value: string, expiresAtSec: number): void;
 	/** Stored auth credentials, optionally filtered by provider. */
 	listAuthCredentials(provider?: string, includeDisabled?: boolean): Promise<StoredAuthCredential[]>;
 	/** Record a model use ("provider/modelId"), bumping it in the MRU order. */
@@ -1105,6 +1116,11 @@ ON CONFLICT(model_key) DO UPDATE SET
 		}
 	}
 
+	/** {@link getCache}, as the {@link AgentStorageApi} member a worker's remote storage answers asynchronously. */
+	async getCacheAsync(key: string): Promise<string | null> {
+		return this.getCache(key);
+	}
+
 	/**
 	 * Sets a cached value with expiry time (unix seconds).
 	 */
@@ -1114,6 +1130,12 @@ ON CONFLICT(model_key) DO UPDATE SET
 		} catch {
 			// Cache writes are best effort.
 		}
+	}
+
+	/** {@link AgentStorageApi.setCacheIfAbsent}: the read and the write run in one synchronous step. */
+	setCacheIfAbsent(key: string, value: string, expiresAtSec: number): void {
+		if (this.getCache(key)) return;
+		this.setCache(key, value, expiresAtSec);
 	}
 
 	/**

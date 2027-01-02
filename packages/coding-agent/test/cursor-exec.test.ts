@@ -871,7 +871,11 @@ describe("CursorExecHandlers mounted tools", () => {
 
 describe("CursorExecHandlers MCP resources", () => {
 	function filesResources(read: McpResources["readServerResource"]): McpResources {
-		return { serverNames: () => ["files"], getServerResources: async () => undefined, readServerResource: read };
+		return {
+			serverNames: async () => ["files"],
+			getServerResources: async () => undefined,
+			readServerResource: read,
+		};
 	}
 	const textResources = (text: () => string) =>
 		filesResources(async (_name, uri) => ({ contents: [{ uri, text: text() }] }));
@@ -891,7 +895,7 @@ describe("CursorExecHandlers MCP resources", () => {
 		// Every entry carries its server name, since that is how Cursor addresses the read.
 		const h = bridge({
 			mcpResources: {
-				serverNames: () => ["docs", "issues"],
+				serverNames: async () => ["docs", "issues"],
 				getServerResources: async name =>
 					name === "docs"
 						? { resources: [{ uri: "docs://readme", name: "README", mimeType: "text/markdown" }] }
@@ -912,7 +916,7 @@ describe("CursorExecHandlers MCP resources", () => {
 		let loaded = false;
 		const h = bridge({
 			mcpResources: {
-				serverNames: () => ["slow"],
+				serverNames: async () => ["slow"],
 				getServerResources: async () => {
 					await discovery.promise;
 					loaded = true;
@@ -1437,7 +1441,7 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 				tools: new Map<string, Tool>([["mcp__deploy_app", mcpTool]]),
 				getToolContext: () => ({ settings, toolNames: ["mcp__deploy_app"] }) as AgentToolContext,
 				mcpResources: {
-					serverNames: () => ["files"],
+					serverNames: async () => ["files"],
 					getServerResources: async () => undefined,
 					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
 				},

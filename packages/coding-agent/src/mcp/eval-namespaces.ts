@@ -37,7 +37,7 @@ import namespaceGroupDocs from "../prompts/tools/mcp-namespace-group.md" with { 
 import namespaceHint from "../prompts/tools/mcp-namespace-hint.md" with { type: "text" };
 import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
-import type { MCPManagerApi } from "./manager";
+import type { MCPManagerApi, MCPResourceCatalog } from "./manager";
 import { buildMCPServerTrees, type MCPTreeMember, mcpToolRoute, PYTHON_KEYWORDS } from "./namespaces";
 
 /** Eval bridge op a namespace method calls with an {@link MCPNamespaceCall}. */
@@ -47,7 +47,7 @@ export const EVAL_MCP_BRIDGE_NAME = "__mcp__";
 const MAX_LISTED_RESOURCES = 100;
 
 /** Resource catalog the docs list; the live MCP manager, which changes as discovery settles. */
-export type MCPResourceSource = Pick<MCPManagerApi, "getServerResources" | "ensureServerResources">;
+export type MCPResourceSource = Pick<MCPManagerApi, "getResourceCatalogsAsync" | "ensureServerResources">;
 
 /**
  * Lowercase identifiers a namespace global must not take: either language's
@@ -227,12 +227,36 @@ function namespacePrelude(
 		Object.fromEntries(methods.map(method => [method.name, method.tool.name]));
 	const methods = toMap(namespace.methods);
 	const groups = Object.fromEntries(namespace.groups.map(group => [group.name, toMap(group.methods)]));
-	// Load the resource catalogs now, so the docs list them by the time they are read.
-	for (const server of namespace.servers) {
-		resources?.()
-			?.ensureServerResources(server)
-			.catch(error => logger.debug("MCP namespace resources unavailable", { server, error: String(error) }));
-	}
+	// The docs list the resources from this copy of the servers' catalogs: a read of the docs cannot wait, and on a
+	// subagent worker a blocking read of main's catalogs would hold the thread mid-turn. `refresh` fills it once the
+	// catalogs load (started now, so the docs list them by the time they are read), again after each read of the
+	// docs, and before a `help://eval/<name>` read of these docs, which waits for it.
+	let catalogs = new Map<string, MCPResourceCatalog>();
+	let refreshing: Promise<void> | undefined;
+	const refresh = (): Promise<void> => {
+		const source = resources?.();
+		if (!source) return Promise.resolve();
+		refreshing ??= (async () => {
+			try {
+				const servers = namespace.servers;
+				const loads = await Promise.allSettled(servers.map(server => source.ensureServerResources(server)));
+				for (const [index, load] of loads.entries()) {
+					if (load.status !== "rejected") continue;
+					logger.debug("MCP namespace resources unavailable", {
+						server: servers[index],
+						error: String(load.reason),
+					});
+				}
+				catalogs = new Map((await source.getResourceCatalogsAsync()).map(catalog => [catalog.name, catalog]));
+			} catch (error) {
+				logger.debug("MCP namespace resources unavailable", { servers: namespace.servers, error: String(error) });
+			} finally {
+				refreshing = undefined;
+			}
+		})();
+		return refreshing;
+	};
+	void refresh();
 	// Schemas are printed once, on the first read: large servers are costly to print.
 	const schemas = new Map<AgentTool, MethodDoc>();
 	const methodDocs = (methods: readonly MCPNamespaceMethod[]): MethodDoc[] =>
@@ -253,10 +277,10 @@ function namespacePrelude(
 	const definition: EvalPreludeDefinition = {
 		name: namespace.name,
 		get documentation() {
-			// Resources are read live: a server's list changes without its tools changing.
-			const source = resources?.();
+			// Resources change without the tools changing: the next read sees what this one starts reading.
+			void refresh();
 			const listed = namespace.servers.flatMap(server => {
-				const catalog = source?.getServerResources(server);
+				const catalog = catalogs.get(server);
 				if (!catalog) return [];
 				return [
 					...catalog.resources.map(resource => ({
@@ -287,6 +311,7 @@ function namespacePrelude(
 				omittedResources: Math.max(0, listed.length - MAX_LISTED_RESOURCES),
 			});
 		},
+		refreshDocumentation: refresh,
 		summary,
 		javascript: `${namespaceJavascript.trim()}(${JSON.stringify({ name: namespace.name, methods, groups })});\n`,
 		// Names and methods are `[a-z0-9_]` identifiers and registry keys, so the JSON is a valid Python literal.

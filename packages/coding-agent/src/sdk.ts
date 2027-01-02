@@ -1850,6 +1850,24 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 // Factory
 
 /**
+ * Cursor's resource frames, answered from `manager`'s live connections. The catalog reads are async: on a subagent
+ * worker a frame arrives mid-turn, where a blocking read of main's manager would hold every session on the thread.
+ */
+export function cursorMcpResourceAdapter(manager: MCPManagerApi): CursorMcpResourceAdapter {
+	return {
+		serverNames: async () => (await manager.getResourceCatalogsAsync()).map(catalog => catalog.name),
+		getServerResources: async name => {
+			// The manager registers a server's tools before its background
+			// resource load finishes, so a frame arriving in that window
+			// would read an empty cache and report "advertises nothing".
+			await manager.ensureServerResources(name);
+			return (await manager.getResourceCatalogsAsync()).find(catalog => catalog.name === name);
+		},
+		readServerResource: (name, uri) => manager.readServerResource(name, uri),
+	};
+}
+
+/**
  * Build LoadedCustomCommand entries for all MCP prompts across connected servers.
  * These are re-created whenever prompts change (setOnPromptsChanged callback).
  */
@@ -5008,17 +5026,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Cursor's resource frames ask what THIS client's servers advertise; only
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
-		const cursorMcpResources: CursorMcpResourceAdapter | undefined = mcpManager && {
-			serverNames: () => mcpManager.getConnectedServers(),
-			getServerResources: async name => {
-				// The manager registers a server's tools before its background
-				// resource load finishes, so a frame arriving in that window
-				// would read an empty cache and report "advertises nothing".
-				await mcpManager.ensureServerResources(name);
-				return mcpManager.getServerResources(name);
-			},
-			readServerResource: (name, uri) => mcpManager.readServerResource(name, uri),
-		};
+		const cursorMcpResources = mcpManager && cursorMcpResourceAdapter(mcpManager);
 		const cursorExecHandlers = async () => {
 			const [{ CursorExecHandlers }, { createBridgeEditTool, createBridgeGrepFactory }] = await Promise.all([
 				import("./cursor"),
@@ -5130,6 +5138,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			lock: hintLock,
 		});
+		// A subagent worker answers the instructions from its copy of main's; its first read lands here, before the
+		// system prompt is built, and does not hold the worker's thread (other sessions on it may be mid-turn).
+		await mcpManager?.refreshServerInstructions();
 		// Instructions from MCP servers the host connects outside `mcpManager`
 		// (ACP client-declared servers); installed via
 		// `AgentSession.setMcpServerInstructionsSource`.
@@ -6761,6 +6772,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
+			refreshMcpServerInstructions: () => mcpManager?.refreshServerInstructions() ?? Promise.resolve(false),
 			getMcpServerInstructions: () => {
 				const raw = readMcpServerInstructions();
 				if (!raw || raw.size === 0) return raw;
@@ -6773,7 +6785,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
-			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
+			isMcpServerDormant: name => mcpManager?.isServerDormant(name) === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},

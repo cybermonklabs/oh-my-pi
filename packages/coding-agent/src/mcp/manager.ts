@@ -313,6 +313,11 @@ export interface MCPManagerApi {
 	 */
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
 	/**
+	 * {@link getTools} for code inside a turn: on a subagent worker it does not hold the thread while main's event
+	 * loop is busy.
+	 */
+	getToolsAsync(scope?: MCPToolScope): Promise<CustomTool<TSchema, MCPToolDetails>[]>;
+	/**
 	 * Open the view of the session `scope` names. A view opened for the first
 	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
 	 * sees what its spawner saw; reopening a view still open keeps what it was granted.
@@ -343,14 +348,21 @@ export interface MCPManagerApi {
 	 * callback runs. Calls not attributed belong to the owning session.
 	 */
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void;
+	/** {@link trackToolCall} for a call inside a turn: on a subagent worker neither step waits for main's event loop. */
+	trackToolCallAsync(scope: MCPToolScope, toolCallId: string): Promise<() => void>;
 	/** Subscribe to tool-set changes; returns an unsubscribe fn. */
 	addToolsChangedListener(listener: () => void): () => void;
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
 	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
-	/** Names of currently connected servers. */
+	/** Names of currently connected servers. On a subagent worker it holds the thread until main answers. */
 	getConnectedServers(): string[];
-	/** Cached resources/templates of one server. */
+	/** Cached resources/templates of one server. On a subagent worker it holds the thread until main answers. */
 	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
+	/**
+	 * Every connected server's cached catalog, in {@link getConnectedServers} order, read at one moment. For code
+	 * inside a turn: on a subagent worker it does not hold the thread while main's event loop is busy.
+	 */
+	getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]>;
 	/** Wait until one server's resource catalog is loaded. */
 	ensureServerResources(name: string): Promise<void>;
 	/** Wait for in-flight connection attempts. */
@@ -361,8 +373,16 @@ export interface MCPManagerApi {
 		uri: string,
 		options?: MCPInputRequestOptions,
 	): Promise<MCPResourceReadResult | undefined>;
-	/** Server-provided instructions by server name. */
+	/**
+	 * Server-provided instructions by server name. A subagent worker answers from its copy, which
+	 * {@link refreshServerInstructions} keeps; it is empty before the first refresh lands.
+	 */
 	getServerInstructions(): Map<string, string>;
+	/**
+	 * Bring the instructions {@link getServerInstructions} answers up to date; resolves whether they changed. A
+	 * manager that reads them live answers false.
+	 */
+	refreshServerInstructions(): Promise<boolean>;
 	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
 	reconcileBrowserFilter(enabled: boolean): Promise<void>;
 	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
@@ -375,6 +395,22 @@ export interface MCPManagerApi {
 	listServers(): MCPServerSummary[];
 	/** One server's detail, undefined when unknown. */
 	describeServer(name: string): MCPServerDetail | undefined;
+	/**
+	 * Whether `name` is a lazy server that waits for its first use ({@link MCPServerSummary.dormant}). A session asks at
+	 * every step that finds a known server's instructions gone, so a subagent worker answers from the copy
+	 * {@link refreshServerInstructions} keeps, without a blocking call to main.
+	 */
+	isServerDormant(name: string): boolean;
+}
+
+/**
+ * One connected server's cached catalog ({@link MCPManagerApi.getResourceCatalogsAsync}). Plain data (crosses worker
+ * threads).
+ */
+export interface MCPResourceCatalog {
+	name: string;
+	resources: MCPResource[];
+	templates: MCPResourceTemplate[];
 }
 
 /** Where a server in {@link MCPManagerApi.listServers} comes from. */
@@ -1584,6 +1620,10 @@ export class MCPManager implements MCPManagerApi {
 		};
 	}
 
+	async trackToolCallAsync(scope: MCPToolScope, toolCallId: string): Promise<() => void> {
+		return this.trackToolCall(scope, toolCallId);
+	}
+
 	/** Tools in `tools` that `name` does not serve yet start visible to no scope, each a new entry with a new id. */
 	#scopeAddedTools(name: string, tools: readonly CustomTool<TSchema, MCPToolDetails>[]): void {
 		const previous = new Set(this.#tools.filter(tool => tool.mcpServerName === name).map(tool => tool.mcpToolName));
@@ -1682,6 +1722,10 @@ export class MCPManager implements MCPManagerApi {
 			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
 			return entry === undefined || entry.scopes.has(scope);
 		});
+	}
+
+	async getToolsAsync(scope?: MCPToolScope): Promise<CustomTool<TSchema, MCPToolDetails>[]> {
+		return this.getTools(scope);
 	}
 
 	/**
@@ -1940,6 +1984,10 @@ export class MCPManager implements MCPManagerApi {
 			detail.instructions = connection.instructions;
 		}
 		return detail;
+	}
+
+	isServerDormant(name: string): boolean {
+		return this.describeServer(name)?.dormant === true;
 	}
 
 	#summarize(name: string): MCPServerSummary {
@@ -2868,6 +2916,14 @@ export class MCPManager implements MCPManagerApi {
 		this.#emitCatalogChange({ serverName: name, kind: "prompts" });
 	}
 
+	/** Reads {@link getConnectedServers} and their {@link getServerResources} here, so it never waits. */
+	async getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]> {
+		return this.getConnectedServers().flatMap(name => {
+			const catalog = this.getServerResources(name);
+			return catalog ? [{ name, ...catalog }] : [];
+		});
+	}
+
 	/**
 	 * Get resources and templates for a specific server.
 	 */
@@ -2931,6 +2987,11 @@ export class MCPManager implements MCPManagerApi {
 		}
 		instructions.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 		return new Map(instructions);
+	}
+
+	/** {@link getServerInstructions} reads the connections live, so there is no copy to refresh. */
+	async refreshServerInstructions(): Promise<boolean> {
+		return false;
 	}
 
 	/**

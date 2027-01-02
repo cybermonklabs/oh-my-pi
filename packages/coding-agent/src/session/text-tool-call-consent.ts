@@ -133,6 +133,11 @@ export class TextToolCallConsent {
 	readonly #noticed = new Set<string>();
 	/** Models known to make native calls, so each is stored once. */
 	readonly #nativeCallers = new Set<string>();
+	/**
+	 * Resets ({@link set} with `undefined`) by model. A read of agent.db that began before a reset does not bring back
+	 * what the reset forgot.
+	 */
+	readonly #resets = new Map<string, number>();
 
 	constructor(host: TextToolCallConsentHost) {
 		this.#host = host;
@@ -144,24 +149,31 @@ export class TextToolCallConsent {
 		const key = modelKey(model);
 		cfgToolsTextToolCallModels.setEntry(settings, key, allowed);
 		if (allowed !== undefined) return;
+		this.#resets.set(key, this.#resetsOf(key) + 1);
 		this.#asked.delete(key);
 		this.#nativeCallers.delete(key);
 		settings.getStorage()?.setCache(NATIVE_CALLER_CACHE_PREFIX + key, "", 0);
 	}
 
+	#resetsOf(key: string): number {
+		return this.#resets.get(key) ?? 0;
+	}
+
 	/** One line on whether `model`'s text calls run, and why. */
-	status(model: Model<Api>): string {
-		const { settings } = this.#host;
+	async status(model: Model<Api>): Promise<string> {
 		const key = modelKey(model);
 		if (hasKnownNativeToolCalls(model)) {
 			return `Text tool calls for ${preview(key)}: off. This host supports regular tool calls, so they cannot be turned on.`;
 		}
+		// Read first: the line describes the state as it is once the read is back.
+		await this.#loadNativeCall(key);
+		const { settings } = this.#host;
 		const authority = settings.grantAuthority();
 		const own = cfgToolsTextToolCallModels.get(authority)[key] !== undefined;
 		const state = `Text tool calls for ${preview(key)}: ${textToolCallsAllowed(settings, model) ? "on (dangerous)" : "off"}`;
 		if (own) return `${state}, set for this model.`;
 		if (cfgToolsTextToolCalls.isConfigured(authority)) return `${state}, from ${cfgToolsTextToolCalls.id}.`;
-		return this.#madeNativeCall(key)
+		return this.#nativeCallers.has(key)
 			? `${state}. It makes regular tool calls, so it does not need them.`
 			: `${state}.`;
 	}
@@ -172,21 +184,36 @@ export class TextToolCallConsent {
 		this.#host.notice(attempt + hint);
 	}
 
-	/** Remembers that `model` made a native tool call. */
+	/**
+	 * Remembers that `model` made a native tool call. Runs inside a turn, so it does not wait for agent.db: this session
+	 * counts the call at once, and agent.db gets the entry unless an earlier session's entry is stored, which keeps its
+	 * expiry. On main the entry is written before this returns, as another session there may read it next; on a
+	 * subagent worker the write is one message to main, ordered with the worker's other storage calls (a reset after it
+	 * lands after it).
+	 */
 	noteNativeCall(model: Model<Api>): void {
 		const key = modelKey(model);
-		if (this.#madeNativeCall(key)) return;
+		if (this.#nativeCallers.has(key)) return;
 		this.#nativeCallers.add(key);
 		this.#host.settings
 			.getStorage()
-			?.setCache(NATIVE_CALLER_CACHE_PREFIX + key, "1", Math.floor(Date.now() / 1000) + NATIVE_CALLER_TTL_SEC);
+			?.setCacheIfAbsent(
+				NATIVE_CALLER_CACHE_PREFIX + key,
+				"1",
+				Math.floor(Date.now() / 1000) + NATIVE_CALLER_TTL_SEC,
+			);
 	}
 
-	#madeNativeCall(key: string): boolean {
-		if (this.#nativeCallers.has(key)) return true;
-		if (!this.#host.settings.getStorage()?.getCache(NATIVE_CALLER_CACHE_PREFIX + key)) return false;
-		this.#nativeCallers.add(key);
-		return true;
+	/**
+	 * Counts `key` among the native callers when agent.db holds an earlier session's entry for it. The read does not
+	 * hold the thread, so callers decide on {@link #nativeCallers} after it: a call noted while it was out counts.
+	 */
+	async #loadNativeCall(key: string): Promise<void> {
+		if (this.#nativeCallers.has(key)) return;
+		const resets = this.#resetsOf(key);
+		const stored = await this.#host.settings.getStorage()?.getCacheAsync(NATIVE_CALLER_CACHE_PREFIX + key);
+		// An entry a reset cleared while the read was out does not count.
+		if (stored && resets === this.#resetsOf(key)) this.#nativeCallers.add(key);
 	}
 
 	/**
@@ -196,23 +223,18 @@ export class TextToolCallConsent {
 	 */
 	async ask(trigger: TextToolCallTrigger, model: Model<Api>, signal?: AbortSignal): Promise<boolean> {
 		if (hasKnownNativeToolCalls(model)) return false;
+		const key = modelKey(model);
 		const { settings } = this.#host;
 		const attempt = describe(trigger, model);
-		if (textToolCallsAllowed(settings, model)) {
-			// Allowed, so what was refused lacked its intent; there is nothing to ask.
-			if (trigger.kind === "calls") this.#notify(attempt);
-			return true;
+		// What is decided without agent.db is decided before reading it, as on main before. Only an open question
+		// reads it; the decision is then made again on the state as it is once the read is back: a native call, a
+		// setting, an abort or a reset made while it was out all count.
+		let decided = this.#decide(trigger, model, attempt, signal);
+		if (decided === undefined && trigger.kind !== "dialect") {
+			await this.#loadNativeCall(key);
+			decided = this.#decide(trigger, model, attempt, signal);
 		}
-		const key = modelKey(model);
-		const authority = settings.grantAuthority();
-		if (
-			signal?.aborted ||
-			cfgToolsTextToolCalls.isConfigured(authority) ||
-			cfgToolsTextToolCallModels.get(authority)[key] !== undefined ||
-			(trigger.kind !== "dialect" && this.#madeNativeCall(key))
-		) {
-			return false;
-		}
+		if (decided !== undefined) return decided;
 		const ui = this.#asked.has(key) ? undefined : this.#host.ui();
 		if (!ui) {
 			this.#notify(
@@ -247,5 +269,31 @@ export class TextToolCallConsent {
 			logger.warn("Text tool call prompt failed", { error: String(error) });
 		}
 		return textToolCallsAllowed(settings, model);
+	}
+
+	/** {@link ask}'s answer when no question is open, from what is known now; undefined when the user is to be asked. */
+	#decide(
+		trigger: TextToolCallTrigger,
+		model: Model<Api>,
+		attempt: string,
+		signal: AbortSignal | undefined,
+	): boolean | undefined {
+		const { settings } = this.#host;
+		if (textToolCallsAllowed(settings, model)) {
+			// Allowed, so what was refused lacked its intent; there is nothing to ask.
+			if (trigger.kind === "calls") this.#notify(attempt);
+			return true;
+		}
+		const key = modelKey(model);
+		const authority = settings.grantAuthority();
+		if (
+			signal?.aborted ||
+			cfgToolsTextToolCalls.isConfigured(authority) ||
+			cfgToolsTextToolCallModels.get(authority)[key] !== undefined ||
+			(trigger.kind !== "dialect" && this.#nativeCallers.has(key))
+		) {
+			return false;
+		}
+		return undefined;
 	}
 }

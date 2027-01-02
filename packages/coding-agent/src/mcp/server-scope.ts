@@ -9,6 +9,7 @@ import type { MCPToolDetails } from "../tools/details/mcp";
 import type {
 	MCPManagerApi,
 	MCPMountOptions,
+	MCPResourceCatalog,
 	MCPServerDetail,
 	MCPServerSummary,
 	MCPToolGrant,
@@ -80,6 +81,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return this.base.getTools(scope).filter(tool => this.#has(tool.mcpServerName));
 	}
 
+	async getToolsAsync(scope?: MCPToolScope): Promise<CustomTool<TSchema, MCPToolDetails>[]> {
+		return (await this.base.getToolsAsync(scope)).filter(tool => this.#has(tool.mcpServerName));
+	}
+
 	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean {
 		return this.base.openToolScope(scope, seed);
 	}
@@ -94,6 +99,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
 		return this.base.trackToolCall(scope, toolCallId);
+	}
+
+	trackToolCallAsync(scope: MCPToolScope, toolCallId: string): Promise<() => void> {
+		return this.base.trackToolCallAsync(scope, toolCallId);
 	}
 
 	addToolsChangedListener(listener: () => void): () => void {
@@ -112,6 +121,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
 		return this.#has(name) ? this.base.getServerResources(name) : undefined;
+	}
+
+	async getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]> {
+		return (await this.base.getResourceCatalogsAsync()).filter(catalog => this.#has(catalog.name));
 	}
 
 	async ensureServerResources(name: string): Promise<void> {
@@ -136,6 +149,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 			if (this.#has(name)) scoped.set(name, text);
 		}
 		return scoped;
+	}
+
+	refreshServerInstructions(): Promise<boolean> {
+		return this.base.refreshServerInstructions();
 	}
 
 	reconcileBrowserFilter(enabled: boolean): Promise<void> {
@@ -167,5 +184,9 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	describeServer(name: string): MCPServerDetail | undefined {
 		return this.#has(name) ? this.base.describeServer(name) : undefined;
+	}
+
+	isServerDormant(name: string): boolean {
+		return this.#has(name) && this.base.isServerDormant(name);
 	}
 }

@@ -44,7 +44,7 @@ import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
-import { trackWorkerSubscription } from "./support";
+import { trackWorkerRelease, trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
 import { MCP_MANAGER_KIND, type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "./mcp-remote";
 import { toWorkerTelemetryConfig } from "./telemetry";
@@ -385,6 +385,8 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
 			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
+		trackToolCallAsync: (manager, scope, toolCallId) =>
+			trackWorkerRelease(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
 		onToolsChanged: (manager, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
@@ -399,10 +401,17 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 			),
 		connectedServers: manager => manager.getConnectedServers(),
 		serverResources: (manager, name) => manager.getServerResources(name),
+		resourceCatalogs: manager => manager.getResourceCatalogsAsync(),
 		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
-		serverInstructions: manager => manager.getServerInstructions(),
+		serverInstructionsState: manager => ({
+			instructions: manager.getServerInstructions(),
+			dormant: manager
+				.listServers()
+				.filter(server => server.dormant)
+				.map(server => server.name),
+		}),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
 		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
 		unmountServer: (manager, name) => manager.unmountServer(name),

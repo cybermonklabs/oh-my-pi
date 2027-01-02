@@ -20,11 +20,20 @@
  * the server only starts when run as the entry module (`import.meta.main`), so
  * importing the constant never spawns a server in the test process.
  */
+import * as fs from "node:fs";
 import * as readline from "node:readline";
 
 /** Sentinel the test greps for in the rebuilt system prompt. */
 export const SERVER_INSTRUCTIONS =
 	"INSTR_FIXTURE_SENTINEL_3f9a2c: when this server is connected, always greet in Latin.";
+
+/** Names a file whose text the server reports as its instructions, read at each `initialize` (a restart reads it again). */
+export const INSTRUCTIONS_FILE_ENV = "OMP_TEST_MCP_INSTRUCTIONS_FILE";
+
+function serverInstructions(): string {
+	const file = process.env[INSTRUCTIONS_FILE_ENV];
+	return file ? fs.readFileSync(file, "utf8") : SERVER_INSTRUCTIONS;
+}
 
 /** Default advertised tool; bounded and Context Mode fixture modes replace it. */
 export const TOOL_NAME = "do`thing";
@@ -36,6 +45,11 @@ const CONTEXT_MODE_TOOL_NAME = "ctx_execute";
 export const BOUNDED_GUIDANCE_TOOL_COUNT = 65;
 /** Gives the default tool a schema whose rendered docs exceed the per-device prompt cap. */
 export const OVERSIZED_SCHEMA_MODE = "--oversized-schema";
+/** Set (to any value): the server also declares resources and serves {@link RESOURCE_URI}. */
+export const RESOURCES_ENV = "OMP_TEST_MCP_RESOURCES";
+/** The one resource a server under {@link RESOURCES_ENV} advertises, and its text. */
+export const RESOURCE_URI = "review://catalog/item";
+export const RESOURCE_TEXT = "resource read succeeded";
 
 function defaultInputSchema(): Record<string, unknown> {
 	if (!process.argv.includes(OVERSIZED_SCHEMA_MODE)) {
@@ -64,10 +78,10 @@ function buildResult(method: string): Record<string, unknown> {
 			return {
 				protocolVersion: "2025-03-26",
 				serverInfo: { name: "instr-fixture", version: "1.0.0" },
-				// Declare only the tools capability so the client never probes
-				// resources/list or prompts/list — keeps the fixture minimal.
-				capabilities: { tools: {} },
-				...(contextModeWithoutInstructions ? {} : { instructions: SERVER_INSTRUCTIONS }),
+				// Declare only the tools capability (and resources under RESOURCES_ENV) so the
+				// client never probes prompts/list — keeps the fixture minimal.
+				capabilities: process.env[RESOURCES_ENV] ? { tools: {}, resources: {} } : { tools: {} },
+				...(contextModeWithoutInstructions ? {} : { instructions: serverInstructions() }),
 			};
 		case "tools/list": {
 			const tools = process.argv.includes(BOUNDED_GUIDANCE_MODE)
@@ -90,6 +104,12 @@ function buildResult(method: string): Record<string, unknown> {
 					];
 			return { tools };
 		}
+		case "resources/list":
+			return { resources: [{ uri: RESOURCE_URI, name: "Review resource", mimeType: "text/plain" }] };
+		case "resources/templates/list":
+			return { resourceTemplates: [] };
+		case "resources/read":
+			return { contents: [{ uri: RESOURCE_URI, mimeType: "text/plain", text: RESOURCE_TEXT }] };
 		case "tools/call":
 			return { content: [{ type: "text", text: TOOL_RESULT }], isError: false };
 		default:
