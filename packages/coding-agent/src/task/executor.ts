@@ -6710,6 +6710,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
 				isolated: worktree !== undefined || undefined,
+				// A cold revive otherwise takes the root's LSP value, which turns LSP back on for a spawn without it.
+				enableLsp: lspEnabled ? undefined : false,
 				parentToolCallId: options.parentToolCallId,
 			});
 

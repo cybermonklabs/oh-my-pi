@@ -629,6 +629,8 @@ export interface PersistedSessionInit {
 	cacheRetention?: CacheRetentionSettingValue;
 	/** True when the subagent ran inside an isolation worktree: never revivable, transcript-only after park. Absent on older files. */
 	isolated?: boolean;
+	/** False when the spawn ran with LSP off, which a cold revive keeps; absent when it ran with LSP on, or on older files. */
+	enableLsp?: false;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	/** Plain-data spawn inputs that some builds store. Kept as stored, so that a build that reads them still finds them. */

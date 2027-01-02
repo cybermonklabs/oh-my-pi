@@ -605,7 +605,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// createAgentSession default to wildcard ("*").
 			spawns: init.spawns ?? "",
 			hasUI: false,
-			enableLsp: restrictToolNames ? false : spec.enableLsp,
+			// The spawn's LSP value, where it had LSP off; the root's otherwise. A stored value never turns LSP on.
+			enableLsp: restrictToolNames || init.enableLsp === false ? false : spec.enableLsp,
 			...(restrictToolNames
 				? {
 						enableIrc: false,
