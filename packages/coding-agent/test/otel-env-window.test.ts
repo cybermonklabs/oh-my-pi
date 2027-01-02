@@ -73,7 +73,7 @@ async function runProbe(mode: ProbeMode, extraAgentEnv: string[] = []) {
 						...extraAgentEnv,
 					].join("\n"),
 		);
-		const proc = Bun.spawn([process.execPath, probePath, mode], {
+		const proc = Bun.spawn([process.execPath, probePath, mode, `http://127.0.0.1:${server.port}`], {
 			cwd,
 			env: {
 				// Drop every inherited OTEL_* name, not a fixed list: a developer's shell may export

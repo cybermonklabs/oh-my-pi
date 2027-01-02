@@ -17,6 +17,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import {
+	allowTelemetryReceiverForTests,
 	createTelemetryExportConfig,
 	flushTelemetryExport,
 	initTelemetryExport,
@@ -135,6 +136,8 @@ const server = Bun.serve({
 });
 
 const base = `http://localhost:${server.port}`;
+// A test process exports only to a receiver it declared.
+allowTelemetryReceiverForTests(base);
 process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${base}/v1/logs`;
 process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = `${base}/v1/metrics`;
 process.env.OTEL_SERVICE_NAME = "oh-my-pi-signals-probe";

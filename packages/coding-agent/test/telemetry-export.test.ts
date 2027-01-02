@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTelemetryExport, isTelemetryExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-export";
 import { estimateProviderCost } from "@oh-my-pi/pi-coding-agent/telemetry-export-otlp";
 import { cfgTelemetryOtlpExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-settings";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const OTEL_KEYS = [
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -134,6 +135,121 @@ it("names the OS hostname as host.name unless OTEL_RESOURCE_ATTRIBUTES names a h
 	expect(detected).toMatchObject({ "tenant.id": "acme", "k8s.pod.name": "pod-from-env", "host.name": os.hostname() });
 	expect(given).toMatchObject({ "tenant.id": "acme", "host.name": "host-from-env" });
 }, 20_000);
+
+/**
+ * Run the inherited-collector probe under the test runtime against a stand-in for a developer's own collector,
+ * named the way the developer's shell names it.
+ */
+async function runInheritedProbe(mode?: string) {
+	const received: string[] = [];
+	const collector = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			if ((await req.arrayBuffer()).byteLength > 0) received.push(new URL(req.url).pathname);
+			return new Response('{"partialSuccess":{}}', { headers: { "content-type": "application/json" } });
+		},
+	});
+	try {
+		const probe = fileURLToPath(new URL("./otel-inherited-probe.ts", import.meta.url));
+		const proc = Bun.spawn([process.execPath, probe, ...(mode ? [mode] : [])], {
+			env: {
+				...(await cleanProbeEnv()),
+				PI_TEST_RUNTIME: "1",
+				OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${collector.port}`,
+			},
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const output = await new Response(proc.stdout).text();
+		const code = await proc.exited;
+		const line = output.split("\n").find(entry => entry.startsWith("PROBE: "));
+		if (!line) throw new Error(`probe printed no result (exit ${code}): ${output}`);
+		const result: { testRuntime: boolean; enabled: boolean; ownReceived: string[] } = JSON.parse(
+			line.slice("PROBE: ".length),
+		);
+		return { ...result, received: received.sort() };
+	} finally {
+		await collector.stop(true);
+	}
+}
+
+it("sends nothing to a collector a test process only inherited", async () => {
+	expect(await runInheritedProbe()).toEqual({ testRuntime: true, enabled: false, ownReceived: [], received: [] });
+}, 15_000);
+
+it("sends only to the signal's declared receiver, not to the inherited collector", async () => {
+	expect(await runInheritedProbe("own-receiver")).toEqual({
+		testRuntime: true,
+		enabled: true,
+		ownReceived: ["/v1/traces"],
+		received: [],
+	});
+}, 15_000);
+
+it("sends nothing when the declaration is withdrawn while the exporters load", async () => {
+	expect(await runInheritedProbe("withdrawn")).toEqual({
+		testRuntime: true,
+		enabled: false,
+		ownReceived: [],
+		received: [],
+	});
+}, 15_000);
+
+it("sends nothing from a test run whose NODE_ENV the caller set to something else", async () => {
+	const received: string[] = [];
+	const collector = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			if ((await req.arrayBuffer()).byteLength > 0) received.push(new URL(req.url).pathname);
+			return new Response('{"partialSuccess":{}}', { headers: { "content-type": "application/json" } });
+		},
+	});
+	try {
+		const probe = fileURLToPath(new URL("./fixtures/otel-test-runner-probe.ts", import.meta.url));
+		const proc = Bun.spawn([process.execPath, "test", probe], {
+			cwd: fileURLToPath(new URL("..", import.meta.url)),
+			env: {
+				...(await cleanProbeEnv()),
+				PI_TEST_RUNTIME: undefined,
+				NODE_ENV: "development",
+				OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${collector.port}`,
+			},
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const output = await new Response(proc.stdout).text();
+		const code = await proc.exited;
+		const line = output.split("\n").find(entry => entry.startsWith("PROBE: "));
+		if (!line) throw new Error(`probe printed no result (exit ${code}): ${output}`);
+		expect(JSON.parse(line.slice("PROBE: ".length))).toEqual({ runner: true, runtime: false, enabled: false });
+		expect(received).toEqual([]);
+	} finally {
+		await collector.stop(true);
+	}
+}, 30_000);
+
+it("keeps the endpoint's credentials out of the line that says why", async () => {
+	const endpoint = "http://omp:a-password@127.0.0.1:9/otlp?token=a-token";
+	process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = endpoint;
+	const debug = spyOn(logger, "debug").mockImplementation(() => {});
+	try {
+		await initTelemetryExport(true);
+		expect(isTelemetryExportEnabled()).toBe(false);
+		// The trace signal alone: a developer's own `.env` may name a generic endpoint, which the log and metric
+		// signals then decline with a line of their own.
+		const lines = debug.mock.calls.filter(call => String(call[0]).startsWith("OTEL trace export disabled"));
+		expect(lines).toHaveLength(1);
+		expect(JSON.stringify(lines[0])).not.toContain("a-password");
+		expect(JSON.stringify(lines[0])).not.toContain("a-token");
+		expect(lines[0]?.[1]).toEqual({ origin: "http://127.0.0.1:9" });
+	} finally {
+		debug.mockRestore();
+	}
+});
 
 describe("estimateProviderCost", () => {
 	// A Codex subscription request: OTel labels the provider `openai`, and the

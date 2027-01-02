@@ -5,6 +5,7 @@
  */
 
 import {
+	allowTelemetryReceiverForTests,
 	flushTelemetryExport,
 	initTelemetryExport,
 	isTelemetryExportEnabled,
@@ -30,6 +31,8 @@ const server = Bun.serve({
 });
 
 const base = `http://localhost:${server.port}`;
+// Declared, so only the console exporter selection keeps the export off.
+allowTelemetryReceiverForTests(base);
 process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = `${base}/v1/traces`;
 process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `${base}/v1/logs`;
 process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = `${base}/v1/metrics`;
