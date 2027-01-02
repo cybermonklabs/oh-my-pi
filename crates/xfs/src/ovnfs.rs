@@ -200,8 +200,8 @@ async fn grep_at(socket: &Path, dir: &Path, opts: &GrepOptions) -> Option<GrepRe
 				path:      m.path,
 				line:      m.line,
 				text:      m.text,
-				before:    context(m.before),
-				after:     context(m.after),
+				before:    context(m.before, opts.max_columns),
+				after:     context(m.after, opts.max_columns),
 				truncated: m.truncated,
 				column:    m.column.filter(|&column| column > 0),
 				count:     count.then_some(m.count),
@@ -217,12 +217,20 @@ async fn grep_at(socket: &Path, dir: &Path, opts: &GrepOptions) -> Option<GrepRe
 	})
 }
 
-/// Context lines of a daemon match.
-fn context(lines: Option<Vec<Line>>) -> Vec<ContextLine> {
+/// Context lines of a daemon match. The daemon does not say which ones
+/// `max_columns` cut, so one that may be a cut line (`max - 3` bytes at a
+/// character boundary plus a `...` or `…` mark) counts as cut.
+fn context(lines: Option<Vec<Line>>, max_columns: Option<usize>) -> Vec<ContextLine> {
 	lines
 		.unwrap_or_default()
 		.into_iter()
-		.map(|l| ContextLine { line: l.line, text: l.text })
+		.map(|l| ContextLine {
+			truncated: max_columns.is_some_and(|max| {
+				l.text.len() + 6 >= max && (l.text.ends_with("...") || l.text.ends_with('…'))
+			}),
+			line:      l.line,
+			text:      l.text,
+		})
 		.collect()
 }
 
@@ -825,7 +833,14 @@ mod tests {
 		let reply = json!({"id": 1, "ok": {
 			"matches": [{
 				"path": "src/a.rs", "line": 4, "text": "…foo…", "truncated": true, "column": 7, "count": 0,
-				"before": [{"line": 3, "text": "x"}], "after": [{"line": 5, "text": "y"}],
+				"before": [{"line": 3, "text": "x"}],
+				"after": [
+					{"line": 5, "text": "y"},
+					{"line": 6, "text": "z".repeat(74)},
+					{"line": 7, "text": format!("{}...", "z".repeat(71))},
+					{"line": 8, "text": format!("{}…", "z".repeat(71))},
+					{"line": 9, "text": format!("{}...", "z".repeat(60))},
+				],
 			}],
 			"total_matches": 3, "files_with_matches": 2, "files_searched": 9,
 			"limit_reached": true, "skipped_oversized": 1,
@@ -859,8 +874,32 @@ mod tests {
 					path:      "src/a.rs".to_owned(),
 					line:      4,
 					text:      "…foo…".to_owned(),
-					before:    vec![ContextLine { line: 3, text: "x".to_owned() }],
-					after:     vec![ContextLine { line: 5, text: "y".to_owned() }],
+					before:    vec![ContextLine {
+						line:      3,
+						text:      "x".to_owned(),
+						truncated: false,
+					}],
+					after:     vec![
+						ContextLine { line: 5, text: "y".to_owned(), truncated: false },
+						// A whole row as long as a cut one, with no mark.
+						ContextLine { line: 6, text: "z".repeat(74), truncated: false },
+						ContextLine {
+							line:      7,
+							text:      format!("{}...", "z".repeat(71)),
+							truncated: true,
+						},
+						ContextLine {
+							line:      8,
+							text:      format!("{}…", "z".repeat(71)),
+							truncated: true,
+						},
+						// A row shorter than a cut one keeps its `...`.
+						ContextLine {
+							line:      9,
+							text:      format!("{}...", "z".repeat(60)),
+							truncated: false,
+						},
+					],
 					truncated: true,
 					column:    Some(7),
 					count:     None,

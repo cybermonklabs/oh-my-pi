@@ -189,7 +189,18 @@ fn max_columns_cuts_matches_and_context() {
 	let engine = compile("match");
 	let opts = SearchOptions { before: 1, max_columns: Some(6), ..SearchOptions::default() };
 	let res = search(&engine, b"context line\nmatch\n", &opts).expect("search");
-	assert_eq!(res.matches[0].before, [ContextLine { line: 1, text: "con...".to_owned() }]);
+	assert_eq!(res.matches[0].before, [ContextLine {
+		line:      1,
+		text:      "con...".to_owned(),
+		truncated: true,
+	}]);
+	// The same row from a whole line that ends in `...` is not marked cut.
+	let res = search(&engine, b"con...\nmatch\n", &opts).expect("search");
+	assert_eq!(res.matches[0].before, [ContextLine {
+		line:      1,
+		text:      "con...".to_owned(),
+		truncated: false,
+	}]);
 }
 
 #[test]
@@ -887,8 +898,16 @@ async fn content_pages_preserve_context_and_totals_across_files() {
 		if let Some(path) = expected {
 			let m = &res.matches[0];
 			assert_eq!((m.path.as_str(), m.line, m.text.as_str()), (path, 2, "needle b"));
-			assert_eq!(m.before, [ContextLine { line: 1, text: "before b".to_owned() }]);
-			assert_eq!(m.after, [ContextLine { line: 3, text: "after b".to_owned() }]);
+			assert_eq!(m.before, [ContextLine {
+				line:      1,
+				text:      "before b".to_owned(),
+				truncated: false,
+			}]);
+			assert_eq!(m.after, [ContextLine {
+				line:      3,
+				text:      "after b".to_owned(),
+				truncated: false,
+			}]);
 		}
 	}
 }
@@ -1194,7 +1213,11 @@ async fn sink_receives_bounded_batches_and_the_result_only_counts() {
 		assert_eq!(dense_hits.len(), dense);
 		for (i, m) in dense_hits.iter().enumerate() {
 			assert_eq!(m.text, format!("needle {i}"));
-			assert_eq!(m.after, [ContextLine { line: 2 * i as u64 + 2, text: format!("ctx {i}") }]);
+			assert_eq!(m.after, [ContextLine {
+				line:      2 * i as u64 + 2,
+				text:      format!("ctx {i}"),
+				truncated: false,
+			}]);
 		}
 	}
 }

@@ -147,6 +147,9 @@ pub struct ContextLine {
 	pub line_number: u32,
 	/// Raw line content (trimmed line ending).
 	pub line:        String,
+	/// Whether the line was truncated: cut to the column limit and ended with
+	/// `...`, unlike a whole line that ends in `...`.
+	pub truncated:   Option<bool>,
 }
 
 /// A single match in the content.
@@ -257,7 +260,11 @@ fn to_context_lines(lines: Vec<omp_xfs::grep::ContextLine>) -> Option<Vec<Contex
 	(!lines.is_empty()).then(|| {
 		lines
 			.into_iter()
-			.map(|line| ContextLine { line_number: clamp_u32(line.line), line: line.text })
+			.map(|line| ContextLine {
+				line_number: clamp_u32(line.line),
+				line:        line.text,
+				truncated:   line.truncated.then_some(true),
+			})
 			.collect()
 	})
 }

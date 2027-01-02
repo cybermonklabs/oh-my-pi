@@ -5,7 +5,7 @@ import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
-import { getEditStore, recordUnseenSnapshot } from "../edit/store";
+import { getEditStore, recordSearchSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
@@ -282,9 +282,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				for (let index = 0; index < fileList.length; index++) {
 					const snapshotPath = snapshotPaths[index];
 					if (snapshotPath === undefined) continue;
-					// Whole-file content tag: any anchor validates while the file is
-					// unchanged; over-cap / unreadable files get no tag (plain output).
-					const tag = recordUnseenSnapshot(store, snapshotPath);
+					// Whole-file content tag: any anchor validates while the file is unchanged; a file whose text the
+					// store does not keep (past 4 MiB, unreadable) gets no tag (plain output).
+					const tag = recordSearchSnapshot(store, snapshotPath);
 					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath, checkText: true });
 				}
 			}
