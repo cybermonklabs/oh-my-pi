@@ -1447,9 +1447,6 @@ impl Lower {
 		};
 		if self.deferred {
 			let syntax = (kept || !self.source_replay).then(subtree);
-			if kept {
-				body.kept_syntax.clone_from(&syntax);
-			}
 			body.deferred = Some(if self.source_replay {
 				BString::default()
 			} else {
