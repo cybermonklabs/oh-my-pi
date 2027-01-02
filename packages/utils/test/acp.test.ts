@@ -318,6 +318,14 @@ it.each([
 		{ sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
 		{ sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text" } } },
 	],
+	[
+		schema.zSessionNotification,
+		{
+			sessionId: "s",
+			update: { sessionUpdate: "cursor_update", cursorId: "before:row", capabilities: { rewind: {} } },
+		},
+		{ sessionId: "s", update: { sessionUpdate: "cursor_update", capabilities: { rewind: {} } } },
+	],
 ] as const)("validates protocol vector %#", (validator, valid, malformed) => {
 	expect(validator.safeParse(valid).success).toBe(true);
 	expect(validator.safeParse(malformed).success).toBe(false);

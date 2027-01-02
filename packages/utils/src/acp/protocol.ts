@@ -149,6 +149,8 @@ export interface ClientCapabilities {
 	terminal?: boolean;
 	auth?: { terminal?: boolean };
 	elicitation?: { form?: Record<string, unknown>; url?: Record<string, unknown> };
+	/** `cursors`: the client takes `cursor_update`, a place in the conversation that `_session/rewind` can go back to. */
+	session?: { cursors?: Record<string, unknown> };
 	_meta?: Record<string, unknown>;
 }
 /** Implementation identity sent during initialization. */
@@ -336,6 +338,13 @@ export type SessionUpdate =
 			size: number;
 			used: number;
 			cost?: { amount: number; currency: string } | null;
+	  } & Meta)
+	| ({
+			sessionUpdate: "cursor_update";
+			cursorId: string;
+			capabilities: { rewind?: Record<string, unknown> };
+			/** The message the cursor belongs to; absent for the message whose turn runs. */
+			anchor?: { type: "user_message"; messageId: string; position: "before" };
 	  } & Meta);
 /** Notification containing a session update. */
 export interface SessionNotification extends Meta {
