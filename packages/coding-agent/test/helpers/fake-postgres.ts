@@ -85,7 +85,8 @@ export interface FakePostgres {
 function listen(unix: string | undefined, options: { socket: SocketHandler<FakeState> }) {
 	if (unix) {
 		const listener = Bun.listen<FakeState>({ unix, ...options });
-		return { url: `postgres://fake@localhost/fake?path=${unix}&sslmode=disable`, stop: () => listener.stop(true) };
+		const url = `postgres://fake@localhost/fake?path=${encodeURIComponent(unix)}&sslmode=disable`;
+		return { url, stop: () => listener.stop(true) };
 	}
 	const listener = Bun.listen<FakeState>({ hostname: "127.0.0.1", port: 0, ...options });
 	return { url: `postgres://fake@127.0.0.1:${listener.port}/fake?sslmode=disable`, stop: () => listener.stop(true) };

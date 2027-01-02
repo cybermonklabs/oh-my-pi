@@ -110,29 +110,30 @@ export function directTlsRefusal(url: string, env: NodeJS.ProcessEnv = process.e
  * non-empty one names. Bun's SQL, the store's client before postgres.js,
  * opens `path` (any case) as the server's unix socket. postgres.js knows no
  * such parameter: it would connect by TCP and send `path` to the server as a
- * startup parameter, which the server refuses (08P01). The query is found as
- * postgres.js 4.4.0 finds it (index.js `parseUrl`: after the host, up to any
- * `#`), and every other parameter stays as written, byte for byte.
+ * startup parameter, which the server refuses (08P01). The URL after the host
+ * is read as postgres.js 4.4.0 reads it (index.js `parseUrl`), and written
+ * back so that postgres.js reads the same database and the same value for
+ * every other parameter; the scheme, user, password and hosts stay as
+ * written. A URL with no `path`, or one postgres.js cannot read, is returned
+ * as it is.
  */
 function withoutSocketPath(url: string): { url: string; path: string | undefined } {
 	const rest = url.indexOf("://") + 3;
 	const host = url.slice(rest).search(/[/?]/);
 	if (host === -1) return { url, path: undefined };
-	const hash = url.indexOf("#", rest + host);
-	const end = hash === -1 ? url.length : hash;
-	const start = url.indexOf("?", rest + host);
-	if (start === -1 || start > end) return { url, path: undefined };
-	let path: string | undefined;
-	const kept = url
-		.slice(start + 1, end)
-		.split("&")
-		.filter(pair => {
-			const [entry] = new URLSearchParams(pair);
-			if (entry?.[0].toLowerCase() !== "path") return true;
-			path = entry[1] || path;
-			return false;
-		});
-	return { url: `${url.slice(0, start)}${kept.length ? `?${kept.join("&")}` : ""}${url.slice(end)}`, path };
+	let tail: URL;
+	try {
+		tail = new URL(`postgres://x${url.slice(rest + host)}`);
+	} catch {
+		return { url, path: undefined };
+	}
+	const params = [...tail.searchParams];
+	const kept = params.filter(([name]) => name.toLowerCase() !== "path");
+	if (kept.length === params.length) return { url, path: undefined };
+	const path = params.findLast(([name, value]) => name.toLowerCase() === "path" && value)?.[1];
+	// The `?` stays with no parameter left: it ends the host, which would otherwise run on into a `#`.
+	const query = new URLSearchParams(kept);
+	return { url: `${url.slice(0, rest + host)}${tail.pathname}?${query}${tail.hash}`, path };
 }
 
 /**

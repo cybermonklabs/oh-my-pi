@@ -14,6 +14,21 @@ function answers(_query: string): Answer {
 	return { tag: "SELECT 1", status: "I" };
 }
 
+/**
+ * A store client of `url`, made while `PGSSLMODE` is `require`: postgres.js reads the variable as the client is made,
+ * and the URL's own `sslmode=disable` must still win, or the client asks the fake for TLS.
+ */
+function clientUnderPgsslmodeRequire(url: string): PostgresStoreClient {
+	const saved = process.env.PGSSLMODE;
+	process.env.PGSSLMODE = "require";
+	try {
+		return new PostgresStoreClient(url, { max: 1, idleTimeoutSeconds: 60 });
+	} finally {
+		if (saved === undefined) delete process.env.PGSSLMODE;
+		else process.env.PGSSLMODE = saved;
+	}
+}
+
 describe("the SQL session store's PostgreSQL client, with a unix socket in the URL's path", () => {
 	const cleanup: Array<() => Promise<void> | void> = [];
 	afterEach(async () => {
@@ -21,13 +36,11 @@ describe("the SQL session store's PostgreSQL client, with a unix socket in the U
 	});
 
 	it("opens the socket file `path` names, sends no `path` startup parameter, and keeps the URL's other parameters", async () => {
-		const dir = TempDir.createSync("@omp-pg-socket-");
-		cleanup.push(() => dir.removeSync());
-		const socket = dir.join(".s.PGSQL.5432");
-		const fake = fakePostgres(answers, { unix: socket });
+		const dir = await TempDir.create("@omp-pg-socket-");
+		cleanup.push(() => dir.remove());
+		const fake = fakePostgres(answers, { unix: dir.join(".s.PGSQL.5432") });
 		cleanup.push(() => fake.stop());
-		const url = `postgres://fake@localhost/fake?path=${socket}&application_name=omp-socket-test&sslmode=disable`;
-		const client = new PostgresStoreClient(url, { max: 1, idleTimeoutSeconds: 60 });
+		const client = clientUnderPgsslmodeRequire(`${fake.url}&application_name=omp-socket-test`);
 		cleanup.push(() => client.end());
 		await client.unsafe("SELECT 1");
 		const connections = fake.connections.map(({ startup, messages }) => ({
