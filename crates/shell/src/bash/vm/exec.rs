@@ -9478,7 +9478,7 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	// zsh's `lineno` is the caller's at its call again (`execlist` puts
 	// back what it began with): not the last command of another activation
 	// of the same code.
-	let call = Some(current_line(vp));
+	let call = None;
 	if called {
 		caller_command_again(vp);
 	}
