@@ -3219,6 +3219,12 @@ export class SessionManager {
 	 */
 	#failedScopeLoad: { file: string; error: Error } | undefined;
 	/**
+	 * Whether a write waits for the running {@link #scopeLoad} to land (`#waitsForScope`, `#waitsForClaimRecheck`). A
+	 * storage load writes what waited once it lands; a claim's check ({@link #startClaimRecheck}) writes only what a
+	 * write left to it, so a check that no write waited for, as an explicit claim's, writes nothing.
+	 */
+	#writeWaitsForScopeLoad = false;
+	/**
 	 * The files whose key scope this manager holds in its store, one hold each ({@link SessionStorage.holdPath}):
 	 * each file it opened or switched to by a load of its key. A close that lands gives every one back.
 	 */
@@ -4684,8 +4690,8 @@ export class SessionManager {
 			// that size, is refused, which leaves the close indeterminate. Where another holder appended, a sealed close
 			// reads the journal back first ({@link #unreadFile}), as the recovery of that write's conflict would have.
 			if (this.#released) await this.#settleStoredSize(file);
-			return () => {
-				if (!this.#released || this.#sessionId !== sessionId || this.#sessionFile !== file) return;
+			return waited => {
+				if (!waited || !this.#released || this.#sessionId !== sessionId || this.#sessionFile !== file) return;
 				if (this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
 				if (this.#hasUnsavedEntries()) this.#unreadFile = file;
 			};
@@ -6928,6 +6934,7 @@ export class SessionManager {
 			// A key-indexed store that has not loaded the target's directory: the entries wait for its load. So do they
 			// for the check a claim owes a read adopted with no claim held (#claimRecheck).
 			if (this.#waitsForScope(targetPath) || this.#waitsForClaimRecheck(targetPath)) {
+				this.#writeWaitsForScopeLoad = true;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				return;
@@ -7404,6 +7411,7 @@ export class SessionManager {
 			this.#sessionFile &&
 			(this.#waitsForScope(this.#sessionFile) || this.#waitsForClaimRecheck(this.#sessionFile))
 		) {
+			this.#writeWaitsForScopeLoad = true;
 			this.#fileIsCurrent = false;
 			return;
 		}
@@ -10200,11 +10208,12 @@ export class SessionManager {
 	/**
 	 * Start the load of `file` by its key as {@link #scopeLoad}, or `work` in its place (the check a claim owes a read,
 	 * {@link #startClaimRecheck}), which can hand back what to do once it landed, before anything that waited is
-	 * written. When it lands, the entries that waited are written as an append would write them, or, after a
-	 * {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a failed load is reported as a failed write is,
-	 * and kept as {@link #failedScopeLoad}.
+	 * written; it is told whether a write waited ({@link #writeWaitsForScopeLoad}). When it lands, the entries that
+	 * waited are written as an append would write them, or, after a {@link seal}, left to {@link close}
+	 * ({@link #closeOwesPublish}): for `work`, only where a write waited for it. A failed load is reported as a failed
+	 * write is, and kept as {@link #failedScopeLoad}.
 	 */
-	#startScopeLoad(file: string, work?: () => Promise<(() => void) | undefined>): void {
+	#startScopeLoad(file: string, work?: () => Promise<((waited: boolean) => void) | undefined>): void {
 		const run =
 			work ??
 			(async () => {
@@ -10215,13 +10224,16 @@ export class SessionManager {
 			landed => {
 				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
 				if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
+				// A storage load writes what waited for it; a claim's check writes only what a write left to it.
+				const waited = !work || this.#writeWaitsForScopeLoad;
+				this.#writeWaitsForScopeLoad = false;
 				// A journal left for a sibling takes there what waited.
 				try {
-					landed?.();
+					landed?.(waited);
 				} catch (error) {
 					this.#noteDiskFailure(error);
 				}
-				if (this.#hasUnsavedEntries() || this.#owesLeaseFenceRewrite()) {
+				if (waited && (this.#hasUnsavedEntries() || this.#owesLeaseFenceRewrite())) {
 					if (this.#released) this.#closeOwesPublish = true;
 					else this.#appendToCurrentSessionFile();
 				}
@@ -11202,7 +11214,10 @@ export class SessionManager {
 		const file = this.#sessionFile;
 		if (file !== undefined && (this.#sealedJournalReplaced === file || this.#claimRecheckFailed(file))) return;
 		// Nor while that check is owed: a heal waits for it as an append does, and its end writes what waited.
-		if (file !== undefined && this.#waitsForClaimRecheck(file)) return;
+		if (file !== undefined && this.#waitsForClaimRecheck(file)) {
+			this.#writeWaitsForScopeLoad = true;
+			return;
+		}
 		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch === this.#diskEpoch) return;
 		// A queued write's conflict recovery publishes the whole transcript (see #recoverQueuedConflict).
 		if (this.#queuedConflictRecovery) return;
