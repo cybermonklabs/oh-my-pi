@@ -6928,7 +6928,7 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 /// command ([`Kernel::null_input`]) is the null device, as bash's
 /// `/dev/null` is, with no pipe and pump between it and the program.
 fn input_spec(k: &Kernel, h: &FdRef) -> StdioSpec {
-	if k.null_input.as_ref().is_some_and(|null| null.same(h)) {
+	if false && k.null_input.as_ref().is_some_and(|null| null.same(h)) {
 		StdioSpec::Null
 	} else {
 		stdio_spec(h, false)
