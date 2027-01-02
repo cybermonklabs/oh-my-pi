@@ -1511,6 +1511,117 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("tells of a /compact with the start and the end of an automatic compaction", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		const result = {
+			summary: "They spoke of birds.",
+			firstKeptEntryId: "e-1",
+			tokensBefore: 41_235,
+			details: { method: "handoff" },
+		};
+		session.emit(
+			{ type: "manual_compaction_start" },
+			{ type: "manual_compaction_end", result, aborted: false },
+			{ type: "manual_compaction_start", mode: "snapcompact" },
+			{
+				type: "manual_compaction_end",
+				aborted: false,
+				errorMessage: "503 Service Unavailable\nraw-http-request=/tmp/omp-test-request.json",
+			},
+		);
+		await Promise.resolve();
+
+		const start = (action: string) => ({
+			method: "_omp/compaction/start",
+			params: { sessionId, reason: "manual", action },
+		});
+		const end = (params: object) => ({
+			method: "_omp/compaction/end",
+			params: { sessionId, action: "context-full", aborted: false, willRetry: false, ...params },
+		});
+		expect(harness.extNotifications).toEqual([
+			start("context-full"),
+			end({ action: "handoff", tokensBefore: 41_235 }),
+			start("snapcompact"),
+			end({ errorMessage: "503 Service Unavailable" }),
+		]);
+	});
+
+	it("gives an automatic compaction and the /compact that cuts it short an ID each", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({
+			clientCapabilities: { session: { compaction: {} } },
+		});
+		const result = { summary: "They spoke of birds.", firstKeptEntryId: "e-1", tokensBefore: 41_235 };
+		session.emit(
+			{ type: "auto_compaction_start", reason: "threshold", action: "context-full" },
+			{ type: "manual_compaction_start" },
+			{ type: "auto_compaction_end", action: "context-full", result: undefined, aborted: true, willRetry: false },
+			{ type: "manual_compaction_end", result, aborted: false },
+		);
+		await Promise.resolve();
+		const told = updatesOf(harness, "compaction_update", sessionId);
+		const [automatic, manual] = told.map(update => update.compactionId);
+		expect(automatic).not.toBe(manual);
+		expect(told.slice(2).map(({ compactionId, status }) => ({ compactionId, status }))).toEqual([
+			{ compactionId: automatic, status: "cancelled" },
+			{ compactionId: manual, status: "completed" },
+		]);
+	});
+
+	it("tells a client that takes compaction updates of each compaction's start and end", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({
+			clientCapabilities: { session: { compaction: {} } },
+		});
+		const result = { summary: "They spoke of birds.", firstKeptEntryId: "e-1", tokensBefore: 41_235 };
+		session.emit(
+			{ type: "manual_compaction_start" },
+			{ type: "manual_compaction_end", result, aborted: false },
+			{ type: "auto_compaction_start", reason: "threshold", action: "context-full" },
+			{
+				type: "auto_compaction_end",
+				action: "context-full",
+				result: undefined,
+				aborted: false,
+				willRetry: false,
+				errorMessage: "503 Service Unavailable\nraw-http-request=/tmp/omp-test-request.json",
+			},
+			{ type: "manual_compaction_start" },
+			{ type: "manual_compaction_end", aborted: true, errorMessage: "Compaction cancelled" },
+			{ type: "manual_compaction_start" },
+			{ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage: "Nothing to compact" },
+			{ type: "auto_compaction_start", reason: "threshold", action: "shake" },
+			{ type: "auto_compaction_end", action: "shake", result: undefined, aborted: false, willRetry: false },
+		);
+		await Promise.resolve();
+
+		const told = updatesOf(harness, "compaction_update", sessionId);
+		expect(told.map(({ status, summary, error }) => [status, summary ?? error])).toEqual([
+			["in_progress", undefined],
+			["completed", [{ type: "text", text: result.summary }]],
+			["in_progress", undefined],
+			["failed", "503 Service Unavailable"],
+			["in_progress", undefined],
+			["cancelled", undefined],
+			["in_progress", undefined],
+			["cancelled", undefined],
+			["in_progress", undefined],
+			["completed", undefined],
+		]);
+		// Each end names the compaction of its start, and each compaction has an ID of its own.
+		const ids = told.map(update => update.compactionId);
+		expect(ids.filter((id, at) => at % 2 === 1 && id !== ids[at - 1])).toEqual([]);
+		expect(new Set(ids).size).toBe(5);
+		expectAcpNotifications(harness.updates);
+	});
+
+	it("keeps compaction updates from a client that did not ask for them", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers();
+		const result = { summary: "They spoke of birds.", firstKeptEntryId: "e-1", tokensBefore: 41_235 };
+		session.emit({ type: "manual_compaction_start" }, { type: "manual_compaction_end", result, aborted: false });
+		await Promise.resolve();
+		expect(updatesOf(harness, "compaction_update", sessionId)).toEqual([]);
+	});
+
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
 		const errorMessage = "503 Service Unavailable";

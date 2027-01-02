@@ -149,8 +149,11 @@ export interface ClientCapabilities {
 	terminal?: boolean;
 	auth?: { terminal?: boolean };
 	elicitation?: { form?: Record<string, unknown>; url?: Record<string, unknown> };
-	/** `cursors`: the client takes `cursor_update`, a place in the conversation that `_session/rewind` can go back to. */
-	session?: { cursors?: Record<string, unknown> };
+	/**
+	 * `cursors`: the client takes `cursor_update`, a place in the conversation that `_session/rewind` can go back to.
+	 * `compaction`: the client takes `compaction_update`, the start and the end of a compaction with its summary.
+	 */
+	session?: { cursors?: Record<string, unknown>; compaction?: Record<string, unknown> };
 	_meta?: Record<string, unknown>;
 }
 /** Implementation identity sent during initialization. */
@@ -345,6 +348,15 @@ export type SessionUpdate =
 			capabilities: { rewind?: Record<string, unknown> };
 			/** The message the cursor belongs to; absent for the message whose turn runs. */
 			anchor?: { type: "user_message"; messageId: string; position: "before" };
+	  } & Meta)
+	| ({
+			sessionUpdate: "compaction_update";
+			/** Names one compaction of the session: a later update with the same ID changes it in place. */
+			compactionId: string;
+			status?: "in_progress" | "completed" | "failed" | "cancelled";
+			/** What the conversation begins with after the compaction, for the user to read. */
+			summary?: ContentBlock[];
+			error?: string;
 	  } & Meta);
 /** Notification containing a session update. */
 export interface SessionNotification extends Meta {

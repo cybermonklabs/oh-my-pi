@@ -80,14 +80,22 @@ Compaction/context maintenance can run in six ways:
 
 ### ACP notifications
 
-ACP sessions forward automatic maintenance as JSON-RPC extension notifications:
+ACP sessions forward automatic maintenance and manual compaction (`/compact`) as JSON-RPC extension notifications:
 
 | Method | Params |
 | --- | --- |
 | `_omp/compaction/start` | `sessionId`, `reason`, `action` |
 | `_omp/compaction/end` | `sessionId`, `action`, `aborted`, `willRetry`, optional `skipped`, `errorMessage`, `tokensBefore` |
 
-Clients that do not implement them can ignore them.
+`reason` is `threshold`, `overflow`, `idle`, `incomplete` or, for a manual compaction, `manual`. `action` is the action of the method. A manual compaction without a named method starts as `context-full`, and its end has the action of the method that ran. Clients that do not implement them can ignore them.
+
+A client that sets `clientCapabilities.session.compaction` in `initialize` also gets ACP's `compaction_update` for each of these passes: `{ compactionId, status: "in_progress" }` at the start, and at the end the same `compactionId` with one of these:
+
+| `status` | Meaning |
+| --- | --- |
+| `completed` | The conversation is shorter. `summary` has the text that it now begins with or, for `/compact shake` and `/compact spotlight`, says what was dropped. It is left out when the pass has none, such as an automatic one that only drops old tool output. |
+| `failed` | `error` says why. |
+| `cancelled` | The pass was stopped, or there was nothing to compact. |
 
 ### Compaction shape (visual)
 

@@ -86,6 +86,10 @@ import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { closeSession, runProcessExitTeardown } from "../../registry/session-close";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff, SessionBusyError } from "../../session/agent-session";
+import { isCompactionMethod } from "../../session/compaction/labels";
+import { completedCompactionMethod } from "../../session/compaction/presentation";
+import { getCompactionMethodDef } from "../../session/compaction/registry";
+import type { AutoCompactionAction } from "../../session/compaction/types";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -295,6 +299,25 @@ type BackgroundJobReport = Pick<AsyncJob, "id" | "type" | "label"> & { startedAt
 
 /** A session event that ends a turn: the run's end, or its pause until outside work resumes it. */
 type TurnEndEvent = Extract<AgentSessionEvent, { type: "agent_end" | "agent_pause" }>;
+type CompactionEvent = Extract<
+	AgentSessionEvent,
+	{ type: "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" }
+>;
+type CompactionUpdate = Extract<SessionUpdate, { sessionUpdate: "compaction_update" }>;
+
+function isCompactionEvent(event: AgentSessionEvent): event is CompactionEvent {
+	return (
+		event.type === "auto_compaction_start" ||
+		event.type === "auto_compaction_end" ||
+		event.type === "manual_compaction_start" ||
+		event.type === "manual_compaction_end"
+	);
+}
+
+/** The `action` of a manual compaction: the one automatic maintenance reports for the same method. */
+function manualCompactionAction(method: unknown): AutoCompactionAction {
+	return isCompactionMethod(method) ? getCompactionMethodDef(method).autoAction : "context-full";
+}
 
 /** Held in place of an event: the session was replaced, so a run held before it publishes no end. */
 const SESSION_REPLACED = Symbol("session replaced");
@@ -514,15 +537,17 @@ function persistenceErrorCode(error: Error): string {
 	return WIRE_ERROR_CODE.test(cause.name) ? cause.name : "Error";
 }
 
-type AcpLifetimeNotification = {
-	method:
-		| "_omp/compaction/start"
-		| "_omp/compaction/end"
-		| "_omp/retry/start"
-		| "_omp/retry/end"
-		| "_omp/session/persistence";
-	params: Record<string, unknown>;
-};
+type AcpLifetimeNotification =
+	| {
+			method:
+				| "_omp/compaction/start"
+				| "_omp/compaction/end"
+				| "_omp/retry/start"
+				| "_omp/retry/end"
+				| "_omp/session/persistence";
+			params: Record<string, unknown>;
+	  }
+	| { method: "session/update"; params: SessionNotification };
 
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
@@ -570,6 +595,8 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	/** The compactions that run, as a client that takes `compaction_update` was told of their start. */
+	compactionIds: { auto?: string; manual?: string };
 	/** Stops observing the store's failures and recoveries: subscribed at registration, held through the close. */
 	persistenceUnsubscribe: (() => void) | undefined;
 	/** The state the client was last sent or will be sent in `_omp/session/persistence`: each change goes out once. */
@@ -1246,6 +1273,8 @@ export class AcpAgent implements Agent {
 	#agentMessageCalls = false;
 	/** The client asked in `initialize` (`clientCapabilities.session.cursors`) for the cursors `_session/rewind` takes. */
 	#sessionCursors = false;
+	/** The client asked in `initialize` (`clientCapabilities.session.compaction`) to be told of each compaction. */
+	#sessionCompaction = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 	readonly #persistSessions: boolean;
@@ -1285,6 +1314,8 @@ export class AcpAgent implements Agent {
 			requestedOmp.agentMessageCalls === true;
 		const requestedCursors: unknown = params.clientCapabilities?.session?.cursors;
 		this.#sessionCursors = typeof requestedCursors === "object" && requestedCursors !== null;
+		const requestedCompaction: unknown = params.clientCapabilities?.session?.compaction;
+		this.#sessionCompaction = typeof requestedCompaction === "object" && requestedCompaction !== null;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -2774,6 +2805,7 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			compactionIds: {},
 			persistenceUnsubscribe: undefined,
 			persistenceFailed: false,
 			persistenceOpen: false,
@@ -2781,13 +2813,70 @@ export class AcpAgent implements Agent {
 		};
 	}
 
+	/**
+	 * What a client that takes `compaction_update` is told of a compaction, one the session starts itself or one
+	 * asked for with `/compact`: its start, and its end with the summary that the conversation now begins with.
+	 * Each pass is one compaction: a pass that had nothing to do, or that a person stopped, ends as `cancelled`.
+	 */
+	#compactionUpdate(record: ManagedSessionRecord, event: CompactionEvent): SessionNotification {
+		const running = record.compactionIds;
+		const kind = event.type === "auto_compaction_start" || event.type === "auto_compaction_end" ? "auto" : "manual";
+		const update = (change: Pick<CompactionUpdate, "status" | "summary" | "error">): SessionNotification => ({
+			sessionId: record.protocolSessionId,
+			update: { sessionUpdate: "compaction_update", compactionId, ...change },
+		});
+		const compactionId = running[kind] ?? crypto.randomUUID();
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			running[kind] = compactionId;
+			return update({ status: "in_progress" });
+		}
+		running[kind] = undefined;
+		const summary = event.result?.summary;
+		if (summary) return update({ status: "completed", summary: [{ type: "text", text: summary }] });
+		if (event.result) return update({ status: "completed" });
+		if (event.aborted || event.skipped) return update({ status: "cancelled" });
+		// A pass that keeps no summary, such as one that only drops old tool output, ends without a result.
+		if (event.errorMessage === undefined) return update({ status: "completed" });
+		return update({ status: "failed", error: stripRawHttpRequestDiagnostics(event.errorMessage) });
+	}
+
+	#sendLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
+		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
+		else (record.pendingLifetimeNotifications ??= []).push(notification);
+	}
+
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
+		if (this.#sessionCompaction && isCompactionEvent(event)) {
+			this.#sendLifetimeNotification(record, {
+				method: "session/update",
+				params: this.#compactionUpdate(record, event),
+			});
+		}
 		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
 			notification = {
 				method: "_omp/compaction/start",
 				params: { sessionId, reason: event.reason, action: event.action },
+			};
+		} else if (event.type === "manual_compaction_start") {
+			notification = {
+				method: "_omp/compaction/start",
+				params: { sessionId, reason: "manual", action: manualCompactionAction(event.mode) },
+			};
+		} else if (event.type === "manual_compaction_end") {
+			notification = {
+				method: "_omp/compaction/end",
+				params: {
+					sessionId,
+					action: manualCompactionAction(completedCompactionMethod(event.result)),
+					aborted: event.aborted,
+					willRetry: false,
+					skipped: event.skipped,
+					errorMessage:
+						event.errorMessage === undefined ? undefined : stripRawHttpRequestDiagnostics(event.errorMessage),
+					tokensBefore: event.result?.tokensBefore,
+				},
 			};
 		} else if (event.type === "auto_compaction_end") {
 			// Undefined members drop out of the JSON-RPC payload.
@@ -2834,12 +2923,14 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
-		else (record.pendingLifetimeNotifications ??= []).push(notification);
+		this.#sendLifetimeNotification(record, notification);
 	}
 
 	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
-		const delivery = this.#connection.extNotification(notification.method, notification.params);
+		const delivery =
+			notification.method === "session/update"
+				? this.#connection.sessionUpdate(notification.params)
+				: this.#connection.extNotification(notification.method, notification.params);
 		if (notification.method === "_omp/session/persistence") record.persistenceDelivery = delivery;
 		this.#trackLifetimeDelivery(record, notification.method, delivery);
 	}
