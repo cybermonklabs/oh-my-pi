@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { modelHeaders } from "../utils/media-request";
 import { imageBaseUrl, imageResponseError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
@@ -15,11 +16,16 @@ interface GeminiResponse {
 	usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
 }
 
+/**
+ * Model-written text can quote the auth-broker credential file; its bearer is masked in the request before it
+ * leaves, for this transport's direct callers too.
+ */
 export async function generateGoogleImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	request = redactAuthBrokerFileBearersInObject(request);
 	const imageConfig =
 		request.aspectRatio || request.imageSize
 			? { aspectRatio: request.aspectRatio, imageSize: request.imageSize }

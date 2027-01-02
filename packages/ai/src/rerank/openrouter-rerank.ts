@@ -4,6 +4,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { mergeHeaders } from "../providers/anthropic-headers";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { modelHeaders } from "../utils/media-request";
 import type { RerankRequest, RerankResult } from "./types";
 
@@ -83,19 +84,24 @@ async function responseError(response: Response, model: Model<Api>): Promise<Rer
 	);
 }
 
-/** Call an OpenRouter-compatible rerank endpoint. */
+/**
+ * Call an OpenRouter-compatible rerank endpoint. Conversation text can quote the auth-broker credential file; its
+ * bearer is masked in the body before the request leaves, for this transport's direct callers too.
+ */
 export async function rerankOpenRouter(
 	model: Model<Api>,
 	request: RerankRequest,
 	options: RerankOptions,
 ): Promise<RerankResult> {
-	const body = JSON.stringify({
-		model: model.id,
-		query: request.query,
-		documents: request.documents,
-		...(request.topN !== undefined && { top_n: request.topN }),
-		...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
-	});
+	const body = JSON.stringify(
+		redactAuthBrokerFileBearersInObject({
+			model: model.id,
+			query: request.query,
+			documents: request.documents,
+			...(request.topN !== undefined && { top_n: request.topN }),
+			...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
+		}),
+	);
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,

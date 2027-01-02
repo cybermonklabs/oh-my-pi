@@ -13,6 +13,7 @@ import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { mediaReplyFailure, modelHeaders } from "../utils/media-request";
 import {
 	imageFailureError,
@@ -169,11 +170,16 @@ function withCodexFormatDirective(request: ImageGenerationRequest): string {
 	});
 }
 
+/**
+ * Model-written text can quote the auth-broker credential file; its bearer is masked in the request before it
+ * leaves, for this transport's direct callers too.
+ */
 export async function generateHostedImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	request = redactAuthBrokerFileBearersInObject(request);
 	const carrier = options.carrier && withOpenAIVendorBaseUrl(options.carrier);
 	if (!carrier) throw new AIError.ValidationError("Hosted image generation requires an explicit carrier model");
 	if (carrier.api !== "openai-responses" && carrier.api !== "openai-codex-responses") {

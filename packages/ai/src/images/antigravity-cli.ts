@@ -22,6 +22,7 @@ import {
 import { agyGeminiDir, resolveAgyBinary } from "../providers/antigravity-cli/binary";
 import { deleteConversation } from "../providers/antigravity-cli/conversation-store";
 import { agyCredentialKey, stageAgyCredentials } from "../providers/antigravity-cli/credentials";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import agentDefinition from "./antigravity-cli-agent.md" with { type: "text" };
 import requestTemplate from "./antigravity-cli-request.md" with { type: "text" };
 import { emptyUsage, ImageApiError, validateImageInput } from "./shared";
@@ -37,12 +38,15 @@ const AGENT_NAME = "omp-image";
  * - A 429 `ProviderHttpError` when agy ends the turn on a quota notice, so `withAuth` rotates accounts.
  * - A 401 `ProviderHttpError` when agy rejects the sign-in, so `withAuth` refreshes or rotates accounts.
  * - `ImageApiError` (502) when the turn ends without an image; the message carries agy's reply.
+ * Model-written text can quote the auth-broker credential file; its bearer is masked in the request before it
+ * leaves, for this transport's direct callers too.
  */
 export async function generateAntigravityCliImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	request = redactAuthBrokerFileBearersInObject(request);
 	for (const image of request.inputImages ?? []) validateImageInput(image);
 	return withAuth(options.apiKey, apiKey => runImageSession(model, apiKey, request, options.signal), {
 		signal: options.signal,

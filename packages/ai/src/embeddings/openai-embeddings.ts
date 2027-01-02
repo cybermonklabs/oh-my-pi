@@ -5,6 +5,7 @@ import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
@@ -85,7 +86,10 @@ async function responseError(response: Response, model: Model<Api>): Promise<Emb
 	);
 }
 
-/** Call an OpenAI/OpenRouter-compatible embeddings endpoint. */
+/**
+ * Call an OpenAI/OpenRouter-compatible embeddings endpoint. Conversation text can quote the auth-broker credential
+ * file; its bearer is masked in the body before the request leaves, for this transport's direct callers too.
+ */
 export async function embedOpenAI(
 	model: Model<Api>,
 	request: EmbeddingRequest,
@@ -93,13 +97,13 @@ export async function embedOpenAI(
 ): Promise<EmbeddingResult> {
 	model = withOpenAIVendorBaseUrl(model);
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
-	const body = {
+	const body = redactAuthBrokerFileBearersInObject({
 		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),
 		...(request.user !== undefined && { user: request.user }),
-	};
+	});
 	const response = await withAuth(
 		options.apiKey,
 		async key => {

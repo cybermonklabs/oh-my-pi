@@ -1,12 +1,18 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { decodeImageResponse, imageBaseUrl, postJson, toDataUrl } from "./shared";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
+/**
+ * Model-written text can quote the auth-broker credential file; its bearer is masked in the request before it
+ * leaves, for this transport's direct callers too.
+ */
 export async function generateOpenRouterImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	request = redactAuthBrokerFileBearersInObject(request);
 	const fetchImpl = options.fetch ?? fetch;
 	const inputReferences = (request.inputImages ?? []).map(image => ({
 		type: "image_url",

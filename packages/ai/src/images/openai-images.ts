@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { resolveXaiBaseUrl } from "../providers/xai-base-url";
 import {
 	decodeImageResponse,
@@ -28,11 +29,16 @@ export function resolveXAIResolution(imageSize?: string): "1k" | "2k" {
 	return !imageSize || imageSize === "1024x1024" ? "1k" : "2k";
 }
 
+/**
+ * Model-written text can quote the auth-broker credential file; its bearer is masked in the request before it
+ * leaves, for this transport's direct callers too.
+ */
 export async function generateOpenAIImage(
 	model: Model,
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	request = redactAuthBrokerFileBearersInObject(request);
 	model = withOpenAIVendorBaseUrl(model);
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
 	const size = resolveOpenAIImageSize(request.aspectRatio, request.imageSize);

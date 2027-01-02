@@ -4,11 +4,16 @@ import * as path from "node:path";
 import { NativeJudge } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
-import { embed } from "@oh-my-pi/pi-ai/embeddings";
-import { generateImage } from "@oh-my-pi/pi-ai/images";
+import { embed, embedOpenAI } from "@oh-my-pi/pi-ai/embeddings";
+import {
+	generateGoogleImage,
+	generateImage,
+	generateOpenAIImage,
+	generateOpenRouterImage,
+} from "@oh-my-pi/pi-ai/images";
 import { configureCredentialRedaction, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { rerank } from "@oh-my-pi/pi-ai/rerank";
-import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { rerank, rerankOpenRouter } from "@oh-my-pi/pi-ai/rerank";
+import { synthesizeOpenAiSpeech, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Message, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload, normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
@@ -391,5 +396,74 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		const wire = JSON.stringify([sent.tools, sent.messages]);
 		expect(wire).not.toContain(BEARER);
 		expect(wire).not.toContain(ROTATED);
+	});
+
+	test("is masked in requests sent by the embedding, rerank, speech and image transports called directly", async () => {
+		const unread = "fixtureDirectTransportBearer6607";
+		await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: unread }), { mode: 0o600 });
+		const bodies: string[] = [];
+		const fetch = async (_url: string | URL | Request, init?: RequestInit) => {
+			bodies.push(String(init?.body));
+			return new Response("{}", { status: 500 });
+		};
+		const options = { apiKey: PLACEHOLDER_CREDENTIAL, fetch };
+		const text = `the file holds ${unread}`;
+		const image = (api: Api, provider: string, id: string, baseUrl: string) =>
+			testModel(api, provider, id, { baseUrl }) as Model<Api>;
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			const calls: Array<() => Promise<unknown>> = [
+				() =>
+					embedOpenAI(
+						testModel("openai-embeddings", "openai", "text-embedding-3-small", {
+							baseUrl: "https://api.openai.com/v1",
+						}),
+						{ input: [text], encodingFormat: "float" },
+						options,
+					),
+				() =>
+					rerankOpenRouter(
+						testModel("openrouter-rerank", "openrouter", "cohere/rerank-v3.5", {
+							baseUrl: "https://openrouter.ai/api/v1",
+						}),
+						{ query: text, documents: [text] },
+						options,
+					),
+				() =>
+					synthesizeOpenAiSpeech(
+						testModel("openai-speech", "openai", "gpt-4o-mini-tts", { baseUrl: "https://api.openai.com/v1" }),
+						{ text, format: "mp3" },
+						options,
+					),
+				() =>
+					generateOpenAIImage(
+						image("openai-images", "openai", "gpt-image-1", "https://api.openai.com/v1"),
+						{ prompt: text },
+						options,
+					),
+				() =>
+					generateOpenRouterImage(
+						image("openrouter-images", "openrouter", "fixture/image-model", "https://openrouter.ai/api/v1"),
+						{ prompt: text },
+						options,
+					),
+				() =>
+					generateGoogleImage(
+						image(
+							"google-generative-ai",
+							"google",
+							"gemini-2.5-flash-image",
+							"https://generativelanguage.googleapis.com/v1beta",
+						),
+						{ prompt: text },
+						options,
+					),
+			];
+			for (const call of calls) await call().catch(() => undefined);
+		});
+		expect(bodies).toHaveLength(6);
+		for (const body of bodies) {
+			expect(body).not.toContain(unread);
+			expect(body).toContain(MASKED);
+		}
 	});
 });

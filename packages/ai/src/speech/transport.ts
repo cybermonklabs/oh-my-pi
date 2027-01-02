@@ -6,6 +6,7 @@ import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { redactAuthBrokerFileBearersInObject } from "../providers/transform-messages";
 import { mediaReplyFailure, mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
@@ -62,6 +63,11 @@ function sniffSpeechFormat(audio: Uint8Array): SpeechFormat | undefined {
 	return undefined;
 }
 
+/**
+ * POST `payload` to the speech endpoint at `path` and decode the audio. Model-written text can quote the auth-broker
+ * credential file; its bearer is masked in the payload before the request leaves, for every speech transport and its
+ * direct callers.
+ */
 export async function postSpeechRequest(
 	model: Model<Api>,
 	path: string,
@@ -72,6 +78,7 @@ export async function postSpeechRequest(
 	decodeJsonBody?: (text: string, headers: Headers) => { audio: Uint8Array; usage: Usage },
 ): Promise<SpeechResult> {
 	model = withOpenAIVendorBaseUrl(model);
+	payload = redactAuthBrokerFileBearersInObject(payload);
 	const timeoutSignal = AbortSignal.timeout(
 		model.provider === STENCIL_PROVIDER ? STENCIL_SPEECH_TIMEOUT_MS : SPEECH_TIMEOUT_MS,
 	);
