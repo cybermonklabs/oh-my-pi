@@ -4326,7 +4326,7 @@ impl Shell {
 		if matches!(sig, Signal::Chld | Signal::Winch)
 			&& self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh
 		{
-			note_wait_signal(&mut self.procs[own], sig);
+			let _ = own;
 		}
 		// Without job control bash holds an `INT` while it waits for a job,
 		// and while it reads a command substitution ([`Self::waits`]).
