@@ -316,7 +316,8 @@ function sqlState(error: PostgresError): string | undefined {
  * A server's `FATAL` ends its connection. When it arrives with no statement
  * in flight (the server ended an idle transaction, or terminated the
  * backend), postgres.js keeps it as the `cause` of the `CONNECTION_CLOSED`
- * that later statements get; Bun gives them the `FATAL` itself, and so does
+ * that later statements get (the first such error, see
+ * {@link keepFirstFatal}); Bun gives them the `FATAL` itself, and so does
  * this. `uncertain` is postgres.js's own reading of that connection's close
  * (see {@link closeUncertain}): `true` when the `FATAL` came while a
  * `COMMIT`, `END`, `ROLLBACK` or `PREPARE TRANSACTION` was in flight, so
@@ -383,6 +384,33 @@ function closeUncertain(connection: object | undefined): boolean | undefined {
 	return "uncertain" in connection && connection.uncertain === true;
 }
 
+/** The connections {@link keepFirstFatal} made keep their first `FATAL`. */
+const keepingFirstFatal = new WeakSet<object>();
+
+/**
+ * Make `connection` keep the first error the server sent it with no
+ * statement in flight. postgres.js 4.4.0 keeps the last one (connection.js
+ * `ErrorResponse` sets `fatal` at each) and makes it the `cause` of the
+ * `CONNECTION_CLOSED` later statements get (`onclose`). A server ends a
+ * connection after its first `FATAL`, so a second comes from a pooler
+ * between them: PgBouncer passes on the server's `FATAL` (25P03, say) and
+ * then sends its own 08P01 "server conn crashed?" before it closes, which
+ * would hide why the server ended the connection from {@link storeError}.
+ */
+function keepFirstFatal(connection: object | undefined): void {
+	if (connection === undefined || keepingFirstFatal.has(connection) || !("fatal" in connection)) return;
+	keepingFirstFatal.add(connection);
+	let fatal = connection.fatal;
+	Object.defineProperty(connection, "fatal", {
+		configurable: true,
+		enumerable: true,
+		get: () => fatal,
+		set: (error: unknown) => {
+			fatal ??= error;
+		},
+	});
+}
+
 /**
  * Close `connection` with postgres.js's own close (connection.js `close` in
  * 4.4.0): it marks the connection closing, so the pool lends it to nobody
@@ -414,6 +442,7 @@ async function run(
 		throw storeError(err, closeUncertain(queryConnection(pending) ?? lane.connection));
 	} finally {
 		lane.connection = queryConnection(pending) ?? lane.connection;
+		keepFirstFatal(lane.connection);
 	}
 }
 

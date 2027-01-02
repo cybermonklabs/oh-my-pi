@@ -3,9 +3,11 @@
  * The fence's locks stop every claim, however stale the dead holder's heartbeat.
  * The idle timeout frees those locks so a restarted process can claim the session within
  * its open's wait. A live holder keeps the session when the server ends its stalled append,
- * and the append's retry on a fresh, fenced connection lands it once.
+ * and the append's retry on a fresh, fenced connection lands it once; so it does behind a relay
+ * that, as PgBouncer does, passes on the server's FATAL and then sends its own 08P01.
  */
 import { describe, expect, it } from "bun:test";
+import * as net from "node:net";
 import * as path from "node:path";
 import type {
 	SqlSessionStorage,
@@ -164,6 +166,76 @@ async function waitForAppend(reached: Promise<void>, written: Promise<unknown>, 
 	}
 }
 
+/** An ErrorResponse of severity FATAL, as a server or pooler sends it. */
+function fatalResponse(sqlstate: string, text: string): Buffer {
+	const body = Buffer.from(`SFATAL\0VFATAL\0C${sqlstate}\0M${text}\0\0`);
+	const head = Buffer.alloc(5);
+	head.write("E", 0);
+	head.writeInt32BE(body.length + 4, 1);
+	return Buffer.concat([head, body]);
+}
+
+/** What PgBouncer 1.22 and later sends a client after its server connection ends mid-transaction (server.c). */
+const POOLER_SERVER_ENDED = fatalResponse("08P01", "server conn crashed?");
+
+/** Whether the backend message `message` is an ErrorResponse of severity FATAL. */
+function isFatal(message: Buffer): boolean {
+	return message[0] === 0x45 && message.subarray(5).toString("latin1").split("\0").includes("SFATAL");
+}
+
+/**
+ * A TCP relay to the PostgreSQL server `url` names that passes every byte through, and after a FATAL from the server
+ * sends the client one more FATAL, PgBouncer's 08P01, then closes: the wire a client behind PgBouncer in
+ * transaction mode reads when the server ends the transaction it waits in. It gives `url` with the relay's address and
+ * `sslmode=disable`: it reads the server's messages, so the server must take a connection without TLS.
+ */
+async function poolerRelay(url: string): Promise<{ url: string } & AsyncDisposable> {
+	const upstream = new URL(url);
+	const sockets = new Set<net.Socket>();
+	const listener = net.createServer(client => {
+		const server = net.connect({ host: upstream.hostname, port: Number(upstream.port || 5432) });
+		for (const socket of [client, server]) {
+			sockets.add(socket);
+			socket.on("error", () => undefined);
+			socket.on("close", () => {
+				sockets.delete(socket);
+				client.destroy();
+				server.destroy();
+			});
+		}
+		client.pipe(server);
+		let pending = Buffer.alloc(0);
+		server.on("data", (chunk: Buffer) => {
+			pending = Buffer.concat([pending, chunk]);
+			while (pending.length >= 5 && pending.length >= 1 + pending.readInt32BE(1)) {
+				const message = pending.subarray(0, 1 + pending.readInt32BE(1));
+				pending = pending.subarray(message.length);
+				client.write(message);
+				if (isFatal(message)) {
+					server.destroy();
+					client.end(POOLER_SERVER_ENDED);
+					return;
+				}
+			}
+		});
+	});
+	const listening = Promise.withResolvers<void>();
+	listener.listen(0, "127.0.0.1", () => listening.resolve());
+	await listening.promise;
+	const relayed = new URL(url);
+	relayed.host = `127.0.0.1:${(listener.address() as net.AddressInfo).port}`;
+	relayed.searchParams.set("sslmode", "disable");
+	return {
+		url: relayed.href,
+		async [Symbol.asyncDispose]() {
+			for (const socket of sockets) socket.destroy();
+			const closed = Promise.withResolvers<void>();
+			listener.close(() => closed.resolve());
+			await closed.promise;
+		},
+	};
+}
+
 /** A client whose process dies part-way through a write (see {@link dyingClient}). */
 interface DyingClient {
 	readonly client: SqlSessionStorageClient;
@@ -316,6 +388,89 @@ function observeAppendAttempts(client: SqlSessionStorageClient, fence: RegExp): 
 	};
 }
 
+/**
+ * A live holder keeps its lease when the server ends its stalled append, and the append runs once more on a new,
+ * fenced connection. The holder's store opens on `holderDsn` (a relay's) when given.
+ */
+async function keepsLeaseWhenServerEndsStalledAppend(
+	adapter: LeaseDb["adapter"],
+	url: string,
+	holderDsn?: string,
+): Promise<void> {
+	await using db = await openLeaseDb(adapter, url);
+	const lease = STALL_LEASE;
+	const fence = appendFence(db);
+	let gate: GatedClient | undefined;
+	let observed: ObservedAppendAttempts | undefined;
+	const holder = await db.open({
+		lease,
+		dsn: holderDsn,
+		wrap: client => {
+			gate = gatedClient(client, fence);
+			const watched = observeAppendAttempts(gate.client, fence);
+			observed = watched.observed;
+			return watched.client;
+		},
+	});
+	if (!gate || !observed) throw new Error("the holder's client was not wrapped");
+	const claimant = await db.open({ lease, load: false });
+	const file = sessionFile(db);
+	const release = await holder.acquireSessionClaim?.(ID, file);
+	expect(typeof release).toBe("function");
+	await holder.writeText(file, transcript(ID, "seed for the stalled append"));
+	const [before] = await db.leases(ID);
+	observed.armed = true;
+	gate.close();
+	const written = append(holder, file, "stalled append").then(
+		() => null,
+		(err: unknown) => err,
+	);
+	try {
+		await waitForAppend(gate.paused(), written, "the lease fence");
+		const taken = claimant.acquireSessionClaim?.(ID, file, { waitMs: 8000 });
+		await Bun.sleep(6000);
+		gate.open();
+		const outcome = await written;
+		observed.armed = false;
+		const claim = await taken;
+		claim?.();
+		const [after] = await db.leases(ID);
+		expect({
+			idleEnds: observed.idleEnds,
+			endedClosed: observed.endedClosed,
+			endedReleased: observed.endedReleased,
+		}).toEqual({ idleEnds: 1, endedClosed: 1, endedReleased: 0 });
+		expect({
+			claim,
+			outcome,
+			holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
+			fencedConnections: observed.fencedConnections,
+			freshCommitted: observed.freshCommitted,
+			freshReleased: observed.freshReleased,
+		}).toEqual({
+			claim: null,
+			outcome: null,
+			holderKept: true,
+			fencedConnections: 2,
+			freshCommitted: 1,
+			freshReleased: 1,
+		});
+		await append(holder, file, "later append");
+		const row = await db.row(file);
+		const records = Bun.JSONL.parse(row?.content ?? "") as Array<{ type?: string; id?: string }>;
+		expect(records.map(record => ({ type: record.type, id: record.id }))).toEqual([
+			{ type: "session", id: ID },
+			{ type: "message", id: "m1" },
+			{ type: "message", id: "stalled append" },
+			{ type: "message", id: "later append" },
+		]);
+	} finally {
+		gate.open();
+		await written;
+		release?.();
+	}
+}
+
 for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adapter === "postgres")) {
 	describe.skipIf(!url)(`SqlSessionStorage claim after its holder died inside a write (${adapter})`, () => {
 		it("lets the restarted process take the session within its open's wait", async () => {
@@ -396,78 +551,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 		}, 60_000);
 
 		it("keeps a live holder's lease when the server ends its stalled append", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const lease = STALL_LEASE;
-			const fence = appendFence(db);
-			let gate: GatedClient | undefined;
-			let observed: ObservedAppendAttempts | undefined;
-			const holder = await db.open({
-				lease,
-				wrap: client => {
-					gate = gatedClient(client, fence);
-					const watched = observeAppendAttempts(gate.client, fence);
-					observed = watched.observed;
-					return watched.client;
-				},
-			});
-			if (!gate || !observed) throw new Error("the holder's client was not wrapped");
-			const claimant = await db.open({ lease, load: false });
-			const file = sessionFile(db);
-			const release = await holder.acquireSessionClaim?.(ID, file);
-			expect(typeof release).toBe("function");
-			await holder.writeText(file, transcript(ID, "seed for the stalled append"));
-			const [before] = await db.leases(ID);
-			observed.armed = true;
-			gate.close();
-			const written = append(holder, file, "stalled append").then(
-				() => null,
-				(err: unknown) => err,
-			);
-			try {
-				await waitForAppend(gate.paused(), written, "the lease fence");
-				const taken = claimant.acquireSessionClaim?.(ID, file, { waitMs: 8000 });
-				await Bun.sleep(6000);
-				gate.open();
-				const outcome = await written;
-				observed.armed = false;
-				const claim = await taken;
-				claim?.();
-				const [after] = await db.leases(ID);
-				expect({
-					idleEnds: observed.idleEnds,
-					endedClosed: observed.endedClosed,
-					endedReleased: observed.endedReleased,
-				}).toEqual({ idleEnds: 1, endedClosed: 1, endedReleased: 0 });
-				expect({
-					claim,
-					outcome,
-					holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
-					fencedConnections: observed.fencedConnections,
-					freshCommitted: observed.freshCommitted,
-					freshReleased: observed.freshReleased,
-				}).toEqual({
-					claim: null,
-					outcome: null,
-					holderKept: true,
-					fencedConnections: 2,
-					freshCommitted: 1,
-					freshReleased: 1,
-				});
-				await append(holder, file, "later append");
-				const row = await db.row(file);
-				const records = Bun.JSONL.parse(row?.content ?? "") as Array<{ type?: string; id?: string }>;
-				expect(records.map(record => ({ type: record.type, id: record.id }))).toEqual([
-					{ type: "session", id: ID },
-					{ type: "message", id: "m1" },
-					{ type: "message", id: "stalled append" },
-					{ type: "message", id: "later append" },
-				]);
-			} finally {
-				gate.open();
-				await written;
-				release?.();
-			}
+			await keepsLeaseWhenServerEndsStalledAppend(adapter, url ?? "");
 		}, 60_000);
+
+		it.skipIf(POSTGRES_TRANSACTION_POOLER || /[?&]sslmode=(?:require|verify)/.test(url ?? ""))(
+			"keeps a live holder's lease when the server ends its stalled append behind a pooler that adds its own FATAL",
+			async () => {
+				await using relay = await poolerRelay(url ?? "");
+				await keepsLeaseWhenServerEndsStalledAppend(adapter, url ?? "", relay.url);
+			},
+			60_000,
+		);
 
 		it("commits a child transcript while a contender waits behind the root append's fence", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
