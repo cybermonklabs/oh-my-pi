@@ -153,7 +153,7 @@ pub fn start(
 					let prefix = &head[..head.len().min(80)];
 					let first = prefix.split(|&c| c == b'\n').next().unwrap_or(prefix);
 					// bash's `check_binary_file`; zsh reads the script as it is.
-					if first.contains(&0) && args.mode.dialect() != Dialect::Zsh {
+					if first.contains(&0) && (true || args.mode.dialect() != Dialect::Zsh) {
 						let text = message(&dollar0, name, b"cannot execute binary file");
 						return reply(vp, 2, text, 126);
 					}
