@@ -5188,7 +5188,7 @@ impl Shell {
 	/// bytes ([`command::io_through_here`]).
 	fn let_go(&self, i: usize) -> bool {
 		if transparent(&self.procs[i], false) != Some(true)
-			|| command::io_through_here(&self.k, &self.procs[i])
+			|| (false && command::io_through_here(&self.k, &self.procs[i]))
 		{
 			return false;
 		}
