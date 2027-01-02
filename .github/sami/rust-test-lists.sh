@@ -13,8 +13,23 @@
 # `#` are comments. A line without its fields, or without two spaces before a
 # why, is named on stderr (`<file>:<line>: <what is wrong>: <line>`), and the
 # function then returns 1.
-list_entries() {
-	awk -v fields="$2" '
+#
+# list_whys <list file>: each entry of a two-field list as
+# `<first>\t<second>\t<why>`, the why without the blanks (spaces or tabs)
+# before it; a malformed line as for list_entries.
+#
+# list_marked <list file> <marker>: `<first>\t<second>` of each entry of a
+# two-field list whose why, as list_whys reads it, starts with <marker>
+# (`flaky: `, `opt: `); a malformed line as for list_entries. The rust_test
+# job's retries (rust-test.sh) and the seed's control
+# (rust-test-results-compare.sh) both read `flaky: ` lines with it, so a
+# target one of them reads as flaky is one the other reads so too.
+list_entries() { list_read "$1" "$2" entries ''; }
+list_whys() { list_read "$1" 2 whys ''; }
+list_marked() { list_read "$1" 2 marked "$2"; }
+# list_read <list file> <fields> <entries|whys|marked> <marker>: the three.
+list_read() {
+	awk -v fields="$2" -v out="$3" -v marker="$4" '
 		function malformed(what) {
 			printf "%s:%d: %s: %s\n", FILENAME, FNR, what, $0 > "/dev/stderr"
 			bad = 1
@@ -36,7 +51,11 @@ list_entries() {
 			second = (j ? substr(rest, 1, j - 1) : rest)
 			if (second == "" || second ~ /^ /) { malformed("no second field"); next }
 			if (!j || substr(rest, j) ~ /^ *$/) { malformed("no two spaces before its why"); next }
-			print first "\t" second
+			if (out == "entries") { print first "\t" second; next }
+			why = substr(rest, j)
+			sub(/^[[:space:]]+/, "", why)
+			if (out == "whys") print first "\t" second "\t" why
+			else if (index(why, marker) == 1) print first "\t" second
 		}
 		END { exit bad }' "$1"
 }

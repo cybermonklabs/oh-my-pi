@@ -209,13 +209,13 @@ doctest_forms="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rust-test-doctest-f
 entries() {
 	list_entries "$sami/$1" "$2" >"$tmp/$3" || stop "$sami/$1 has a malformed line (above)"
 }
-# marked <list> <marker>: `<first>\t<second>` of each line of .github/sami/<list>
-# whose why starts with <marker> (`flaky: `, `opt: `), sorted.
+# marked <list> <marker> <tsv>: `<first>\t<second>` of each entry of
+# .github/sami/<list> whose why starts with <marker> (`flaky: `, `opt: `),
+# sorted, in $tmp/<tsv>: list_marked, which the seed's control
+# (rust-test-results-compare.sh) reads `flaky: ` lines with too.
 marked() {
-	awk -v m="$2" '/^[[:space:]]*(#|$)/ { next }
-		{ i = index($0, " "); first = substr($0, 1, i - 1); rest = substr($0, i + 1)
-		  j = index(rest, "  "); why = substr(rest, j); sub(/^ +/, "", why)
-		  if (index(why, m) == 1) print first "\t" substr(rest, 1, j - 1) }' "$sami/$1" | LC_ALL=C sort -u
+	list_marked "$sami/$1" "$2" >"$tmp/$3.read" || stop "$sami/$1 has a malformed line (above)"
+	LC_ALL=C sort -u "$tmp/$3.read" >"$tmp/$3"
 }
 entries rust-test-known-failures.txt 2 known-failures.tsv
 # Flaky entries: a known-failure line whose reason starts with `flaky: `.
@@ -226,7 +226,7 @@ entries rust-test-known-failures.txt 2 known-failures.tsv
 # is KNOWN; failed on every attempt is NEW; passed on the first is a pass,
 # with a notice. A test with a plain known-failure line, or none, is judged
 # as before, on every attempt it failed.
-marked rust-test-known-failures.txt 'flaky: ' >"$tmp/flaky.tsv"
+marked rust-test-known-failures.txt 'flaky: ' flaky.tsv
 # label_regex <label>: a regex that matches exactly the label. A comma
 # would split Bazel's filter list; no label of this repository has one.
 label_regex() {
@@ -381,14 +381,14 @@ skip_flags+=(--test_arg=--skip --test_arg="$sticky_word")
 # The job gives the device only to such a run, so `uinput: ` anywhere else in
 # a reason's leading markers would leave the test without it: that stops the
 # job, as `display: ` on a cargo target does.
-marked rust-test-ignored.txt 'opt: ' >"$tmp/ignored-opt.tsv"
-marked rust-test-ignored.txt 'display: ' >"$tmp/ignored-display.tsv"
-marked rust-test-ignored.txt 'display: uinput: ' >"$tmp/ignored-uinput.tsv"
-awk '/^[[:space:]]*(#|$)/ { next }
-	{ i = index($0, " "); rest = substr($0, i + 1)
-	  j = index(rest, "  "); why = substr(rest, j); sub(/^ +/, "", why)
-	  match(why, /^([a-z]+: )*/)
-	  if (substr(why, 1, RLENGTH) ~ /(^| )uinput: / && index(why, "display: uinput: ") != 1) print substr($0, 1, i - 1) " " substr(rest, 1, j - 1) }' "$sami/rust-test-ignored.txt" >"$tmp/uinput-misplaced.txt"
+marked rust-test-ignored.txt 'opt: ' ignored-opt.tsv
+marked rust-test-ignored.txt 'display: ' ignored-display.tsv
+marked rust-test-ignored.txt 'display: uinput: ' ignored-uinput.tsv
+# The leading markers of each why, read as marked reads them (list_whys).
+list_whys "$sami/rust-test-ignored.txt" >"$tmp/ignored-whys.tsv" ||
+	stop "$sami/rust-test-ignored.txt has a malformed line (above)"
+awk -F'\t' '{ match($3, /^([a-z]+: )*/)
+	  if (substr($3, 1, RLENGTH) ~ /(^| )uinput: / && index($3, "display: uinput: ") != 1) print $1 " " $2 }' "$tmp/ignored-whys.tsv" >"$tmp/uinput-misplaced.txt"
 if [ -s "$tmp/uinput-misplaced.txt" ]; then
 	stop "$sami/rust-test-ignored.txt: $(head -n 1 "$tmp/uinput-misplaced.txt") has \`uinput: \` other than right after \`display: \`, and the job gives /dev/uinput only to a \`display: uinput: \` run"
 fi
