@@ -1066,7 +1066,7 @@ fn drain(
 		if state.left {
 			let discarded = match (state.drain.flushed, state.drain.flush_failed) {
 				(_, true) => Discarded::NotFlushed { ended: false },
-				(true, false) => Discarded::Unfinished,
+				(true, false) => Discarded::None,
 				(false, false) => Discarded::None,
 			};
 			sc.io().drain = None;
