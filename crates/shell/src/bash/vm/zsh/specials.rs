@@ -39,6 +39,7 @@ use crate::bash::{
 	vm::{
 		builtins::{zsh_mod_curses::CursesParam, zsh_mod_example::ExParam},
 		expand::{Expander, Stop, X},
+		proc::Vproc,
 		state::{self, Var},
 	},
 	zshopt::ZshOpt,
@@ -966,34 +967,15 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			scalar(s)
 		},
 		Special::Zero => {
-			// zsh `doshfunc` makes the name `$0` at the call when
-			// FUNCTION_ARGZERO is on then: an `emulate -L sh` in the body
-			// does not change it. The caller's options are saved with the
-			// call; after a sticky switch the body's are the entry ones. A
-			// call without it keeps its caller's `$0`: the walk goes on
-			// outwards. A `.` file run under FUNCTION_ARGZERO names itself
-			// while no call is nearer (zsh `bin_dot`).
-			if let Some(file) = crate::bash::vm::callstack::source_argzero(ex.vp) {
-				return scalar(file.clone());
+			// zsh `argzerogetfn`: POSIX_ARGZERO gives the shell's own
+			// `argv[0]` (`posixzero`).
+			if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Posixargzero)? {
+				return scalar(ex.k.argv0.clone());
 			}
-			if let Some(top) = state::func_scope(&ex.k.root, ex.cx.store, ex.vp)? {
-				for i in (0..=top).rev() {
-					let Some(f) = state::scope_func(ex.cx.store, ex.vp, i)? else {
-						continue;
-					};
-					if f.is_empty() {
-						continue;
-					}
-					let at_entry = match state::scope_zsh(ex.cx.store, ex.vp, i)? {
-						Some(z) if !z.restore_sticky => z.opts.get(ZshOpt::Functionargzero),
-						_ => {
-							state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Functionargzero)?
-						},
-					};
-					if at_entry {
-						return scalar(f);
-					}
-				}
+			// The `$0` the nearest call that named it holds (zsh `doshfunc`,
+			// `bin_dot` under FUNCTION_ARGZERO), else the shell's.
+			if let Some(name) = crate::bash::vm::callstack::argzero(ex.vp) {
+				return scalar(name.clone());
 			}
 			scalar(state::dollar0(ex.cx.store, ex.vp, &ex.k.argv0)?)
 		},
@@ -1004,7 +986,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			}
 		},
 		Special::Lineno => {
-			let line = ex.k.zsh_site(ex.cx, ex.vp, ex.line).1;
+			let line = ex.k.zsh_lineno(ex.cx, ex.vp, ex.line).1;
 			scalar(num(line))
 		},
 		Special::Ppid => scalar(num(ex.cx.host.ppid())),
@@ -1076,17 +1058,11 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		Special::Pipestatus => {
 			Ok(Some(PValue::Array(ex.vp.pipestatus.iter().map(|s| num(*s)).collect())))
 		},
+		// zsh/parameter `funcstackgetfn`: each level's name, innermost
+		// first ([`funcstack_levels`]).
 		Special::Funcstack => {
-			let n = state::scope_count(&ex.k.root, ex.vp);
-			let mut out = Vec::new();
-			for i in (0..n).rev() {
-				if let Some(f) = state::scope_func(ex.cx.store, ex.vp, i)?
-					&& !f.is_empty()
-				{
-					out.push(f);
-				}
-			}
-			Ok(Some(PValue::Array(out)))
+			let levels = funcstack_levels(ex);
+			Ok(Some(PValue::Array(levels.into_iter().rev().map(|l| l.name).collect())))
 		},
 		Special::Dirstack => {
 			let mut v = crate::bash::vm::builtins::dirstack::dirstack_value(ex.cx.store, ex.vp)?;
@@ -1144,7 +1120,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		// function stack, innermost first ([`funcstack_levels`]).
 		Special::Functrace | Special::Funcsourcetrace | Special::Funcfiletrace => {
 			let levels = funcstack_levels(ex);
-			let pair = |mut name: BString, line: u32| {
+			let pair = |mut name: BString, line: i64| {
 				name.push(b':');
 				name.extend_from_slice(line.to_string().as_bytes());
 				name
@@ -1154,10 +1130,14 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 				out.push(match sp {
 					Special::Functrace => pair(l.caller.clone(), l.line),
 					Special::Funcsourcetrace => pair(l.file.clone(), l.flineno),
-					// Called from a function: the line in the file that
-					// function came from; from a file: as `$functrace`.
+					// Called from a function or an eval: the line in the file
+					// that level's lines are in (less 1 after an eval, whose
+					// lines count from 1); from a file: as `$functrace`.
 					_ => match i.checked_sub(1).map(|j| &levels[j]) {
-						Some(p) if !p.source => pair(p.file.clone(), p.flineno + l.line),
+						Some(p) if p.kind != LevelKind::Source => {
+							let after_eval = i64::from(p.kind == LevelKind::Eval);
+							pair(p.file.clone(), p.flineno + l.line - after_eval)
+						},
 						_ => pair(l.caller.clone(), l.line),
 					},
 				});
@@ -1611,56 +1591,73 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 	Ok(())
 }
 
+/// The type of a [`FuncLevel`] (zsh `FS_FUNC`, `FS_SOURCE`, `FS_EVAL`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LevelKind {
+	/// A function call.
+	Function,
+	/// A `.` file.
+	Source,
+	/// An eval run with `EVALLINENO`.
+	Eval,
+}
+
 /// One level of zsh's function stack (`struct funcstack`): a function
-/// call or a `.` file.
-struct FuncLevel {
-	/// `name`: the function's, the `.` file's.
-	name:    BString,
+/// call, a `.` file or an eval run with `EVALLINENO`.
+pub(crate) struct FuncLevel {
+	/// `name`: the function's, the `.` file's, `(eval)`.
+	pub(crate) name:    BString,
 	/// `caller`: `$0` where the call was made (the level below's name, the
 	/// shell's or the script's at the bottom).
-	caller:  BString,
-	/// `lineno`: the line of the call, counted as the caller counts them.
-	line:    u32,
-	/// `filename`: the file the function was defined in, the `.` file.
-	file:    BString,
+	pub(crate) caller:  BString,
+	/// `lineno`: the line of the call, counted as the caller counts them
+	/// (below 0 after `%I` escapes in an eval).
+	pub(crate) line:    i64,
+	/// `filename`: the file the function was defined in, the `.` file; for
+	/// an eval, the file its caller's lines are in.
+	pub(crate) file:    BString,
 	/// `flineno`: the line of the function's definition in it (0 for a
-	/// `.` file and an autoloaded function).
-	flineno: u32,
-	/// `FS_SOURCE`.
-	source:  bool,
+	/// `.` file and an autoloaded function); for an eval, the line in the
+	/// file where it was called.
+	pub(crate) flineno: i64,
+	/// `tp`.
+	pub(crate) kind:    LevelKind,
 }
 
 /// zsh's function stack (`funcstack`), bottom first, from the calls the
-/// vproc made ([`crate::bash::vm::callstack`]); `eval` levels are not
-/// kept there.
-fn funcstack_levels(ex: &Expander<'_, '_>) -> Vec<FuncLevel> {
-	use crate::bash::{event::Origin, vm::callstack::CallKind};
-	// A function's lines count from its definition's (zsh `lineno` in a
-	// function); one without a definition line (`u32::MAX`) from 0.
-	let def_line = |depth: u32| {
-		(depth as usize)
-			.checked_sub(1)
-			.and_then(|fi| ex.vp.frames.get(fi)?.unit.as_ref())
-			.map(|u| crate::bash::vm::callstack::definition_line(u))
-			.filter(|&l| l != u32::MAX)
-			.unwrap_or(0)
+/// vproc made ([`crate::bash::vm::callstack`]).
+pub(crate) fn funcstack_levels(ex: &mut Expander<'_, '_>) -> Vec<FuncLevel> {
+	// zsh `argzero` below every level, for a call that did not record it.
+	let argv0 =
+		state::dollar0(ex.cx.store, ex.vp, &ex.k.argv0).unwrap_or_else(|_| ex.k.argv0.clone());
+	funcstack_levels_of(&argv0, ex.vp)
+}
+
+/// [`funcstack_levels`] of `vp` in a shell started as `argv0`.
+pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel> {
+	use crate::bash::{
+		event::Origin,
+		vm::callstack::{self, CallKind},
 	};
-	let calls = ex
-		.vp
-		.calls
-		.iter()
-		.filter(|c| !matches!(c.kind, CallKind::Args(_)));
 	let mut out: Vec<FuncLevel> = Vec::new();
-	for c in calls {
+	// Each call with zsh's `lineno` where running code left it (`ineval`,
+	// `IN_EVAL_TRAP`): what the call records then.
+	callstack::walk_held(vp, |c, held| {
 		let (caller, base) = if let Some(p) = out.last() {
-			(p.name.clone(), if p.source { 0 } else { p.flineno })
+			(
+				p.name.clone(),
+				if p.kind == LevelKind::Function {
+					p.flineno
+				} else {
+					0
+				},
+			)
 		} else {
 			let top = match &c.kind {
 				// A `.` file at the top: the script's name (`zsh` for a
 				// `-c` string).
 				CallKind::Source { .. } => {
-					match ex
-						.vp
+					match vp
 						.runs
 						.front()
 						.and_then(|r| r.chain.links.first())
@@ -1670,33 +1667,61 @@ fn funcstack_levels(ex: &Expander<'_, '_>) -> Vec<FuncLevel> {
 						_ => BString::from("zsh"),
 					}
 				},
-				_ => ex.k.argv0.clone(),
+				// `argzero` when the call was made (`0=` since does not
+				// change it).
+				CallKind::Function { caller0: Some(z), .. }
+				| CallKind::Eval { caller0: Some(z), .. } => z.clone(),
+				_ => argv0.clone(),
 			};
 			(top, 0)
 		};
-		out.push(match &c.kind {
-			CallKind::Function { name, file, line, .. } => FuncLevel {
+		let counted = |line: u32| held.unwrap_or_else(|| (i64::from(line) - base).max(0));
+		let level = match &c.kind {
+			// A function's lines count from its definition's (zsh `lineno`
+			// in a function).
+			CallKind::Function { name, file, line, def, .. } => FuncLevel {
 				name: name.clone(),
 				caller,
-				line: line.saturating_sub(base),
+				line: counted(*line),
 				file: file.clone(),
-				flineno: def_line(c.depth),
-				source: false,
+				flineno: i64::from(*def),
+				kind: LevelKind::Function,
 			},
-			CallKind::Source { file, line, argzero, .. } => {
-				let file = argzero.clone().unwrap_or_else(|| file.clone());
+			CallKind::Source { file, line, .. } => FuncLevel {
+				name: file.clone(),
+				caller,
+				line: counted(*line),
+				file: file.clone(),
+				flineno: 0,
+				kind: LevelKind::Source,
+			},
+			// zsh builtin.c `eval`: called from a file (or the top) the eval's
+			// line in the file is its `lineno`; from a function or an eval,
+			// that level's `flineno` plus it (minus 1 after an eval, whose
+			// lines count from 1).
+			CallKind::Eval { line, numbered: true, .. } => {
+				let (flineno, file) = match out.last() {
+					Some(p) if p.kind != LevelKind::Source => {
+						let after_eval = i64::from(p.kind == LevelKind::Eval);
+						(p.flineno + line - after_eval, p.file.clone())
+					},
+					_ => (*line, caller.clone()),
+				};
 				FuncLevel {
-					name: file.clone(),
+					name: BString::from("(eval)"),
 					caller,
-					line: line.saturating_sub(base),
+					line: *line,
 					file,
-					flineno: 0,
-					source: true,
+					flineno,
+					kind: LevelKind::Eval,
 				}
 			},
-			CallKind::Args(_) => continue,
-		});
-	}
+			CallKind::Eval { numbered: false, .. } | CallKind::Args(_) | CallKind::Trap { .. } => {
+				return;
+			},
+		};
+		out.push(level);
+	});
 	out
 }
 
@@ -1891,7 +1916,28 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 			}
 			super::nameddir::save(ex, &t);
 		},
-		Special::Zero | Special::Underscore => {},
+		// zsh `argzerosetfn`: `0=` sets `argzero`. Where a function call or
+		// a `.` file named `$0` (FUNCTION_ARGZERO) that call holds it, and
+		// its return puts the caller's back; else it is the shell's.
+		Special::Zero => {
+			if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Posixargzero)? {
+				return Err(Stop::Fail(Diag::Readonly { name: BString::from(name) }));
+			}
+			let value = as_scalar(&value);
+			if let Some(held) = crate::bash::vm::callstack::argzero_mut(ex.vp) {
+				*held = value;
+			} else {
+				let rec = Some(Record::Misc(value));
+				state::store_record(
+					&mut ex.k.root,
+					ex.cx.store,
+					ex.vp,
+					KeyBuf::Misc(MiscKey::Dollar0),
+					rec,
+				);
+			}
+		},
+		Special::Underscore => {},
 		Special::Uid | Special::Euid | Special::Gid | Special::Egid => {
 			return set_id(ex, sp, super::params::parse_int(&as_scalar(&value)));
 		},
@@ -1912,11 +1958,9 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 	Ok(())
 }
 
-/// zsh/parameter `setpmfunctions` (`functions=(…)`, `functions+=(…)`)
-/// and `setpmfunction` (`functions[f]=…`, which comes here with the whole
-/// table): each entry whose body is not the function's text already is
-/// defined from it (`setfunction`); one that does not parse is `invalid
-/// function definition`. Functions not named stay.
+/// zsh/parameter `setpmfunctions` (`functions=(…)`, `functions+=(…)`):
+/// each entry whose body is not the function's text already is defined
+/// from it ([`set_function`]). Functions not named stay.
 fn set_functions(ex: &mut Expander<'_, '_>, value: PValue) -> X<()> {
 	let pairs: Vec<(BString, BString)> = match value {
 		PValue::Hash(h) => h,
@@ -1931,12 +1975,6 @@ fn set_functions(ex: &mut Expander<'_, '_>, value: PValue) -> X<()> {
 				.collect()
 		},
 	};
-	let feat = crate::bash::vm::mode::features(
-		&mut ex.k.root,
-		ex.cx.store,
-		ex.vp,
-		crate::bash::syntax::Features::ZSH,
-	)?;
 	for (name, body) in pairs {
 		let current = state::record(ex.cx.store, ex.vp, Key::Func(bstr::BStr::new(&name)))?;
 		if let Some(Record::Func { source, .. }) = &current
@@ -1944,19 +1982,46 @@ fn set_functions(ex: &mut Expander<'_, '_>, value: PValue) -> X<()> {
 		{
 			continue;
 		}
-		let mut src = name.to_vec();
-		src.extend_from_slice(b" () {\n");
-		src.extend_from_slice(&body);
-		src.extend_from_slice(b"\n}");
-		let Some(mut f) = crate::bash::ir::function_from_source(&src, ex.vp.mode, feat) else {
-			ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning {
-				msg: "invalid function definition".into(),
-			});
-			continue;
-		};
-		f.name = name;
-		let line = ex.line;
-		let _ = crate::bash::vm::builtins::define_function(ex.k, ex.vp, ex.cx, &f, line, false);
+		set_function(ex, &name, &body)?;
+	}
+	Ok(())
+}
+
+/// zsh/parameter `setpmfunction` (`functions[f]=…`) and `setfunction`:
+/// `name` defined from `body`, also when that is its text already; one
+/// that does not parse is `invalid function definition`.
+///
+/// # Errors
+/// A store failure.
+pub fn set_function(ex: &mut Expander<'_, '_>, name: &[u8], body: &[u8]) -> X<()> {
+	let feat = crate::bash::vm::mode::features(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		crate::bash::syntax::Features::ZSH,
+	)?;
+	// zsh `setfunction` (Modules/parameter.c 283-315) records no file and
+	// line 0 (`zshcalloc`): the wrapper is line 0, the body's lines are 1
+	// on.
+	let mut src = name.to_vec();
+	src.extend_from_slice(b" () {\n");
+	src.extend_from_slice(body);
+	src.extend_from_slice(b"\n}");
+	let Some(mut f) = crate::bash::ir::function_from_source_at(&src, ex.vp.mode, feat, 0) else {
+		ex.k
+			.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: "invalid function definition".into() });
+		return Ok(());
+	};
+	f.name = BString::from(name);
+	let line = ex.line;
+	let _ = crate::bash::vm::builtins::define_function(ex.k, ex.vp, ex.cx, &f, line, false);
+	// The record this definition stored (not a readonly one it left).
+	if let Some(Record::Func { mode, sticky, source, unit, attrs, .. }) =
+		state::record(ex.cx.store, ex.vp, Key::Func(f.name.as_bstr()))?.cloned()
+		&& unit == f.body.id
+	{
+		let rec = Record::Func { mode, sticky, source, unit, attrs, file: BString::default() };
+		state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Func(f.name), Some(rec));
 	}
 	Ok(())
 }

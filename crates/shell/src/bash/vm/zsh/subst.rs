@@ -3816,14 +3816,17 @@ fn finish(
 	}
 	if p.presc > 0 {
 		// `(%)`: escapes only (`PROMPT_PERCENT` alone); `(%%)`: as the
-		// shell's prompt options say.
+		// shell's prompt options say. Once across replays: a `%I` takes 1
+		// off zsh's `lineno` as it expands.
 		let opts = (p.presc < 2).then_some((true, false, false));
 		let expand = |ex: &mut Expander<'_, '_>, s: &[u8]| -> X<Vec<u8>> {
 			let mut s = s.to_vec();
 			untokenize(&mut s);
-			let out =
-				crate::bash::vm::builtins::zsh_print::expand_prompt(ex, &unmetafy(&s), opts, false)?;
-			Ok(metafy(&out))
+			once(ex, |ex| {
+				let out =
+					crate::bash::vm::builtins::zsh_print::expand_prompt(ex, &unmetafy(&s), opts, false)?;
+				Ok(metafy(&out))
+			})
 		};
 		if ps.isarr != 0 {
 			let a = ps.aval.take().unwrap_or_default();

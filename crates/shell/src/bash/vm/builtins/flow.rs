@@ -11,6 +11,7 @@ use crate::bash::{
 	ids::Vpid,
 	store::{JobOrigin, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
+		callstack,
 		exec::{Jump, push_script},
 		locale,
 		probe::{absolute, candidates, dev_fd},
@@ -30,20 +31,36 @@ pub fn eval(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(0);
 	}
 	let src = bstr::join(b" ", args);
-	// zsh numbers eval'd text from 1 under `evallineno` (its `(eval):N:`
-	// diagnostics and `$LINENO`).
-	let line = if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
-		&& ctx.zsh_option(crate::bash::zshopt::ZshOpt::Evallineno)?
-	{
-		1
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		let numbered = ctx.zsh_option(crate::bash::zshopt::ZshOpt::Evallineno)?;
+		push_zsh_eval(ctx, &src, numbered);
 	} else {
-		ctx.line
-	};
-	// `$?` stays the caller's until the text runs its first command; text
-	// without one ends with status 0 (the script frame's end).
-	push_script(ctx.vp, &src, line, ScriptKind::Eval);
+		// `$?` stays the caller's until the text runs its first command;
+		// text without one ends with status 0 (the script frame's end).
+		push_script(ctx.vp, &src, ctx.line, ScriptKind::Eval);
+	}
 	ctx.k.emit_op(ctx.cx, ctx.vp, 0, EventData::EvalEnter);
 	Ok(Outcome { status: 0, control: Control::Frame })
+}
+
+/// Push the frame of zsh's `eval` (builtin.c `eval`, also for `emulate …
+/// -c`) running `src`, `numbered` when `EVALLINENO` is set: its text's
+/// lines count from 1 (they number its syntax errors), and its level of
+/// the function stack records zsh's `lineno` now ([`callstack::push_eval`]).
+/// `$?` stays the caller's until the text runs its first command; text
+/// without one ends with status 0 (the script frame's end).
+pub(super) fn push_zsh_eval(ctx: &mut Ctx<'_, '_>, src: &[u8], numbered: bool) {
+	let (_, line) = ctx.k.zsh_lineno(ctx.cx, ctx.vp, ctx.line);
+	let caller0 = if numbered {
+		callstack::bottom_argzero(ctx.k, ctx.cx.store, ctx.vp).unwrap_or_else(|err| {
+			ctx.k.fail(err);
+			None
+		})
+	} else {
+		None
+	};
+	push_script(ctx.vp, src, 1, ScriptKind::Eval);
+	callstack::push_eval(ctx.vp, line, numbered, caller0);
 }
 
 /// `source [-p path] file [args]` / `. …`: run `file` in this shell. A
