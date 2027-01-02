@@ -15,7 +15,6 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { ConcatSink } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
-import { LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import type { SessionBlobTier } from "./blob-store";
 import type {
 	SessionStorageChunk,
@@ -44,7 +43,7 @@ import {
 } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
-import { recordedSpillIds, recordSpillIds, SPILL_RECORD } from "./spill-record";
+import { isSpillRootPath, pruneSpillRecord, recordedSpillIds, recordSpillIds, SPILL_RECORD } from "./spill-record";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -69,13 +68,9 @@ export function sessionStagingPath(target: string): string {
 	return path.join(path.dirname(target), `.${path.basename(target)}.${Snowflake.next()}.tmp`);
 }
 
-function isLocalSpillDirectory(prefix: string): boolean {
-	return prefix === `${LOCAL_ROOT_DIR}/` || prefix.endsWith(`/${LOCAL_ROOT_DIR}/`);
-}
-
 /** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
 function artifactIdOf(name: string, prefix: string): string | undefined {
-	if (!isLocalSpillDirectory(prefix)) return undefined;
+	if (!isSpillRootPath(prefix)) return undefined;
 	const id = spillIdOfFileName(name);
 	return id === undefined ? undefined : String(id);
 }
@@ -138,7 +133,7 @@ async function mergeDirectoryInto(
 ): Promise<string[]> {
 	let { occupants, takenIds } = await destinationOccupancy(destination, prefix);
 	const strandedBefore = stranded.length;
-	const isSpillDirectory = isLocalSpillDirectory(prefix);
+	const isSpillDirectory = isSpillRootPath(prefix);
 	const recordedIds = isSpillDirectory ? await recordedSpillIds(source) : undefined;
 	const movedSpillIds: string[] = [];
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
@@ -180,12 +175,7 @@ async function mergeDirectoryInto(
 	}
 	await recordSpillIds(destination, movedSpillIds);
 	try {
-		if (isSpillDirectory) {
-			const remaining = await fs.promises.readdir(source, { withFileTypes: true });
-			if (remaining.length === 1 && remaining[0]?.name === SPILL_RECORD && remaining[0].isFile()) {
-				await fs.promises.unlink(path.join(source, SPILL_RECORD));
-			}
-		}
+		if (isSpillDirectory) await pruneSpillRecord(source);
 		await fs.promises.rmdir(source);
 	} catch (err) {
 		// Still occupied by a collision recorded above, by an entry a writer landed

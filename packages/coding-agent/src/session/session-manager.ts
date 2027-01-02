@@ -573,7 +573,7 @@ async function copyArtifactsInto(
 			const skipped = skip?.size
 				? new Set(await Promise.all(Array.from(skip, file => fs.promises.realpath(file).catch(() => file))))
 				: undefined;
-			const spillFilter = spillCopyFilter();
+			const spillFilter = spillCopyFilter(sourceArtifactsDir);
 			// Create the destination first and merge into it: Bun's `cp` fails with
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.

@@ -657,6 +657,18 @@ describe("SessionManager.moveTo", () => {
 		expect(await fsp.readdir(path.join(away, "Sub"))).toEqual(["same.md"]);
 	});
 
+	it("moves a user's .spills file in a folder named local inside the local:// root", async () => {
+		const { session, homeArtifactsDir: home, awayArtifactsDir: away } = await sessionAwayFromHome();
+		const nested = path.join("local", "research", "local");
+		await Bun.write(path.join(home, nested, "home.md"), "home notes");
+		await Bun.write(path.join(away, nested, ".spills"), "user notes\n");
+
+		await session.moveTo(cwdA);
+
+		expect(await fsp.readFile(path.join(home, nested, ".spills"), "utf8")).toBe("user notes\n");
+		expect(await fsp.readFile(path.join(home, nested, "home.md"), "utf8")).toBe("home notes");
+	});
+
 	it("finishes the merge and keeps the session at the destination when one entry cannot move", async () => {
 		// Rolling back after entries moved would point the session away from them; the stuck entry stays.
 		const { session, homeArtifactsDir: home, awayArtifactsDir: away, id } = await sessionAwayFromHome();

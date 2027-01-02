@@ -33,7 +33,7 @@ import {
 	retryRacedRead,
 	type SessionStorage,
 } from "../session/session-storage";
-import { recordedSpillIds } from "../session/spill-record";
+import { pruneSpillRecord, recordedSpillIds } from "../session/spill-record";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
@@ -505,6 +505,7 @@ interface SpillDir {
 	directory: string;
 	spills: string[];
 	pruneBoundary: string;
+	isLocal: boolean;
 }
 
 /** State one session's walk fills, its last use, and the store holding its transcripts when they are not plain files. */
@@ -584,7 +585,7 @@ async function* sessionSpillDirs(
 			(spills ??= []).push(path.join(directory, entry.name));
 		}
 	}
-	if (spills) yield { directory, spills, pruneBoundary };
+	if (spills) yield { directory, spills, pruneBoundary, isLocal: isSpillLocal };
 }
 
 /** One session's spill directories in its folder, and its last use. */
@@ -667,8 +668,8 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 	let removed = 0;
 	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir)) {
 		if (lastUsed >= cutoff) continue;
-		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
-		for (const { directory, spills, pruneBoundary } of spillDirs) {
+		const changedDirs: Omit<SpillDir, "spills">[] = [];
+		for (const { directory, spills, pruneBoundary, isLocal } of spillDirs) {
 			const previousCount = removed;
 			for (const spill of spills) {
 				try {
@@ -678,9 +679,12 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 					// Skip files that cannot be removed.
 				}
 			}
-			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary });
+			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary, isLocal });
 		}
-		for (const { directory, pruneBoundary } of changedDirs) await pruneEmptySpillDirs(directory, pruneBoundary);
+		for (const { directory, pruneBoundary, isLocal } of changedDirs) {
+			if (isLocal) await pruneSpillRecord(directory);
+			await pruneEmptySpillDirs(directory, pruneBoundary);
+		}
 	}
 	return { removed };
 }

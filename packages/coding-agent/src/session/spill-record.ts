@@ -1,9 +1,27 @@
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { artifactIdOfFileName, isArtifactId, isEexist, logger, toError } from "@oh-my-pi/pi-utils";
+import {
+	artifactIdOfFileName,
+	isArtifactId,
+	isEexist,
+	isEnoent,
+	logger,
+	spillFileName,
+	toError,
+} from "@oh-my-pi/pi-utils";
+import { writeFileAtomically } from "../utils/atomic-file";
+import { LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 
 export const SPILL_RECORD = ".spills";
+
+export function isSpillRootPath(relativeDirectory: string): boolean {
+	const segments = relativeDirectory.split(/[\\/]/).filter(Boolean);
+	return (
+		segments.at(-1) === LOCAL_ROOT_DIR &&
+		!segments.slice(0, -1).some(segment => segment.toLowerCase() === LOCAL_ROOT_DIR)
+	);
+}
 
 export async function recordedSpillIds(directory: string): Promise<Set<string>> {
 	try {
@@ -24,11 +42,18 @@ export async function recordSpillIds(directory: string, ids: readonly string[]):
 	if (ids.length === 0) return;
 	try {
 		const flags =
-			constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+			constants.O_APPEND | constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 		const record = await fs.open(path.join(directory, SPILL_RECORD), flags);
 		try {
-			if (!(await record.stat()).isFile()) return;
-			await record.writeFile(`${ids.join("\n")}\n`);
+			const stat = await record.stat();
+			if (!stat.isFile()) return;
+			let lead = "";
+			if (stat.size > 0) {
+				const last = Buffer.alloc(1);
+				await record.read(last, 0, 1, stat.size - 1);
+				if (last[0] !== 0x0a) lead = "\n";
+			}
+			await record.writeFile(`${lead}${ids.join("\n")}\n`);
 		} finally {
 			await record.close();
 		}
@@ -37,12 +62,37 @@ export async function recordSpillIds(directory: string, ids: readonly string[]):
 	}
 }
 
-export function spillCopyFilter(localRoot?: string): (source: string, destination: string) => Promise<boolean> {
+export async function pruneSpillRecord(directory: string): Promise<void> {
+	const file = path.join(directory, SPILL_RECORD);
+	try {
+		const stat = await fs.lstat(file);
+		if (!stat.isFile()) return;
+		const recorded = await recordedSpillIds(directory);
+		const kept: string[] = [];
+		for (const id of recorded) {
+			const spill = await fs.lstat(path.join(directory, spillFileName(id))).catch(() => undefined);
+			if (spill?.isFile()) kept.push(id);
+		}
+		if (kept.length === 0) await fs.unlink(file);
+		else if (kept.length < recorded.size) await writeFileAtomically(file, `${kept.join("\n")}\n`, stat.mode & 0o777);
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("Failed to prune spill ownership", { directory, error: toError(error).message });
+		}
+	}
+}
+
+export function spillCopyFilter(
+	base: string,
+	isSpillRoot: (relativeDirectory: string) => boolean = isSpillRootPath,
+): (source: string, destination: string) => Promise<boolean> {
 	const records = new Map<string, Promise<Set<string>>>();
-	const root = localRoot === undefined ? undefined : path.resolve(localRoot);
+	const root = path.resolve(base);
 	return async (source, destination) => {
 		const directory = path.dirname(path.resolve(source));
-		if (root === undefined ? path.basename(directory) !== "local" : directory !== root) return true;
+		const relative = path.relative(root, directory);
+		const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+		if (outside || !isSpillRoot(relative)) return true;
 		const name = path.basename(source);
 		const id = artifactIdOfFileName(name);
 		if (name === SPILL_RECORD) return !(await fs.lstat(source)).isFile();

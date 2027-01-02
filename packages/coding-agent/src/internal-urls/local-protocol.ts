@@ -283,7 +283,11 @@ export async function copyLocalArtifacts(sourceRoot: string, destinationRoot: st
 	if (!sourceRootStat.isDirectory()) return;
 
 	await fs.mkdir(destinationRoot, { recursive: true });
-	await copyLocalArtifactEntries(sourceRoot, destinationRoot, spillCopyFilter(sourceRoot));
+	await copyLocalArtifactEntries(
+		sourceRoot,
+		destinationRoot,
+		spillCopyFilter(sourceRoot, relative => relative === ""),
+	);
 }
 
 async function copyLocalArtifactEntries(

@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -160,6 +160,14 @@ describe("ArtifactManager", () => {
 		expect(await recordedSpillIds(dir.path())).toEqual(new Set());
 	});
 
+	it("records an id it saves after a record whose last line was cut short", async () => {
+		using dir = TempDir.createSync("@omp-artifact-record-");
+		await Bun.write(path.join(dir.path(), SPILL_RECORD), "0mjlwa3k2-q7z0");
+		const manager = new ArtifactManager(dir.path(), null);
+		const id = await manager.save("output");
+		expect((await recordedSpillIds(dir.path())).has(id)).toBe(true);
+	});
+
 	it("gives a session and the clone it hands its journal to different ids", async () => {
 		using tempDir = TempDir.createSync("@omp-artifact-ids-unique-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
@@ -180,4 +188,20 @@ describe("ArtifactManager", () => {
 			await session.close();
 		}
 	});
+});
+
+it("copies a user's files in a folder named local inside the local:// root, a .spills file among them", async () => {
+	using dir = TempDir.createSync("@omp-artifact-ids-unique-");
+	const source = dir.join("source");
+	const destination = dir.join("destination");
+	const nested = path.join("local", "research", "local");
+	const tagged = "0mjlwa3k2-q7z0x4m1p9b2c.log";
+	await Bun.write(`${source}.jsonl`, "{}\n");
+	await Bun.write(path.join(source, nested, SPILL_RECORD), "user notes\n");
+	await Bun.write(path.join(source, nested, tagged), "research log");
+
+	await copySessionArtifacts(`${source}.jsonl`, `${destination}.jsonl`);
+
+	expect(await Bun.file(path.join(destination, nested, SPILL_RECORD)).text()).toBe("user notes\n");
+	expect(await Bun.file(path.join(destination, nested, tagged)).text()).toBe("research log");
 });
