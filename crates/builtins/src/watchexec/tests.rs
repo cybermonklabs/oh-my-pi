@@ -434,7 +434,7 @@ mod running {
 				TestRunner::new(env.clone(), root.clone(), out.try_clone().unwrap(), err.try_clone().unwrap())
 					.ending_with(cancel.clone()),
 			));
-			invocation.env = env;
+			invocation.env = crate::host::sorted_env(env);
 			invocation.stdio =
 				[Fd::File(fs::File::open("/dev/null").unwrap()), Fd::File(out), Fd::File(err)];
 			invocation.cancel = Some(cancel.clone());

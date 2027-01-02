@@ -856,7 +856,7 @@ fn plain_statement(
 	if let Ok(outcome) = &res
 		&& written.is_ok()
 	{
-		state::drop_scope(&mut k.root, cx.store, vp);
+		state::end_scope(&mut k.root, cx.store, vp);
 		// A simple command ended: bash's `this_command_name` is empty.
 		vp.command_name = None;
 		vp.status = outcome.status;
@@ -1437,9 +1437,9 @@ fn expand(
 		{
 			let var = prefix_var(&value);
 			for &other in prompt_siblings(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh, &name) {
-				state::scope_set(&mut k.root, cx.store, vp, top, other, Some(var.clone()));
+				state::scope_set_in_place(&mut k.root, cx.store, vp, top, other, Some(var.clone()));
 			}
-			state::scope_set(&mut k.root, cx.store, vp, top, &name, Some(var));
+			state::scope_set_in_place(&mut k.root, cx.store, vp, top, &name, Some(var));
 			builtins::emit_assignment_at(k, cx, vp, &name, Level::Dynamic, node);
 		}
 		// bash's `sv_path` runs for a temporary `PATH` too.
@@ -2738,6 +2738,29 @@ fn stage_runs_in_shell(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool 
 	}
 }
 
+/// [`dispatch`]'s zsh prefix assignments of a builtin or function: the
+/// imported integer specials among them leave the environment entry they
+/// came from ([`crate::bash::vm::zsh::params::drop_foreign_env`]).
+fn zsh_prefix_reexported(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Result<(), Flow> {
+	let names: Vec<BString> = st(vp)
+		.assigns
+		.iter()
+		.map(|(name, _)| name.clone())
+		.filter(|name| crate::bash::vm::zsh::specials::imported_integer(name))
+		.collect();
+	if names.is_empty() {
+		return Ok(());
+	}
+	let names: Vec<&[u8]> = names.iter().map(|name| name.as_slice()).collect();
+	if let Err(err) =
+		crate::bash::vm::zsh::params::drop_foreign_entries(&mut k.root, cx.store, vp, &names)
+	{
+		k.fail(err);
+		return Err(Flow::Discard(1));
+	}
+	Ok(())
+}
+
 /// Start the resolved command.
 fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) -> Option<Flow> {
 	let target = st(vp).target.clone().unwrap_or(Target::NotFound);
@@ -2773,6 +2796,34 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		s.status = 1;
 		s.stage = Stage::Output;
 		return None;
+	}
+	// zsh `addvars` assigns a builtin's or function's prefix variables in
+	// the shell: an imported integer special is exported again, so its
+	// environment entry no longer passes on as it came (an external
+	// command's assignments are its own process's).
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& matches!(target, Target::Function(_) | Target::Intrinsic(_))
+		&& let Err(flow) = zsh_prefix_reexported(k, vp, cx)
+	{
+		return Some(flow);
+	}
+	// zsh: a builtin's or function's prefix variables, made in the shell,
+	// take their places last in the environment; an external's stay in
+	// place (they are its child's). Once per command (`raised` is set
+	// below for the same targets): a builtin that runs again after a frame
+	// it pushed comes back here.
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& st(vp).scoped
+		&& !st(vp).raised
+		&& exec::zsh_prefix_in_shell(Some(&target))
+		&& let Some(top) = state::scope_count(&k.root, vp).checked_sub(1)
+	{
+		let names: Vec<BString> = st(vp)
+			.assigns
+			.iter()
+			.map(|(name, _)| name.clone())
+			.collect();
+		state::move_temp_last(&mut k.root, cx.store, vp, top, &names);
 	}
 	// A forked pipeline element's builtin or function runs one level down,
 	// once per command (a builtin that runs again after a frame it pushed
@@ -2842,7 +2893,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			exec_failed(k, cx, vp);
 			None
 		},
-		Target::SelfShell => match build_env(k, cx, vp) {
+		Target::SelfShell => match build_env(k, cx, vp, None) {
 			Ok(env) => super::nested::start(k, vp, cx, line, &env),
 			Err(err) => {
 				k.fail(err);
@@ -2857,14 +2908,13 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			if let Some(flow) = super::exec::fork_failed(k, vp, cx, 1, line) {
 				return Some(flow);
 			}
-			let (env, umask) =
-				match build_env(k, cx, vp).and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
-					Ok(v) => v,
-					Err(err) => {
-						k.fail(err);
-						return Some(Flow::Discard(1));
-					},
-				};
+			let (env, umask, names_program) = match host_command_env(k, cx, vp) {
+				Ok(v) => v,
+				Err(err) => {
+					k.fail(err);
+					return Some(Flow::Discard(1));
+				},
+			};
 			let id = CallId(k.next_call);
 			k.next_call += 1;
 			let (argv, tag) = {
@@ -2889,6 +2939,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				stdio: [vp.fds.handle(0), vp.fds.handle(1), vp.fds.handle(2)],
 				extra_fds: extra_fds(vp),
 				env,
+				names_program,
 				umask,
 				source_snapshot,
 				too_long_to_caller,
@@ -2901,14 +2952,13 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			Some(Flow::Block(WaitKey::Call(id)))
 		},
 		Target::Native(native) | Target::Device(native) => {
-			let (env, umask) =
-				match build_env(k, cx, vp).and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
-					Ok(v) => v,
-					Err(err) => {
-						k.fail(err);
-						return Some(Flow::Discard(1));
-					},
-				};
+			let (env, umask, names_program) = match host_command_env(k, cx, vp) {
+				Ok(v) => v,
+				Err(err) => {
+					k.fail(err);
+					return Some(Flow::Discard(1));
+				},
+			};
 			let extra = extra_fds(vp);
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
@@ -2916,6 +2966,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let inv = Invocation {
 				argv: &argv,
 				env: &env,
+				names_program,
 				cwd: BStr::new(&vp.cwd),
 				stdio: [vp.fds.handle(0), vp.fds.handle(1), vp.fds.handle(2)],
 				extra_fds: &extra,
@@ -2983,7 +3034,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let env = if exec_as.as_ref().is_some_and(|e| e.clear_env) {
 				EnvView::new(Vec::new())
 			} else {
-				match build_env(k, cx, vp) {
+				// `_` is the file run: the command word as written when it
+				// names a path (bash `search_for_command`), else the file
+				// the search found.
+				let word = st(vp).argv.first().filter(|w| w.contains(&b'/')).cloned();
+				match build_env(k, cx, vp, Some(word.as_deref().unwrap_or(&path))) {
 					Ok(env) => env,
 					Err(err) => {
 						k.fail(err);
@@ -3153,7 +3208,7 @@ fn zsh_argv0(
 		.filter(|(n, _)| &n[..] != b"ARGV0")
 		.map(|(n, v)| (BString::from(n), BString::from(v)))
 		.collect();
-	(argv, EnvView::new(pairs))
+	(argv, EnvView::ordered(pairs))
 }
 
 /// `argv` as an external gets it: `exec -a name` and `exec -l` apply.
@@ -3554,23 +3609,39 @@ fn call_function(
 		.iter()
 		.filter(|f| matches!(f.kind, FrameKind::Function { .. }))
 		.count() as u32;
-	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
-		&& let Some(flow) = zsh_funcnest(k, vp, cx, line, &name, depth)
-	{
-		return Some(flow);
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	if zsh {
+		match zsh_funcnest(k, vp, cx, line, &name, depth) {
+			Ok(false) => {},
+			Ok(true) => {
+				// zsh abandons the command list after writing the message
+				// through the redirections in effect.
+				let s = st(vp);
+				s.status = 1;
+				s.control = Some(Transfer::DiscardAll(1));
+				s.stage = Stage::Output;
+				return None;
+			},
+			Err(flow) => return Some(flow),
+		}
 	}
 	// `FUNCNEST` > 0 lowers the engine's limit; exceeding it abandons the
 	// whole command after bash's `run_unwind_protects` (execute_cmd.c:5203),
-	// which ends every function, as `top_level_cleanup` does.
-	let funcnest = match state::lookup(&k.root, cx.store, vp, b"FUNCNEST") {
-		Ok(v) => v
-			.and_then(|v| v.as_scalar())
-			.and_then(builtins::number)
-			.filter(|&n| n > 0),
-		Err(err) => {
-			k.fail(err);
-			return Some(Flow::Discard(1));
-		},
+	// which ends every function, as `top_level_cleanup` does. zsh's
+	// `FUNCNEST` is checked above.
+	let funcnest = if zsh {
+		None
+	} else {
+		match state::lookup(&k.root, cx.store, vp, b"FUNCNEST") {
+			Ok(v) => v
+				.and_then(|v| v.as_scalar())
+				.and_then(builtins::number)
+				.filter(|&n| n > 0),
+			Err(err) => {
+				k.fail(err);
+				return Some(Flow::Discard(1));
+			},
+		}
 	};
 	let limit = k.engine.config().max_call_depth;
 	let max = funcnest.map_or(limit, |n| u32::try_from(n).unwrap_or(u32::MAX).min(limit));
@@ -3616,7 +3687,6 @@ fn call_function(
 			return Some(Flow::Discard(1));
 		},
 	};
-	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let s = st(vp);
 	let args = s.argv[1..].to_vec();
 	let vars = scope_vars(zsh, &s.values, &s.assigns);
@@ -3632,11 +3702,14 @@ fn call_function(
 }
 
 /// zsh `doshfunc`'s nesting check before a call of `name` with `depth`
-/// functions running: `FUNCNEST` (zsh's default 700 while unset) not
-/// negative and reached is `maximum nested function level reached;
-/// increase FUNCNEST?`, reported under the function's name at the calling
-/// line, and the command list is abandoned (status 1). Out of line, off
-/// the bash call path.
+/// functions running (exec.c:5878): `FUNCNEST` ([`super::ZSH_FUNCNEST`]
+/// while unset) not negative and reached is `maximum nested function
+/// level reached; increase FUNCNEST?`, reported under the function's name
+/// at the calling line. zsh writes it at once, through the redirections
+/// in effect (`f 2>&1 | …` carries it): the message is queued before they
+/// are undone. `Ok(true)` when the limit is reached (status 1; the caller
+/// abandons what it runs), `Ok(false)` lets the call go on. Out of line,
+/// off the bash call path.
 #[inline(never)]
 fn zsh_funcnest(
 	k: &mut Kernel,
@@ -3645,19 +3718,19 @@ fn zsh_funcnest(
 	line: u32,
 	name: &[u8],
 	depth: u32,
-) -> Option<Flow> {
-	let funcnest = match state::lookup(&k.root, cx.store, vp, b"FUNCNEST") {
-		Ok(v) => v
-			.and_then(|v| v.as_scalar())
-			.map_or(Some(700), |s| builtins::number(s.trim_ascii())),
+) -> Result<bool, Flow> {
+	// zsh `doshfunc` reads `zsh_funcnest`, which an `unset FUNCNEST` leaves
+	// as it was.
+	let funcnest = super::zsh::params::integer_special_value(&k.root, cx.store, vp, b"FUNCNEST");
+	let limit = match funcnest {
+		Ok(v) => v.unwrap_or(super::ZSH_FUNCNEST),
 		Err(err) => {
 			k.fail(err);
-			return Some(Flow::Discard(1));
+			return Err(Flow::Discard(1));
 		},
 	};
-	let limit = funcnest.unwrap_or(0);
 	if limit < 0 || i64::from(depth) < limit {
-		return None;
+		return Ok(false);
 	}
 	let (_, zline) = k.zsh_site(cx, vp, line);
 	let msg = "maximum nested function level reached; increase FUNCNEST?";
@@ -3670,7 +3743,7 @@ fn zsh_funcnest(
 	vp.out
 		.push_back(super::proc::PendingWrite::new(2, bytes.into()));
 	vp.status = 1;
-	Some(Flow::Discard(1))
+	Ok(true)
 }
 
 /// zsh `execautofn`/`loadautofn` for a call of the autoload stub `name`
@@ -4608,8 +4681,10 @@ pub fn start_math_call(
 			},
 		};
 	let depth = call_depth(vp);
-	if let Some(flow) = zsh_funcnest(k, vp, cx, line, &name, depth) {
-		return flow;
+	match zsh_funcnest(k, vp, cx, line, &name, depth) {
+		Ok(false) => {},
+		Ok(true) => return Flow::Discard(1),
+		Err(flow) => return flow,
 	}
 	let body = match load_body(k, vp, cx, &name, unit_id, mode) {
 		Ok(Some(u)) => u,
@@ -6436,7 +6511,8 @@ fn run_script_file(
 	let env = if st(vp).exec_as.as_ref().is_some_and(|e| e.clear_env) {
 		EnvView::new(Vec::new())
 	} else {
-		match build_env(k, cx, vp) {
+		let word = st(vp).argv.first().filter(|w| w.contains(&b'/')).cloned();
+		match build_env(k, cx, vp, Some(word.as_deref().unwrap_or(&path))) {
 			Ok(env) => env,
 			Err(err) => {
 				k.fail(err);
@@ -6961,28 +7037,75 @@ fn replaced_before_read(list: &[crate::bash::ChildRedir]) -> Vec<i32> {
 	replaced
 }
 
-/// The environment of a command: exported variables as the vproc sees them
-/// (prefix assignments are in its innermost scope), plus exported
-/// functions as `BASH_FUNC_name%%` and `BASH_FUNC_name()` spellings.
-/// Built per external (and nested shell or tool call): only the
-/// exported entries are read and copied.
-fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreError> {
-	let mut pairs: Vec<(BString, BString)> = Vec::new();
-	state::exported(&k.root, cx.store, vp, &mut pairs)?;
-	// Imported strings with non-identifier names pass through unchanged.
+/// The environment of a command, in the order the shell passes it: the
+/// exported variables as the vproc sees them (prefix assignments are in its
+/// innermost scope), the entries it passes on as they came
+/// ([`MiscKey::ForeignEnv`]), exported functions as `BASH_FUNC_name%%` and
+/// `BASH_FUNC_name()` spellings, and `_`: `program`, the command word of
+/// the file an external runs or of the program a host command stands for
+/// (`None` for a builtin or a nested shell). zsh: its `environ`
+/// ([`MiscKey::EnvOrder`]), then the command's prefix assignments and `_`,
+/// each in place where the name has an entry, else last (`addenv` in the
+/// child, `zexecve`). bash (`maybe_make_export_env`): each table in turn,
+/// in its hash table's order of the names in the order they came
+/// ([`state::hash_order`]): the entries whose names are no identifiers
+/// (`invalid_env`), the command's temporary environment, each scope from
+/// the innermost, the global variables, then the functions, with `_` last
+/// (`put_command_name_into_env`). A program a utility runs
+/// ([`MiscKey::EnvPassed`]) gets the utility's environment: every entry in
+/// the order [`MiscKey::EnvOrder`] keeps, `_` the utility's. Built per
+/// external (and nested shell or tool call): only the exported entries are
+/// read and copied.
+fn build_env(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	program: Option<&[u8]>,
+) -> Result<EnvView, StoreError> {
+	/// The level of an entry the shell passes on as it came.
+	const FOREIGN: u32 = u32::MAX - 1;
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let passed = state::env_passed(cx.store, vp)?;
+	let mut vars: Vec<(u32, BString, BString)> = Vec::new();
+	state::exported_levels(&k.root, cx.store, vp, &mut vars)?;
+	// Imported strings with non-identifier names, and those zsh does not
+	// import (`OPTIND`, `IFS`, …), pass through unchanged. An entry the
+	// shell keeps for an exported parameter wins over its value: an
+	// imported integer special (`COLUMNS=0x10`) in its own spelling, or
+	// the spelling zsh last exported when it changed the value or base
+	// without exporting it again (`typeset -i8`, `getopts`), until the
+	// shell exports a value of its own, which removes the entry
+	// ([`crate::bash::vm::zsh::params::drop_foreign_env`]).
 	if let Some(Record::Words(foreign)) =
 		state::record(cx.store, vp, Key::Misc(MiscKey::ForeignEnv))?
 	{
+		let exported = vars.len();
 		for entry in foreign {
 			let eq = entry.iter().position(|&c| c == b'=').unwrap_or(entry.len());
-			pairs.push((
-				BString::from(&entry[..eq]),
-				BString::from(entry.get(eq + 1..).unwrap_or_default()),
-			));
+			let name = &entry[..eq];
+			let value = BString::from(entry.get(eq + 1..).unwrap_or_default());
+			match vars[..exported]
+				.iter()
+				.position(|(_, n, _)| n.as_slice() == name)
+			{
+				Some(i) => vars[i].2 = value,
+				None => vars.push((FOREIGN, BString::from(name), value)),
+			}
 		}
 	}
-	exported_functions(cx.store, vp, &mut pairs)?;
-	// Prefix assignments of the current command shadow everything else.
+	// In the order the names came; one without a place after, by name.
+	{
+		let order = state::env_order(cx.store, vp)?;
+		let place: hashbrown::HashMap<&[u8], usize> = order
+			.iter()
+			.enumerate()
+			.map(|(i, n)| (n.as_slice(), i))
+			.collect();
+		let at = |name: &BString| place.get(name.as_slice()).copied().unwrap_or(usize::MAX);
+		vars.sort_by(|a, b| (at(&a.1), &a.1).cmp(&(at(&b.1), &b.1)));
+	}
+	// The current command's prefix assignments, in order.
+	let mut prefix: Vec<(BString, BString)> = Vec::new();
 	if let Some(e) = vp
 		.frames
 		.last()
@@ -6991,27 +7114,120 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 	{
 		for ((index, value), (name, _)) in e.values.iter().zip(&e.assigns) {
 			if let (None, AssignValue::Scalar(v)) = (index, value) {
-				pairs.retain(|(n, _)| n != name);
-				pairs.push((name.clone(), v.clone()));
+				prefix.push((name.clone(), v.clone()));
 			}
 		}
 	}
-	Ok(EnvView::new(pairs))
+	let mut functions = Vec::new();
+	state::exported_funcs(cx.store, vp, &mut functions)?;
+	let mut pairs: Vec<(BString, BString)> = Vec::with_capacity(vars.len() + prefix.len() + 1);
+	if zsh || passed {
+		pairs.extend(vars.into_iter().map(|(_, name, value)| (name, value)));
+		for (name, source) in functions {
+			export_function(&name, &source, &mut pairs);
+		}
+		pairs.extend(prefix);
+		if passed {
+			let order = state::env_order(cx.store, vp)?;
+			let place: hashbrown::HashMap<&[u8], usize> = order
+				.iter()
+				.enumerate()
+				.map(|(i, n)| (n.as_slice(), i))
+				.collect();
+			let at = |name: &BString| place.get(name.as_slice()).copied().unwrap_or(usize::MAX);
+			pairs.sort_by(|a, b| (at(&a.0), &a.0).cmp(&(at(&b.0), &b.0)));
+		}
+	} else {
+		let mut seen: hashbrown::HashSet<BString> = hashbrown::HashSet::new();
+		let mut add = |pairs: &mut Vec<(BString, BString)>, table: &[(BString, BString)], buckets| {
+			for (name, value) in state::hash_order(table, buckets) {
+				if name.as_slice() != b"_" && seen.insert(name.clone()) {
+					pairs.push((name.clone(), value.clone()));
+				}
+			}
+		};
+		let mut levels: Vec<(u32, Vec<(BString, BString)>)> = Vec::new();
+		for (level, name, value) in vars {
+			match levels.iter_mut().find(|(l, _)| *l == level) {
+				Some((_, table)) => table.push((name, value)),
+				None => levels.push((level, vec![(name, value)])),
+			}
+		}
+		// The entries whose names are no identifiers first, then the
+		// innermost level.
+		levels.sort_by_key(|&(level, _)| {
+			if level == FOREIGN {
+				0
+			} else {
+				u64::from(level) + 1
+			}
+		});
+		let mut levels = levels.into_iter().peekable();
+		if let Some((_, table)) = levels.next_if(|(level, _)| *level == FOREIGN) {
+			add(&mut pairs, &table, INVALID_ENV_BUCKETS);
+		}
+		add(&mut pairs, &prefix, TEMPENV_BUCKETS);
+		for (level, table) in levels {
+			let buckets = if level == u32::MAX {
+				VARIABLES_BUCKETS
+			} else {
+				TEMPENV_BUCKETS
+			};
+			add(&mut pairs, &table, buckets);
+		}
+		functions.sort();
+		for (name, source) in state::hash_order(&functions, FUNCTIONS_BUCKETS) {
+			export_function(name, source, &mut pairs);
+		}
+	}
+	if let Some(program) = program.filter(|_| !passed) {
+		pairs.push((BString::from("_"), BString::from(program)));
+	}
+	// An entry is a C string: a value holding a NUL (zsh's `IFS`, `$'\0'`
+	// in a prefix assignment) ends there, as `addenv` and `execve` see it.
+	for (_, value) in &mut pairs {
+		if let Some(nul) = value.iter().position(|&c| c == 0) {
+			value.truncate(nul);
+		}
+	}
+	Ok(EnvView::ordered(pairs))
 }
 
-/// Appends both `BASH_FUNC` spellings of the functions `vp` exports.
-pub(super) fn exported_functions(
-	store: &mut dyn crate::bash::store::StateStore,
+/// The environment, `umask` and [`Invocation::names_program`] of a host
+/// command (a tool or a native command), which stands for a program the
+/// shell would run: `_` is the command word, for the host to put the
+/// program's file in its place, except in the environment a utility passed
+/// ([`MiscKey::EnvPassed`]), which keeps the utility's `_`.
+fn host_command_env(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
 	vp: &Vproc,
-	out: &mut Vec<(BString, BString)>,
-) -> Result<(), StoreError> {
-	let mut functions = Vec::new();
-	state::exported_funcs(store, vp, &mut functions)?;
-	for (name, source) in functions {
-		export_function(&name, &source, out);
-	}
-	Ok(())
+) -> Result<(EnvView, u32, bool), StoreError> {
+	let word = vp
+		.frames
+		.last()
+		.and_then(|f| f.scratch.as_ref())
+		.and_then(|s| s.exec.as_ref())
+		.and_then(|e| e.argv.first())
+		.cloned();
+	let env = build_env(k, cx, vp, word.as_deref().map(Vec::as_slice))?;
+	let names_program = word.is_some() && !state::env_passed(cx.store, vp)?;
+	Ok((env, state::umask(cx.store, vp)?, names_program))
 }
+
+/// Buckets of bash's table of the environment entries whose names are no
+/// identifiers (`invalid_env`).
+const INVALID_ENV_BUCKETS: usize = 64;
+
+/// Buckets of bash's temporary environment and of each function's table
+/// of locals (`TEMPENV_HASH_BUCKETS`).
+const TEMPENV_BUCKETS: usize = 4;
+
+/// Buckets of bash's table of global variables (`VARIABLES_HASH_BUCKETS`).
+const VARIABLES_BUCKETS: usize = 1024;
+
+/// Buckets of bash's function table (`FUNCTIONS_HASH_BUCKETS`).
+const FUNCTIONS_BUCKETS: usize = 512;
 
 /// Encode a function in the two environment spellings programs import.
 pub(super) fn export_function(name: &[u8], source: &[u8], out: &mut Vec<(BString, BString)>) {

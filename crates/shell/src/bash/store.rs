@@ -1462,6 +1462,11 @@ impl Attrs {
 	/// back when the scope ends. Shares its bit with the function-only
 	/// [`Self::ZSH_TRACE_ONCE`].
 	pub const ZSH_LOCAL_SPECIAL: Self = Self(1 << 50);
+	/// zsh: exported, but `typeset -x` made it without a value, so the
+	/// environment has no entry for it (`pm->env` is NULL) until it is
+	/// assigned or typeset again. Any store of the parameter's flags drops
+	/// it.
+	pub const ZSH_NO_ENV: Self = Self(1 << 53);
 	/// Every zsh-only attribute (bash writes do not apply them).
 	pub const ZSH_ONLY: Self = Self(0x3f_e000);
 	/// zsh/param/private on a variable: a private parameter (`private`,
@@ -1843,6 +1848,11 @@ pub enum MiscKey {
 	/// zsh's type of `SECONDS` (`setsecondstype`; `Record::Misc`): `i`, `E`
 	/// or `F`, then the base or precision (decimal); absent: an integer.
 	ZshSecondsType,
+	/// zsh's output base of each computed integer special `typeset -i`
+	/// gave one (`pm->base` of `RANDOM`, `LINENO`, …; `Record::Words` of
+	/// `NAME=base`, base 0 for a `-i` without one); absent: the base zsh's
+	/// table gives it. `SECONDS` keeps its own ([`Self::ZshSecondsType`]).
+	ZshSpecialBases,
 	/// zsh started emulating sh or ksh (`Record::Misc` `1`; absent: it did
 	/// not): `createparamtable` left out the zsh-only specials and tied
 	/// none of the colon arrays (`special_params_sh`).
@@ -1877,6 +1887,24 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// The names of the environment's entries in the order they came into
+	/// it (`Record::Words`): the environment as the shell started with it
+	/// (zsh: `environ` as it came; bash: the imported names in that order,
+	/// the order its import created the variables in), then each name as it
+	/// got an entry, moved last when a new binding (a local, a prefix
+	/// assignment) took its place, and taken out when it lost its entry. zsh
+	/// passes its `environ` in this order (`addenv` appends, `delenv`
+	/// removes); bash lists each variable table in the order its hash table
+	/// gives to the variables in this order (`command::build_env`).
+	EnvOrder,
+	/// Present (an empty `Record::Words`) in a subshell that stands for a
+	/// program a utility runs (`env CMD`, `xargs`, `find -exec`): the
+	/// environment is the utility's as the utility got it, `_` included,
+	/// with the utility's own changes applied as `setenv` and `unsetenv` do:
+	/// a new name last, a name it sets again in its place, a name it takes
+	/// out gone ([`EnvOrder`](Self::EnvOrder) in both dialects, and no `_`
+	/// of the subshell's own; `command::build_env`).
+	EnvPassed,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1934,6 +1962,8 @@ impl MiscKey {
 			| Self::ZshHistoryLine
 			| Self::ZshHistoryStack
 			| Self::ForeignEnv
+			| Self::EnvOrder
+			| Self::EnvPassed
 			| Self::HardIgnored
 			| Self::ZshEntryIgnored
 			| Self::NestedShell
@@ -1965,6 +1995,7 @@ impl MiscKey {
 			| Self::ZshCompTags
 			| Self::ZshCompctl
 			| Self::ZshSecondsType
+			| Self::ZshSpecialBases
 			| Self::ZshStartedSh
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked

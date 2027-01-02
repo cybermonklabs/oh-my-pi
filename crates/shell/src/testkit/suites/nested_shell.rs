@@ -32,6 +32,26 @@ fn starts_from_the_exported_environment() {
 	assert_eq!(out, "F\n");
 }
 
+/// zsh defines no function from the environment: a nested `zsh` started
+/// with bash's exported `f` has none. Expected output from zsh 5.9 run by
+/// bash 5.2.15 (`env -i PATH=/usr/bin:/bin bash -c SRC` in `/`), the same
+/// in 3 runs.
+#[test]
+fn a_nested_zsh_defines_no_exported_function() {
+	let (out, err, status) = run("f() { echo F; }; export -f f; zsh -fc 'whence -w f'; :");
+	assert_eq!((out.as_str(), err.as_str(), status), ("f: none\n", "", 0));
+}
+
+/// A nested `zsh` starts with `OLDPWD` as its `PWD`, whatever it inherits,
+/// and the caller's stays. Expected output as for
+/// [`a_nested_zsh_defines_no_exported_function`].
+#[test]
+fn a_nested_zsh_starts_oldpwd_at_its_pwd() {
+	let (out, err, status) =
+		run("export OLDPWD=/x; zsh -fc 'print -r -- $OLDPWD $PWD'; echo $OLDPWD");
+	assert_eq!((out.as_str(), err.as_str(), status), ("/ /\n/x\n", "", 0));
+}
+
 #[test]
 fn nested_shells_do_not_reveal_later_root_bindings() {
 	let (out, err, status) = run(

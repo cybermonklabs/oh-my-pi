@@ -537,12 +537,13 @@ impl Merge {
 
 /// Whether a fork's change to `key` carries into the session it was forked
 /// from ([`LatestImage::adopt`]): what a command sets up for the commands
-/// after it (variables, functions, aliases, options, traps, `umask`, `set
-/// --`). Not carried: the working directory and what follows it (`PWD`,
-/// `OLDPWD`, the directory stack), which pi sets for every command; the
-/// command hash table, a cache ([`flush_hash`] empties it when `PATH`
-/// carries); the shell's bookkeeping (`$_`, history, counters); and the
-/// process state a fork does not copy (jobs, scopes, kept statuses).
+/// after it (variables and the environment's order, functions, aliases,
+/// options, traps, `umask`, `set --`). Not carried: the working directory
+/// and what follows it (`PWD`, `OLDPWD`, the directory stack), which pi
+/// sets for every command; the command hash table, a cache ([`flush_hash`]
+/// empties it when `PATH` carries); the shell's bookkeeping (`$_`, history,
+/// counters); and the process state a fork does not copy (jobs, scopes,
+/// kept statuses).
 fn carried(key: Key<'_>) -> bool {
 	match key {
 		Key::Var(name) => !matches!(name.as_bytes(), b"PWD" | b"OLDPWD"),
@@ -556,6 +557,7 @@ fn carried(key: Key<'_>) -> bool {
 			misc,
 			MiscKey::Umask
 				| MiscKey::Positional
+				| MiscKey::EnvOrder
 				| MiscKey::DisabledBuiltins
 				| MiscKey::LoadedBuiltins
 				| MiscKey::ZshTies

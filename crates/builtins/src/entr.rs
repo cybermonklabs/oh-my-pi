@@ -1595,7 +1595,7 @@ mod watching {
 		);
 		let argv = std::iter::once("entr").chain(argv.iter().copied()).map(std::ffi::OsString::from).collect();
 		let mut invocation = Invocation::new(argv, cwd.to_path_buf(), filesystem);
-		invocation.env = vars;
+		invocation.env = crate::host::sorted_env(vars);
 		invocation.stdio = [Fd::File(stdin), Fd::File(stdout), Fd::File(stderr)];
 		invocation.commands = Some(Box::new(runner));
 		invocation.cancel = Some(cancel);

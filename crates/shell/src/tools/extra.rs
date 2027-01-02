@@ -129,11 +129,14 @@ impl Program {
 
 /// The utility, once started.
 struct Running {
-	done:      Arc<Done>,
-	cancel:    CancellationToken,
-	requests:  flume::Receiver<Request>,
-	env_names: Vec<BString>,
-	too_long:  Option<Arc<AtomicI32>>,
+	done:       Arc<Done>,
+	cancel:     CancellationToken,
+	requests:   flume::Receiver<Request>,
+	/// The names of the utility's environment, in its order.
+	env_names:  Vec<BString>,
+	/// `_` in the utility's environment: the file the shell found for it.
+	underscore: Option<BString>,
+	too_long:   Option<Arc<AtomicI32>>,
 }
 
 /// A call of an extra that runs command lines.
@@ -191,6 +194,7 @@ impl Extra {
 			let mut invocation = crate::extras::invocation(
 				&call.argv,
 				&call.env,
+				call.names_program,
 				call.cwd.as_bstr(),
 				&call.stdio,
 				&call.extra_fds,
@@ -208,13 +212,18 @@ impl Extra {
 			};
 			invocation.commands =
 				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup, signalled: 0 }));
+			let underscore = invocation
+				.env
+				.get("_")
+				.map(|value| BString::from(value.as_str()));
 			let done = crate::extras::spawn(&runtime, invocation);
 			let env_names = call
 				.env
 				.iter()
 				.map(|(name, _)| BString::from(name))
 				.collect();
-			self.running = Some(Running { done, cancel, requests: received, env_names, too_long });
+			self.running =
+				Some(Running { done, cancel, requests: received, env_names, underscore, too_long });
 		}
 		// The externals of an ended command pass to the utility's tree.
 		for label in self.ended.drain(..) {
@@ -235,7 +244,8 @@ impl Extra {
 					let label = own.map_or(self.child.label, |(_, label)| label);
 					let lineage = Lineage { label, detached: false, unit: None };
 					let builtin = matches!(program, Program::Builtin);
-					let (script, lone_program) = script(*command, &program, &running.env_names);
+					let (script, lone_program) =
+						script(*command, &program, &running.env_names, running.underscore.as_ref());
 					// A held job passes to the subshell of a command that is one
 					// external program, so `$!` is its OS pid (`env FOO=1 server
 					// &`); any other command settles the job on its virtual pid now.
@@ -365,19 +375,34 @@ fn signal_tree(turn: &Turn<'_>, label: u32, signal: Signal) {
 
 /// The script of one command: its environment changes, then the command,
 /// with the argv as the positional parameters (a command line runs verbatim,
-/// with none).
+/// with none). A program (not a command line) gets the utility's
+/// environment as the utility passes it ([`Script::passed_env`]): in its
+/// order `env_names`, `_` still `underscore`, the file the shell found for
+/// the utility, and its changes applied as `setenv` and `unsetenv` do.
 ///
 /// Returns whether the script is just the one `exec`'d external
 /// ([`Program::Path`]) whose environment changes were applied to the
 /// subshell at its fork ([`Script::env`], [`Script::unexport_env`]): a
 /// background job's lone callout may then hand the job to this subshell
 /// ([`ShellApi::exec_subshell_in`]), so `$!` is the program's OS pid.
-fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -> (Script, bool) {
+fn script(
+	mut command: ShellCommand,
+	program: &Program,
+	env_names: &[BString],
+	underscore: Option<&BString>,
+) -> (Script, bool) {
 	let stdin = child_stdin(command.take_stdin());
 	let stdout = child_output(command.take_stdout());
 	let stderr = child_output(command.take_stderr());
+	let passed = !matches!(program, Program::Line);
 	let mut source = Vec::new();
-	let mut foreign_env = Vec::new();
+	// `_` is no shell variable there: an entry passed on as it came, which
+	// the utility's `_=` or `-u _` changes in its place.
+	let mut foreign_env: Vec<(Option<BString>, Option<BString>)> = underscore
+		.filter(|_| passed)
+		.map(|value| (Some(BString::from("_")), Some(value.clone())))
+		.into_iter()
+		.collect();
 	let mut unexport_env = Vec::new();
 	let mut sets = Vec::new();
 	// A single external program leaves the script bare (`exec …`): no
@@ -388,6 +413,12 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	let mut plain = matches!(program, Program::Path { .. });
 	for change in command.env_changes() {
 		match change {
+			EnvChange::Set(name, value) if passed && name == "_" => {
+				foreign_env.push((Some(BString::from("_")), Some(os_bytes(value))));
+			},
+			EnvChange::Remove(name) if passed && name == "_" => {
+				foreign_env.push((Some(BString::from("_")), None));
+			},
 			// Every variable goes (a readonly one stops being exported), and
 			// every function, so no `BASH_FUNC_` export is left either.
 			EnvChange::Clear => {
@@ -397,15 +428,21 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				// an exported outer one, so every name in the call's
 				// environment is masked too ([`Script::unexport_env`]).
 				for name in env_names {
-					if is_name(name) {
+					if is_name(name) && name != "_" {
 						unexport_env.push(name.clone());
-						source.extend_from_slice(b"unset -v ");
-						source.extend_from_slice(name);
-						source.extend_from_slice(b" 2>/dev/null || export -n ");
-						source.extend_from_slice(name);
-						source.extend_from_slice(b" 2>/dev/null; ");
+						push_unset(&mut source, name);
 					}
 				}
+				source.extend_from_slice(IN_ZSH);
+				// zsh: every parameter zsh may unset goes; a read-only or
+				// special one only stops being exported.
+				source.extend_from_slice(
+					b"for __pi_var in ${(k)parameters}; do case ${parameters[$__pi_var]} in \
+					  (*readonly*|*special*) case ${parameters[$__pi_var]} in (*export*) \
+					  typeset -g +x -- \"$__pi_var\" 2>/dev/null;; esac;; (*) unset -v -- \
+					  \"$__pi_var\" 2>/dev/null;; esac; done; unset -v __pi_var; \
+					  unfunction -m '*' 2>/dev/null; else ",
+				);
 				// The tool profile has no `compgen`: every variable name comes
 				// from `${!X@}` over each possible first character, and every
 				// function from `declare -F` (`declare -f[x…] name` lines).
@@ -419,17 +456,13 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 					b"; do unset -v \"$__pi_var\" 2>/dev/null \
 					  || export -n \"$__pi_var\" 2>/dev/null; done; unset -v __pi_var; \
 					  while read -r _ _ __pi_fn; do [ -n \"$__pi_fn\" ] && unset -f \"$__pi_fn\"; \
-					  done <<< \"$(declare -F)\"; unset -v __pi_fn; ",
+					  done <<< \"$(declare -F)\"; unset -v __pi_fn; fi; ",
 				);
 			},
 			EnvChange::Remove(name) if is_name(name.as_encoded_bytes()) => {
 				plain = false;
 				unexport_env.push(os_bytes(name));
-				source.extend_from_slice(b"unset -v ");
-				source.extend_from_slice(name.as_encoded_bytes());
-				source.extend_from_slice(b" 2>/dev/null || export -n ");
-				source.extend_from_slice(name.as_encoded_bytes());
-				source.extend_from_slice(b" 2>/dev/null; ");
+				push_unset(&mut source, name.as_encoded_bytes());
 			},
 			EnvChange::Set(name, value) if plain && is_name(name.as_encoded_bytes()) => {
 				sets.push((os_bytes(name), os_bytes(value)));
@@ -470,6 +503,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
 	script.as_program = !matches!(program, Program::Line);
+	script.passed_env = passed.then(|| env_names.to_vec());
 	script.too_long_to_host = hands_up;
 	script.refusals_to_host =
 		hands_up && matches!(program, Program::Path { .. }) && command.refusal_is_error();
@@ -480,6 +514,31 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		.map(|dir| os_bytes(omp_vfs::normalize_lexically(dir).as_os_str()));
 	script.vproc = VprocSel::NewSubshellWithStdio([stdin, stdout, stderr]);
 	(script, plain)
+}
+
+/// The start of a script's branch for zsh, whose syntax its changes to the
+/// variables need: `ZSH_VERSION` set, and `BASH_VERSION` not (a bash always
+/// sets it; zsh has it only from its environment). Both shells parse the
+/// other's branch and do not run it.
+const IN_ZSH: &[u8] = b"if [ -n \"${ZSH_VERSION-}\" ] && [ -z \"${BASH_VERSION-}\" ]; then ";
+
+/// Push a command that takes the variable `name` out of the environment
+/// of the command after it. bash: `unset -v`, else (read-only) `export -n`.
+/// zsh: `unset -v`, but `typeset -g +x` for a read-only or special
+/// parameter, whose `unset` would end the script (zsh has no `export -n`).
+fn push_unset(source: &mut Vec<u8>, name: &[u8]) {
+	source.extend_from_slice(IN_ZSH);
+	source.extend_from_slice(b"case ${parameters[");
+	source.extend_from_slice(name);
+	source.extend_from_slice(b"]-} in (*readonly*|*special*) typeset -g +x -- ");
+	source.extend_from_slice(name);
+	source.extend_from_slice(b" 2>/dev/null;; (?*) unset -v -- ");
+	source.extend_from_slice(name);
+	source.extend_from_slice(b" 2>/dev/null;; esac; else unset -v ");
+	source.extend_from_slice(name);
+	source.extend_from_slice(b" 2>/dev/null || export -n ");
+	source.extend_from_slice(name);
+	source.extend_from_slice(b" 2>/dev/null; fi; ");
 }
 
 fn exec_source(
@@ -832,6 +891,24 @@ pub(super) enum Builtin {
 fn has_separator(name: &OsStr) -> bool {
 	let bytes = name.as_encoded_bytes();
 	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
+}
+
+/// The file a shell runs for the command word `name`, a name without a
+/// separator, searching `path` (`None`: [`DEFAULT_PATH`]) from `cwd`: the
+/// first entry with an executable file of that name; `None` when none has
+/// one. The value a shell gives `_` in the environment of the program it
+/// runs (bash `search_for_command`, zsh `execute`).
+pub(crate) fn path_file(path: Option<&str>, name: &OsStr, cwd: &Path) -> Option<PathBuf> {
+	if has_separator(name) {
+		return None;
+	}
+	std::env::split_paths(OsStr::new(path.unwrap_or(DEFAULT_PATH))).find_map(|dir| match executable(
+		cwd.join(dir).join(name),
+		cwd,
+	) {
+		Some(Candidate::Runs(path)) => Some(path),
+		_ => None,
+	})
 }
 
 /// A file found for a command name.
