@@ -439,7 +439,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let failing = !ignore_errexit && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
 		let failed_command = failing
 			&& (unit.mode.dialect() != Dialect::Bash
-				|| vp.frames.get(fi).is_some_and(|frame| frame.err_trapped))
+				|| vp.frames.get(fi).is_some_and(|_frame| true))
 			&& match op.code {
 				Opcode::Spawn => true,
 				// zsh: a call whose body already ran the ZERR trap does not
