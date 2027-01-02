@@ -499,7 +499,13 @@ async function drainAssistantStream(stream: AssistantMessageEventStream): Promis
 
 function throwPerplexityStreamError(message: AssistantMessage): never {
 	const status = message.errorStatus ?? 500;
-	const details = message.errorMessage ?? "Perplexity API stream failed";
+	let details = message.errorMessage ?? "Perplexity API stream failed";
+	// The shared OpenAI transport words an HTTP failure "<status> <detail>"; the error below names the status once, in
+	// its own prefix. A message without a status of its own keeps a leading number: that is the provider's text.
+	const statusPrefix = message.errorStatus === undefined ? undefined : `${message.errorStatus} `;
+	if (statusPrefix && details.startsWith(statusPrefix) && details.slice(statusPrefix.length).trim()) {
+		details = details.slice(statusPrefix.length);
+	}
 	const classified = classifyProviderHttpError("perplexity", status, details);
 	if (classified) throw classified;
 	throw new SearchProviderError("perplexity", `Perplexity API error (${status}): ${details}`, status);

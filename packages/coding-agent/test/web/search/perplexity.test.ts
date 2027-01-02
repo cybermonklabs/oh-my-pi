@@ -519,13 +519,13 @@ describe("Perplexity API-key replay after the Perplexity route's hold ends", () 
 	const rows = [
 		{
 			replay: "fails",
-			// `x-should-retry: false`: the transport returns the 500 at once. The stream's message names its status too.
+			// `x-should-retry: false`: the transport returns the 500 at once.
 			respond: () =>
 				Response.json(
 					{ error: { message: "eligible transport failed" } },
 					{ status: 500, headers: { "x-should-retry": "false" } },
 				),
-			expected: "Perplexity API error (500): 500 eligible transport failed",
+			expected: "Perplexity API error (500): eligible transport failed",
 		},
 		{ replay: "succeeds", respond: () => sse(chatEvents()), expected: "resolved" },
 	];
@@ -573,6 +573,55 @@ describe("Perplexity API-key replay after the Perplexity route's hold ends", () 
 			} finally {
 				drop();
 			}
+		},
+	);
+});
+
+describe("Perplexity API-key stream errors", () => {
+	// The stream words an HTTP failure "<status> <detail>", and the search's error names the status in its own prefix:
+	// it names the status once, for both stream APIs. An error inside a 200 stream carries no status, and the search's
+	// error keeps its text whole, a leading number too: that row is the control.
+	const httpFailure = () =>
+		// `x-should-retry: false`: the transport returns the 502 at once.
+		Response.json(
+			{ error: { message: "upstream search failed" } },
+			{ status: 502, headers: { "x-should-retry": "false" } },
+		);
+	const rows = [
+		{
+			path: "chat completions",
+			url: API_URL,
+			responses: false,
+			respond: httpFailure,
+			expected: "Perplexity API error (502): upstream search failed",
+		},
+		{
+			path: "the Responses API",
+			url: RESPONSES_URL,
+			responses: true,
+			respond: httpFailure,
+			expected: "Perplexity API error (502): upstream search failed",
+		},
+		{
+			path: "an error inside the chat completions stream",
+			url: API_URL,
+			responses: false,
+			respond: () => sse([{ error: { message: "500 tokens is the minimum" } }]),
+			expected: "Perplexity API error (500): 500 tokens is the minimum",
+		},
+	];
+
+	it.each(rows)(
+		"keeps the detail of $path whole and names its status once",
+		async ({ url, responses, respond, expected }) => {
+			process.env.PERPLEXITY_API_KEY = "test-key";
+			if (responses) process.env.PI_PERPLEXITY_RESPONSES = "1";
+			const { fetch } = route({ [url]: respond });
+			const outcome = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch }).then(
+				() => "resolved",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			expect(outcome).toBe(expected);
 		},
 	);
 });
