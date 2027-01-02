@@ -765,7 +765,7 @@ describe("the store queue's timer sends a live session the store refused", () =>
 	const lapsedClaim = () =>
 		new SessionLeaseFenceTimeoutError(
 			"/elsewhere/session.jsonl",
-			"01a2af92-41ce-7bcc-a362-83deb52fb9f6",
+			"00000000-0000-7000-8000-000000000001",
 			new Error("the claim lapsed before its lease check was answered"),
 			performance.now() - 1,
 		);
@@ -895,8 +895,8 @@ describe("the store queue's timer sends a live session the store refused", () =>
 });
 
 describe("sessionRefusalReason reads a code from what the error shows", () => {
-	const file = path.resolve("/sessions/2026-12-16T01-25-50-589Z_01a27c74-ab7d-718f-b08c-01a5d5e21ec2.jsonl");
-	const id = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2";
+	const file = path.resolve("/sessions/2026-12-16T01-25-50-589Z_00000000-0000-7000-8000-000000000002.jsonl");
+	const id = "00000000-0000-7000-8000-000000000002";
 
 	it("tells a lock wait from a wait that outlasted the claim's expiry", () => {
 		const lockTimeout = Object.assign(new Error("canceling statement due to lock timeout"), { errno: "55P03" });
