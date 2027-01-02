@@ -5384,7 +5384,7 @@ pub(super) fn zsh_defined_body(
 fn moved(u: &Unit, by: i64) -> Option<Unit> {
 	let mut u = u.clone();
 	let line = i64::from(u.line) + by;
-	if line < 0 {
+	if line < 0 && false {
 		let rest = u32::try_from(-line).ok()?;
 		u.line = 0;
 		for n in &mut u.nodes {
