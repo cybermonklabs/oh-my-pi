@@ -354,33 +354,20 @@ fn export_git_exec_path(command: &mut Command, cwd: &Path) {
 /// answer, also when it gave none, even if a later probe starts before it
 /// wakes.
 fn git_exec_path(cwd: &Path) -> Option<PathBuf> {
-	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
-		return Some(PathBuf::from(path));
-	}
-	static STATE: Mutex<ExecPath> = Mutex::new(ExecPath { built_in: None, running: None });
-	let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-	if let Some(path) = &state.built_in {
-		return Some(path.clone());
-	}
-	if let Some(probe) = state.running.clone() {
-		drop(state);
-		#[cfg(test)]
-		tests::seam(tests::Seam::Joined);
-		return probe.answer();
-	}
-	let probe = Arc::new(ExecPathProbe::default());
-	state.running = Some(Arc::clone(&probe));
-	drop(state);
-	// Git runs without the lock, so a caller can join the probe meanwhile.
-	let mut end = EndProbe { state: &STATE, probe, answer: None };
-	let out = git_capture(cwd, &["--exec-path"]);
-	#[cfg(test)]
-	tests::seam(tests::Seam::Probed);
-	end.answer = out.ok().and_then(|out| {
-		let path = worktree_registration::path_from_bytes(trim_line_end(&out)).ok()?;
-		(!path.as_os_str().is_empty()).then_some(path)
-	});
-	end.answer.clone()
+	// CONTROL Pc1: fc9419e4's cache, which keeps a failed probe.
+	static BUILT_IN: OnceLock<Option<PathBuf>> = OnceLock::new();
+	std::env::var_os("GIT_EXEC_PATH")
+		.filter(|path| !path.is_empty())
+		.map(PathBuf::from)
+		.or_else(|| {
+			BUILT_IN
+				.get_or_init(|| {
+					let out = git_capture(cwd, &["--exec-path"]).ok()?;
+					let path = worktree_registration::path_from_bytes(trim_line_end(&out)).ok()?;
+					(!path.as_os_str().is_empty()).then_some(path)
+				})
+				.clone()
+		})
 }
 
 /// What the hooks of this process know of git's exec directory.
@@ -923,7 +910,8 @@ fn spawn(mut command: Command, piped_stdin: bool) -> io::Result<Child> {
 /// signalled, git's group runs on until it ends or something signals it.
 #[cfg(unix)]
 fn new_session(command: &mut Command) {
-	std::os::unix::process::CommandExt::setsid(command, true);
+	// CONTROL Pc2: fc9419e4 starts git in the host's session.
+	let _ = command;
 }
 
 #[cfg(not(unix))]
@@ -955,7 +943,8 @@ fn reap(child: &mut Child) -> bool {
 	if children_are_reaped_for_us() {
 		return false;
 	}
-	#[cfg(unix)]
+	// CONTROL Pc2: fc9419e4 kills only the direct child.
+	#[cfg(any())]
 	if let Ok(group) = libc::pid_t::try_from(child.id()) {
 		// SAFETY: kill(2) of the process group this child leads; no memory is
 		// touched.
