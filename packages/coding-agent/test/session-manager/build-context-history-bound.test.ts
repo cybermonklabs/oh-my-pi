@@ -122,13 +122,15 @@ function expectHeadsThenSuffix(full: SessionContext, bounded: SessionContext, he
 	expect(bounded.nextCacheMissExplained).toBe(full.nextCacheMissExplained!);
 }
 
-/** The call `toolCallId` alone out of the reply that made it in `full`, then its result. */
+/** The call `toolCallId` alone out of the reply that made it in `full`, with no usage, then its result. */
 function callAndResult(full: SessionContext, toolCallId: string): SessionContext["messages"] {
 	const at = full.messages.findIndex(message => message.role === "toolResult" && message.toolCallId === toolCallId);
 	const reply = full.messages.slice(0, at).findLast(message => message.role === "assistant");
 	if (reply?.role !== "assistant") throw new Error("expected the reply that made the call");
 	const call = reply.content.filter(block => block.type === "toolCall" && block.id === toolCallId);
-	return [{ ...reply, content: call }, full.messages[at]!];
+	const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	const noUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost };
+	return [{ ...reply, content: call, usage: noUsage }, full.messages[at]!];
 }
 
 describe("buildSessionContext transcriptHistoryMessages", () => {
