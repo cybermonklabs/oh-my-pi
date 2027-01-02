@@ -7019,7 +7019,7 @@ fn async_subshell(k: &mut Kernel, cx: &mut Cx<'_>, parent: &Vproc, child: &mut V
 	if child.mode.dialect() != Dialect::Bash || !interactive {
 		return;
 	}
-	let value = Some(Record::Misc(BString::from(crate::bash::store::ASYNC_SUBSHELL)));
+	let value = Some(Record::Misc(BString::from("1")));
 	state::store_record(&mut k.root, cx.store, child, KeyBuf::Misc(MiscKey::Interactive), value);
 	let off = Some(Record::Opt(false));
 	state::store_record(&mut k.root, cx.store, child, KeyBuf::Opt(OptId::ExpandAliases), off);
