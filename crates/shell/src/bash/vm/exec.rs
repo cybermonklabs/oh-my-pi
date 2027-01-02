@@ -10418,7 +10418,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					})
 					.unwrap_or(0);
 				let words: &[&str] = if cont {
-					&["continue", "break"]
+					&["continue"]
 				} else {
 					&["break"]
 				};
