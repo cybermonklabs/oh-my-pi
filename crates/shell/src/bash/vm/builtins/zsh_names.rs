@@ -29,10 +29,12 @@ use super::{
 };
 use crate::bash::{
 	diag::Diag,
+	host::{ResolveCtx, Resolved, Via},
 	ids::{Dialect, IntrinsicId, UnitId},
 	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table},
 	syntax::zsh::tok::{head, tail},
 	vm::{
+		exec::mode_of,
 		proc::{Probe, ProbeResult},
 		state,
 		zsh::{
@@ -1598,6 +1600,17 @@ fn is_builtin(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
 			.any(|w| w == name))
 }
 
+/// Whether the host runs `name` as its own command ahead of `PATH` (pi's
+/// stand-ins in `obash`, whose extras come before `PATH`). A simple command
+/// naming it runs it before any hash entry or search, in the shell, so
+/// whence reports a builtin, as bash mode's `type` does. A stand-in that
+/// the host offers only after the search (`Host::fallback`) is not one.
+fn host_builtin(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> bool {
+	let rctx = ResolveCtx { has_slash: name.contains(&b'/'), via: Via::Type };
+	let resolved = ctx.cx.host.resolve(BStr::new(name), mode_of(ctx.vp), rctx);
+	matches!(resolved, Resolved::Tool(_) | Resolved::Native(_) | Resolved::Device(_))
+}
+
 /// The names zsh's builtin table holds: the precommand modifiers, each
 /// builtin a loaded module provides, and each builtin autoload stub's name
 /// (`zmodload -ab`), sorted; disabled ones too.
@@ -1750,7 +1763,7 @@ fn whence_one(
 				return Ok(false);
 			}
 		}
-		if is_builtin(ctx, name)? {
+		if is_builtin(ctx, name)? || host_builtin(ctx, name) {
 			print_builtin(name, printflags, out);
 			*informed = true;
 			if !all {
@@ -1788,7 +1801,7 @@ fn whence_one(
 				found.push(full);
 			}
 		}
-	} else if defpath && is_builtin(ctx, name)? {
+	} else if defpath && (is_builtin(ctx, name)? || host_builtin(ctx, name)) {
 		// `command -p[vV]` shows a builtin before an external command.
 		print_builtin(name, printflags, out);
 		*informed = true;

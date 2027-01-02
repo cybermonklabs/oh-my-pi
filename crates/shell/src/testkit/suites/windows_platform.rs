@@ -651,6 +651,66 @@ fn zsh_whence_leaves_out_disabled_prefixes_and_aliases() {
 	}
 }
 
+/// A host's own command that comes ahead of `PATH` (pi's stand-ins in
+/// `obash`) runs in the shell before any search, as a builtin does, so zsh
+/// whence reports it as zsh 5.9 reports a builtin: `whence` prints
+/// `mytool`, `-w` `mytool: builtin`, `-v` and `type` `mytool is a shell
+/// builtin`, `-c` and `which` `mytool: shell built-in command`, and `-av`
+/// the builtin before the file of `PATH`; running it hashes nothing. The
+/// engine reported the file of `PATH` (`mytool: command`, `mytool is
+/// /aa/mytool`), which does not run. The control: a stand-in the host offers
+/// only after the search finds nothing (`omp zsh` on Windows) is reported
+/// from `PATH` (`mytool: command`, then `mytool: none` where `PATH` lacks
+/// it) and still runs there.
+#[test]
+fn zsh_whence_reports_a_host_command_ahead_of_path_as_a_builtin() {
+	let fs = MemFs::new();
+	fs.add_file("/aa/mytool", b"#!/bin/sh\necho file\n", 0o755);
+	let run = |platform: Platform, after_path: bool, src: &str| {
+		let host = FakeHost::new().with_fs(fs.clone());
+		let mut host = if after_path {
+			host.natives_as_fallback()
+		} else {
+			host
+		};
+		host.countdown("mytool", 1, 7);
+		let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..ShellInit::default() };
+		let cfg = EngineConfig { platform, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		let st = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+		(String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(), st)
+	};
+	for platform in [Platform::Linux, Platform::Windows] {
+		let src = "PATH=/aa; whence -w mytool; whence -v mytool; PATH=/none; whence -w mytool; \
+		           mytool; print st=$?";
+		assert_eq!(
+			run(platform, true, src),
+			("mytool: command\nmytool is /aa/mytool\nmytool: none\nst=7\n".to_owned(), 0),
+			"control: a stand-in after PATH on {platform:?}"
+		);
+		let src = "PATH=/aa; mytool; print st=$?; hash; whence mytool; whence -w mytool; whence -v \
+		           mytool; type mytool; whence -c mytool; which mytool; whence -av mytool; \
+		           PATH=/none; whence -w mytool";
+		let builtin = concat!(
+			"st=7\n",
+			"mytool\n",
+			"mytool: builtin\n",
+			"mytool is a shell builtin\n",
+			"mytool is a shell builtin\n",
+			"mytool: shell built-in command\n",
+			"mytool: shell built-in command\n",
+			"mytool is a shell builtin\n",
+			"mytool is /aa/mytool\n",
+			"mytool: builtin\n",
+		);
+		assert_eq!(
+			run(platform, false, src),
+			(builtin.to_owned(), 0),
+			"a host command ahead of PATH on {platform:?}"
+		);
+	}
+}
+
 /// zsh 5.9's builtin table holds a builtin autoload stub
 /// (`zmodload -ab zsh/stat zq`) as a builtin, so `whence -wm zq` prints
 /// `zq: builtin` and `disable zq` disables it (`whence -w zq` then prints
