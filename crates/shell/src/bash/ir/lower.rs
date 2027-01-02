@@ -1059,11 +1059,8 @@ impl Lower {
 			st::Cond::Word(_) | st::Cond::And(..) | st::Cond::Or(..) => {
 				let newlines = !matches!(e.get(), st::Cond::Word(_));
 				let next = past_blanks(src, self.cond_end(e), newlines);
-				if src.get(next) == Some(&b')') {
-					next + 1
-				} else {
-					past_continuations(src, next + 1) + 1
-				}
+				let _ = next;
+				self.cond_end(e)
 			},
 		};
 		past_continuations(src, at)
