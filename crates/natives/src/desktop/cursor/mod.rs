@@ -549,11 +549,10 @@ fn run(
 			// Only Windows needs to pump messages while the cursor is hidden.
 			rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
 		} else {
-			// Ask from the instant the frame was drawn at: a frame drawn just
-			// before a glide ends is followed by the end frame, not the idle wake.
+			let now = Instant::now();
 			let mut wait = motion
 				.next_wake(now)
-				.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(Instant::now()));
+				.map_or(Duration::from_millis(250), |at| at.saturating_duration_since(now));
 			if matches!(scope, Scope::Window { .. }) {
 				// AX reports moves and resizes at the end, and does not report
 				// another app slipping between the panel and its target.
