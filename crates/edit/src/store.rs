@@ -7,7 +7,10 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use xxhash_rust::{xxh32::Xxh32, xxh64::xxh64};
+use xxhash_rust::{
+	xxh32::Xxh32,
+	xxh64::{Xxh64, xxh64},
+};
 
 use crate::{engine::Location, scan};
 
@@ -61,8 +64,8 @@ pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_TAGGED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Consecutive identical no-ops before the guard escalates.
 pub const NOOP_HARD_LIMIT: u32 = 3;
-/// Displayed-line ranges kept, across all evicted versions, so a version
-/// recorded again after eviction regains what the session displayed of it.
+/// Displayed-line ranges kept, across all evicted or dropped versions, so a
+/// version recorded again regains what the session displayed of it.
 const MAX_RETIRED_RANGES: usize = 64 * 1024;
 /// Added plus removed lines past which a version change stops aligning the two
 /// texts to carry seen lines (a formatter pass, a wholesale rewrite); only the
@@ -117,24 +120,48 @@ impl Clipboard {
 /// Compute the four-hex uppercase hashline content tag.
 ///
 /// Hashes the text with trailing spaces, tabs, and CRs stripped from every
-/// line. Unchanged runs between stripped spans are fed straight from `text`, so
-/// no normalized copy is built.
+/// line ([`for_each_hashed_run`]).
 pub fn file_hash(text: &str) -> String {
-	let bytes = text.as_bytes();
 	let mut hasher = Xxh32::new(0);
+	for_each_hashed_run(text, |run| hasher.update(run));
+	format!("{:04X}", hasher.digest() & 0xffff)
+}
+
+/// Feed `feed` the bytes a tag hashes: `text` with trailing spaces, tabs, and
+/// CRs stripped from every line. Unchanged runs between stripped spans are fed
+/// straight from `text`, so no normalized copy is built.
+fn for_each_hashed_run(text: &str, mut feed: impl FnMut(&[u8])) {
+	let bytes = text.as_bytes();
 	let mut run_start = 0;
 	let mut line_start = 0;
 	for segment in text.split_inclusive('\n') {
 		let line = segment.strip_suffix('\n').unwrap_or(segment);
 		let kept = line.trim_end_matches([' ', '\t', '\r']).len();
 		if kept < line.len() {
-			hasher.update(&bytes[run_start..line_start + kept]);
+			feed(&bytes[run_start..line_start + kept]);
 			run_start = line_start + line.len();
 		}
 		line_start += segment.len();
 	}
-	hasher.update(&bytes[run_start..]);
-	format!("{:04X}", hasher.digest() & 0xffff)
+	feed(&bytes[run_start..]);
+}
+
+/// 64-bit hash of the bytes a tag hashes: two texts that share it differ at
+/// most in trailing spaces, tabs, and CRs, so they share their tag and each
+/// line keeps its number.
+fn loose_text_hash(text: &str) -> u64 {
+	let mut hasher = Xxh64::new(0);
+	for_each_hashed_run(text, |run| hasher.update(run));
+	hasher.digest()
+}
+
+/// `a` and `b` hold the same lines, trailing spaces, tabs, and CRs aside: a
+/// change a tag leaves out, such as a formatter's.
+fn same_but_trailing_space(a: &str, b: &str) -> bool {
+	fn strip(line: &str) -> &str {
+		line.trim_end_matches([' ', '\t', '\r'])
+	}
+	a.split('\n').map(strip).eq(b.split('\n').map(strip))
 }
 
 /// Compute a stable 64-bit key for raw patch input.
@@ -234,17 +261,20 @@ fn tag_bits(hash: &str) -> Option<u16> {
 	u16::from_str_radix(hash, 16).ok()
 }
 
-/// Provenance of an evicted version: what the session displayed of one exact
-/// text, kept after its text is dropped. Recording that text again (a re-read
-/// after eviction) restores the lines instead of starting from the new
-/// display alone, which would narrow what earlier reads showed.
+/// Provenance of an evicted or dropped version: what the session displayed of
+/// one exact text, kept after its text is dropped. Recording that text again
+/// (a re-read after eviction) restores the lines instead of starting from the
+/// new display alone, which would narrow what earlier reads showed.
 #[derive(Clone)]
 struct RetiredProvenance {
-	path:      Location,
+	path:       Location,
 	/// 64-bit hash of the full text; the 16-bit tag is too weak to key on.
-	text_hash: u64,
+	text_hash:  u64,
+	/// [`loose_text_hash`] of the text: the seen-line guard finds the lines by
+	/// it when the file kept its tag but changed trailing white space.
+	loose_hash: u64,
 	/// Displayed lines as inclusive ranges.
-	seen:      Vec<(u32, u32)>,
+	seen:       Vec<(u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -381,6 +411,7 @@ impl EditStore {
 			.or_insert_with(|| PathHistory { versions: Vec::new(), issued: Vec::new(), touched });
 		history.touched = touched;
 		history.note_issued(tag_bits(&hash));
+		let mut dropped = Vec::new();
 		let stored = if let Some(index) = history
 			.versions
 			.iter()
@@ -399,7 +430,9 @@ impl EditStore {
 				},
 				carried:  Vec::new(),
 			});
-			history.versions.truncate(max_versions);
+			if history.versions.len() > max_versions {
+				dropped = history.versions.split_off(max_versions);
+			}
 			history.versions.first_mut()
 		} else {
 			None
@@ -415,6 +448,8 @@ impl EditStore {
 		}
 		let current_bytes = history.retained_bytes(path_bytes);
 		state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+		// A version the history drops keeps what it displayed, as an evicted one.
+		retire(&mut state, path, &dropped);
 		evict(&mut state);
 		hash
 	}
@@ -519,38 +554,53 @@ impl EditStore {
 	}
 
 	/// Credit a display to the exact content it rendered, without promoting
-	/// the version or transferring its line numbers to a newer snapshot.
+	/// the version or transferring its line numbers to a newer snapshot. A text
+	/// the store does not hold (the guard recorded it, and its own bytes passed
+	/// the budget) keeps the credit in the retired list, where the guard finds
+	/// it for the edit sent again.
 	pub(crate) fn record_seen_lines_for_content(
 		&self,
 		path: &Location,
 		text: &str,
 		lines: impl IntoIterator<Item = u32>,
 	) {
-		self.record_seen_lines_matching(path, lines, |snapshot| &*snapshot.text == text);
+		let lines: Vec<u32> = lines.into_iter().collect();
+		if self.record_seen_lines_matching(path, lines.iter().copied(), |snapshot| {
+			&*snapshot.text == text
+		}) {
+			return;
+		}
+		let mut state = self.inner.lock();
+		if !state.closed {
+			retire_lines(&mut state, path, text, lines);
+		}
 	}
 
+	/// Whether a version `matches` took the lines.
 	fn record_seen_lines_matching(
 		&self,
 		path: &Location,
 		lines: impl IntoIterator<Item = u32>,
 		matches: impl Fn(&Snapshot) -> bool,
-	) {
+	) -> bool {
 		let mut state = self.inner.lock();
 		if state.closed {
-			return;
+			return false;
 		}
 		touch(&mut state, path);
-		if let Some(version) = state
+		let Some(version) = state
 			.histories
 			.get_mut(path)
 			.and_then(|h| h.versions.iter_mut().find(|v| matches(&v.snapshot)))
-		{
-			let previous_bytes = version.retained_bytes();
-			merge_seen(version, Some(lines));
-			let current_bytes = version.retained_bytes();
-			state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
-			evict(&mut state);
-		}
+		else {
+			return false;
+		};
+		let previous_bytes = version.retained_bytes();
+		merge_seen(version, Some(lines));
+		let current_bytes = version.retained_bytes();
+		state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+		evict(&mut state);
+		true
 	}
 
 	/// Return the current version and refresh path recency.
@@ -616,8 +666,8 @@ impl EditStore {
 
 	/// Whether this session issued a tag for the path, even if the version it
 	/// names has since been evicted; refreshes path recency like
-	/// [`Self::has_hash`]. Use it only to choose a rejection's wording: an
-	/// evicted version has no seen lines to check an edit against.
+	/// [`Self::has_hash`]. An evicted version has no seen lines to check an
+	/// edit against: [`Self::guard_snapshot`] counts none as displayed.
 	pub fn issued_hash(&self, path: &Location, hash: &str) -> bool {
 		let mut state = self.inner.lock();
 		touch(&mut state, path);
@@ -625,6 +675,88 @@ impl EditStore {
 			.histories
 			.get(path)
 			.is_some_and(|history| tag_bits(hash).is_some_and(|tag| history.issued.contains(&tag)))
+	}
+
+	/// The version whose displayed lines the seen-line guard checks an edit
+	/// against, when the live file is `text` and still has the edit's tag
+	/// `hash`: `text` with what the store knows was displayed of it. Every kept
+	/// version of the same lines, trailing spaces, tabs, and CRs aside (a
+	/// change the tag leaves out, such as a formatter's), the version of
+	/// exactly `text` among them, displayed its lines of this text, and so did
+	/// an evicted or dropped one; their sets join. One with authored content
+	/// (an empty set) leaves the text unrestricted. One without provenance adds
+	/// nothing, and leaves the text unrestricted only when no version has
+	/// provenance, as it leaves its own version. Else no line counts when this
+	/// session issued `hash` for the path but keeps no lines for `text` under
+	/// it (the kept version is another text under the same 16-bit tag, or its
+	/// record is gone). `None` when the store knows none of these, as after a
+	/// restart or for a file past the snapshot cap it never kept. A history
+	/// past the byte budget on its own is evicted as it is recorded; the lines
+	/// still check this edit.
+	pub fn guard_snapshot(&self, path: &Location, hash: &str, text: &str) -> Option<Snapshot> {
+		let mut authored = false;
+		let mut no_provenance = false;
+		let mut seen = BTreeSet::new();
+		for version in self.versions(path) {
+			if !same_but_trailing_space(&version.text, text) {
+				continue;
+			}
+			match version.seen_lines {
+				Some(lines) if lines.is_empty() => authored = true,
+				Some(lines) => seen.extend(lines.iter().copied()),
+				None => no_provenance = true,
+			}
+		}
+		let retired = take_retired_loose(&mut self.inner.lock(), path, text);
+		let known = retired.is_some() || !seen.is_empty();
+		seen.extend(retired.unwrap_or_default());
+		let seen = if authored {
+			Some(Vec::new())
+		} else if known {
+			Some(seen.into_iter().collect::<Vec<_>>())
+		} else if no_provenance {
+			None
+		} else if self.issued_hash(path, hash) {
+			// Recorded as displaying no line: 0 anchors nothing.
+			Some(vec![0])
+		} else {
+			return None;
+		};
+		if let Some(exact) = self.by_content(path, text) {
+			let own = exact
+				.seen_lines
+				.as_deref()
+				.map(|own| own.iter().copied().collect::<Vec<_>>());
+			if own == seen {
+				return Some(exact);
+			}
+			// The version of `text` takes the joined lines, so the reply's
+			// credits and the edit's carry land on it; an authored other version
+			// leaves the text unrestricted for this edit only.
+			if let Some(lines) = seen.as_ref().filter(|lines| !lines.is_empty())
+				&& self.record_seen_lines_matching(path, lines.iter().copied(), |version| {
+					&*version.text == text
+				})
+				&& let Some(joined) = self.by_content(path, text)
+			{
+				return Some(joined);
+			}
+			return Some(Snapshot {
+				seen_lines: seen.map(|seen| Arc::new(seen.into_iter().collect())),
+				..exact
+			});
+		}
+		self.record(path, text, seen.as_deref());
+		// A history whose own bytes pass the budget is evicted as it is
+		// recorded, and eviction retires the lines where the reply's credit
+		// ([`Self::record_seen_lines_for_content`]) and the edit sent again find
+		// them.
+		Some(self.by_content(path, text).unwrap_or_else(|| Snapshot {
+			path:       path.to_owned(),
+			text:       Arc::from(text),
+			hash:       hash.to_owned(),
+			seen_lines: seen.map(|seen| Arc::new(seen.into_iter().collect())),
+		}))
 	}
 
 	/// Return the version with exactly equal text and refresh path recency.
@@ -892,39 +1024,49 @@ fn evict(state: &mut StoreState) {
 		};
 		if let Some((path, history)) = state.histories.remove_entry(&oldest) {
 			state.retained_bytes -= history.retained_bytes(path.capacity());
-			retire(state, &path, &history);
+			retire(state, &path, &history.versions);
 		}
 	}
 }
 
-/// Keep what the session displayed of each version of an evicted history.
-fn retire(state: &mut StoreState, path: &Location, history: &PathHistory) {
-	for version in &history.versions {
-		let Some(seen) = version
-			.snapshot
-			.seen_lines
-			.as_ref()
-			.filter(|seen| !seen.is_empty())
-		else {
-			continue;
-		};
-		let mut ranges: Vec<(u32, u32)> = Vec::new();
-		for &line in seen.iter() {
-			match ranges.last_mut() {
-				Some((_, end)) if *end + 1 == line => *end = line,
-				_ => ranges.push((line, line)),
-			}
+/// Keep what the session displayed of each version the store stops holding:
+/// those of an evicted history, or one its history dropped.
+fn retire(state: &mut StoreState, path: &Location, versions: &[StoredSnapshot]) {
+	for version in versions {
+		if let Some(seen) = version.snapshot.seen_lines.as_ref() {
+			retire_seen(state, path, &version.snapshot.text, seen);
 		}
-		if ranges.len() > MAX_RETIRED_RANGES {
-			continue;
-		}
-		state.retired_ranges += ranges.len();
-		state.retired.push_back(RetiredProvenance {
-			path:      path.to_owned(),
-			text_hash: xxh64(version.snapshot.text.as_bytes(), 0),
-			seen:      ranges,
-		});
 	}
+}
+
+/// Union `lines` into what the retired list keeps of exactly `text` at
+/// `path`: what a display showed of a text the store could not hold.
+fn retire_lines(state: &mut StoreState, path: &Location, text: &str, lines: Vec<u32>) {
+	let mut seen: BTreeSet<u32> = lines.into_iter().collect();
+	seen.extend(take_retired(state, path, text).unwrap_or_default());
+	retire_seen(state, path, text, &seen);
+}
+
+/// Add `seen` of `text` at `path` to the retired list; an empty set (authored
+/// content, which nothing restricts) is not kept.
+fn retire_seen(state: &mut StoreState, path: &Location, text: &str, seen: &BTreeSet<u32>) {
+	let mut ranges: Vec<(u32, u32)> = Vec::new();
+	for &line in seen {
+		match ranges.last_mut() {
+			Some((_, end)) if *end + 1 == line => *end = line,
+			_ => ranges.push((line, line)),
+		}
+	}
+	if ranges.is_empty() || ranges.len() > MAX_RETIRED_RANGES {
+		return;
+	}
+	state.retired_ranges += ranges.len();
+	state.retired.push_back(RetiredProvenance {
+		path:       path.to_owned(),
+		text_hash:  xxh64(text.as_bytes(), 0),
+		loose_hash: loose_text_hash(text),
+		seen:       ranges,
+	});
 	while state.retired_ranges > MAX_RETIRED_RANGES {
 		let Some(oldest) = state.retired.pop_front() else {
 			break;
@@ -940,10 +1082,35 @@ fn take_retired(state: &mut StoreState, path: &Location, text: &str) -> Option<V
 		return None;
 	}
 	let text_hash = xxh64(text.as_bytes(), 0);
-	let index = state
-		.retired
-		.iter()
-		.position(|retired| &retired.path == path && retired.text_hash == text_hash)?;
+	remove_retired(state, |retired| &retired.path == path && retired.text_hash == text_hash)
+}
+
+/// [`take_retired`] for every version of `text` that may differ from it in
+/// trailing spaces, tabs, and CRs (the lines keep their numbers): the union
+/// of their lines, or `None` when the list keeps none.
+fn take_retired_loose(state: &mut StoreState, path: &Location, text: &str) -> Option<Vec<u32>> {
+	if !state.retired.iter().any(|retired| &retired.path == path) {
+		return None;
+	}
+	let loose_hash = loose_text_hash(text);
+	let mut union: Option<Vec<u32>> = None;
+	while let Some(lines) =
+		remove_retired(state, |retired| &retired.path == path && retired.loose_hash == loose_hash)
+	{
+		union.get_or_insert_default().extend(lines);
+	}
+	if let Some(union) = union.as_mut() {
+		union.sort_unstable();
+		union.dedup();
+	}
+	union
+}
+
+fn remove_retired(
+	state: &mut StoreState,
+	matches: impl Fn(&RetiredProvenance) -> bool,
+) -> Option<Vec<u32>> {
+	let index = state.retired.iter().position(matches)?;
 	let retired = state.retired.remove(index)?;
 	state.retired_ranges -= retired.seen.len();
 	Some(

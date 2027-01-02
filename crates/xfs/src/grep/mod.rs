@@ -69,9 +69,11 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextLine {
 	/// 1-based line number.
-	pub line: u64,
+	pub line:      u64,
 	/// Line text, rendered like [`Match::text`] (cut, not windowed).
-	pub text: String,
+	pub text:      String,
+	/// `max_columns` cut the line.
+	pub truncated: bool,
 }
 
 /// One result entry.

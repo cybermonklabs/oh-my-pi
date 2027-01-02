@@ -2434,6 +2434,11 @@ export interface ContextLine {
   lineNumber: number
   /** Raw line content (trimmed line ending). */
   line: string
+  /**
+   * Whether the line was truncated: cut to the column limit and ended with
+   * `...`, unlike a whole line that ends in `...`.
+   */
+  truncated?: boolean
 }
 
 /**

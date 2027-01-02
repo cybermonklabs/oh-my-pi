@@ -36,6 +36,19 @@ export function recordUnseenSnapshot(store: EditStore, path: string, text?: stri
 		: store.recordSnapshot(path, text, [NO_FULL_LINE]);
 }
 
+/**
+ * {@link recordUnseenSnapshot} for a search, or null when the store holds no version under the tag. A search's rows
+ * count as seen only against a kept version (`checkText`). The edit guard checks a tag that names a kept version, or
+ * one this session issued, against what the store knows was displayed; a tag the store never issued for the path (a
+ * file past the store's 4 MiB snapshot cap, hashed but never kept) may anchor any line within the display width, so
+ * an edit could replace a line the search showed only in part. Such a file's rows print without a tag.
+ */
+export function recordSearchSnapshot(store: EditStore, path: string, text?: string): string | null {
+	const tag = recordUnseenSnapshot(store, path, text);
+	// A snapshot the store keeps becomes the path's head; a file it only hashed leaves the head as it was.
+	return tag !== null && store.headHash(path) === tag ? tag : null;
+}
+
 /** One file's rows in a tool's output. */
 export interface OutputRows {
 	path: string;
@@ -49,9 +62,10 @@ export interface OutputRows {
 	/** Numbered rows the tool itself shortened. */
 	cutLines?: ReadonlySet<number>;
 	/**
-	 * The rows come from a read of the file other than the one that took the snapshot (a search): a row counts as seen
-	 * only when its text is the whole line the snapshot holds at that number. So a row that shows part of its line, or
-	 * a line the file no longer held when the snapshot was taken, leaves that line unseen.
+	 * The rows come from a read of the file other than the one that took the snapshot (a search), whose tag
+	 * {@link recordSearchSnapshot} gave: a row counts as seen only when its text is the whole line the snapshot holds at
+	 * that number. So a row that shows part of its line, or a line the file no longer held when the snapshot was taken,
+	 * leaves that line unseen.
 	 */
 	checkText?: boolean;
 }
@@ -81,24 +95,26 @@ export function recordOutputRows(store: EditStore, files: readonly OutputRows[],
 	}
 }
 
-const WHITE_SPACE_UNIT = /\p{White_Space}/u;
-
 /**
- * `text` without trailing Unicode white space, as native grep (Rust's `trim_end`) prints a line. A backward scan, one
- * test per UTF-16 unit, since every White_Space character is one unit; an end-anchored regex retries at each position
- * of an inner run and is quadratic in it.
+ * `text` without the trailing spaces, tabs and carriage returns that a tag's hash leaves out (`file_hash`). Other
+ * trailing white space, such as a no-break space that grep does not print, is part of the line: a row without it does
+ * not show the whole line.
  */
-function trimEndWhiteSpace(text: string): string {
+function trimHashIgnoredEnd(text: string): string {
 	let end = text.length;
-	while (end > 0 && WHITE_SPACE_UNIT.test(text[end - 1]!)) end--;
+	while (end > 0) {
+		const unit = text.charCodeAt(end - 1);
+		if (unit !== 0x20 && unit !== 0x09 && unit !== 0x0d) break;
+		end--;
+	}
 	return end === text.length ? text : text.slice(0, end);
 }
 
 /**
  * The line numbers of the `N:text` rows whose text is the line that the snapshot tagged `tag` holds at `N`, trailing
- * white space aside. A row the tool shortened (`cutLines`), a range row, and every row of a snapshot the store no
- * longer holds count for nothing. Seen lines come from each row's own number, so `7: value` in a line's text does not
- * make it line 7.
+ * spaces, tabs and carriage returns aside. A row the tool shortened (`cutLines`), a range row, and every row of a
+ * snapshot the store no longer holds count for nothing. Seen lines come from each row's own number, so `7: value` in a
+ * line's text does not make it line 7.
  */
 function rowsMatchingSnapshot(
 	store: EditStore,
@@ -120,7 +136,7 @@ function rowsMatchingSnapshot(
 		const printed = row.slice(prefix[0].length);
 		// The snapshot drops the byte-order mark that a search prints on line 1.
 		const shown = lineNumber === 1 ? printed.replace(/^\uFEFF/, "") : printed;
-		if (trimEndWhiteSpace(shown) === trimEndWhiteSpace(line)) seen.push(lineNumber);
+		if (trimHashIgnoredEnd(shown) === trimHashIgnoredEnd(line)) seen.push(lineNumber);
 	}
 	return seen;
 }

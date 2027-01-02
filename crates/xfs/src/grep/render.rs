@@ -7,6 +7,8 @@ use std::borrow::Cow;
 use grep_matcher::Matcher;
 use xutf::Text;
 
+use super::ContextLine;
+
 /// `bytes` as text without trailing Unicode whitespace, invalid UTF-8
 /// replaced per maximal subpart. Borrowed when `bytes` is valid UTF-8.
 pub fn trimmed(bytes: &[u8]) -> Cow<'_, str> {
@@ -17,6 +19,14 @@ pub fn trimmed(bytes: &[u8]) -> Cow<'_, str> {
 		text.truncate(text.trim_end().len());
 		Cow::Owned(text)
 	}
+}
+
+/// Context line `number` of text `line`: longer than `max` bytes, it is cut
+/// ([`truncate_line`]) and marked truncated, so a reader can tell the cut from
+/// a whole line that ends in `...`.
+pub fn context_line(number: u64, line: Cow<'_, str>, max: Option<usize>) -> ContextLine {
+	let truncated = max.is_some_and(|max| line.len() > max);
+	ContextLine { line: number, text: truncate_line(line, max), truncated }
 }
 
 /// A context line: longer than `max` bytes, it is cut to `max - 3` bytes at

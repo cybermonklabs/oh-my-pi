@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import {
+	type ContextLine,
 	type EditStore,
 	type GrepMatch,
 	GrepOutputMode,
@@ -22,7 +23,7 @@ import {
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore, recordUnseenSnapshot } from "../edit/store";
+import { getEditStore, recordSearchSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -387,7 +388,7 @@ const snapshotStampsByStore = new WeakMap<EditStore, LRUCache<string, SnapshotSt
 
 /**
  * Whole-file snapshot tags for `snapshotPaths`, in order (null = unreadable or
- * over the snapshot cap). Files whose stat identity is unchanged since this
+ * not kept by the store). Files whose stat identity is unchanged since this
  * store last recorded them, and whose recorded head still carries that tag,
  * skip the native re-read: recording identical text again would only refresh
  * recency, which `headHash` does too. Stats run concurrently and BEFORE the
@@ -402,7 +403,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return recordUnseenSnapshot(store, filePath);
+			return recordSearchSnapshot(store, filePath);
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -415,7 +416,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		) {
 			return prior.tag;
 		}
-		const tag = recordUnseenSnapshot(store, filePath);
+		const tag = recordSearchSnapshot(store, filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
 		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
@@ -871,7 +872,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								projected.matches.map(match => ({ ...match, path: notebookPath })),
 							);
 							const tag = baseDisplayMode.hashLines
-								? recordUnseenSnapshot(getEditStore(this.session), absolute, text)
+								? recordSearchSnapshot(getEditStore(this.session), absolute, text)
 								: null;
 							projectedNotebooks.set(notebookPath, { tag, path: absolute });
 						}
@@ -1179,8 +1180,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						editable.push({ relativePath: candidates[index], snapshotPath });
 					}
 					// Mint a whole-file content tag so any anchor validates while the
-					// file is unchanged; over-cap / unreadable files get no tag (and
-					// therefore plain, non-editable line output).
+					// file is unchanged; unreadable files and files the store does not
+					// keep get no tag (and therefore plain, non-editable line output).
 					const tags = await recordSnapshotTags(
 						getEditStore(this.session),
 						editable.map(entry => entry.snapshotPath),
@@ -1225,17 +1226,16 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								displayOut.push(`${gutterPad}│...`);
 							}
 							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
-							if (!isMatch && line.endsWith("...") && Buffer.byteLength(line) >= DEFAULT_MAX_COLUMN - 6) {
-								(cutLines ??= new Set()).add(lineNumber);
-							}
 							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
 							lastEmittedLine = lineNumber;
 						};
-						if (match.contextBefore) {
-							for (const ctx of match.contextBefore) {
-								pushLine(ctx.lineNumber, ctx.line, false);
-							}
-						}
+						// Native grep marks the context rows it cut (`max - 3` bytes and `...`); a whole row that ends
+						// in `...` carries no mark and counts.
+						const pushContext = (ctx: ContextLine) => {
+							if (ctx.truncated) (cutLines ??= new Set()).add(ctx.lineNumber);
+							pushLine(ctx.lineNumber, ctx.line, false);
+						};
+						for (const ctx of match.contextBefore ?? []) pushContext(ctx);
 						const rows = matchRows[index];
 						// A cut line shows a window around its first match; name where that match sits.
 						if (match.column !== undefined) rows[0] = `${rows[0]} [col ${match.column}]`;
@@ -1251,11 +1251,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							if (ranges && !isLineInRanges(lineNumber, ranges)) continue;
 							pushLine(lineNumber, rows[row], row === 0);
 						}
-						if (match.contextAfter) {
-							for (const ctx of match.contextAfter) {
-								pushLine(ctx.lineNumber, ctx.line, false);
-							}
-						}
+						for (const ctx of match.contextAfter ?? []) pushContext(ctx);
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
 					if (hashContext) hashContext.cutLines = cutLines;

@@ -18,7 +18,7 @@ use grep_searcher::{
 
 use super::{
 	ContextLine, Match,
-	render::{matched_text, trimmed, truncate_line},
+	render::{context_line, matched_text, trimmed},
 };
 
 /// How much of a buffer is checked for NUL up front (grep-searcher's buffer
@@ -282,10 +282,11 @@ impl Scanner {
 						return false;
 					}
 					if let Some(owner) = pending.owner {
-						let text = truncate_line(trimmed(&buf[pending.pos..e]), p.max_columns);
-						out[owner]
-							.after
-							.push(ContextLine { line: pending.line, text });
+						out[owner].after.push(context_line(
+							pending.line,
+							trimmed(&buf[pending.pos..e]),
+							p.max_columns,
+						));
 					}
 					pending.pos = e + 1;
 					pending.line += 1;
@@ -351,8 +352,11 @@ impl Scanner {
 					return Ok(res);
 				}
 				if skipped >= p.offset {
-					let text = truncate_line(trimmed(&buf[s..e]), p.max_columns);
-					context.push(ContextLine { line: cur_line - n + i as u64, text });
+					context.push(context_line(
+						cur_line - n + i as u64,
+						trimmed(&buf[s..e]),
+						p.max_columns,
+					));
 				}
 			}
 			if nul(bs, be) {
@@ -473,10 +477,11 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 		if !self.params.content {
 			return Ok(true);
 		}
-		let line = ContextLine {
-			line: ctx.line_number().unwrap_or(0),
-			text: truncate_line(trimmed(ctx.bytes()), self.params.max_columns),
-		};
+		let line = context_line(
+			ctx.line_number().unwrap_or(0),
+			trimmed(ctx.bytes()),
+			self.params.max_columns,
+		);
 		match ctx.kind() {
 			SinkContextKind::Before => self.before.push(line),
 			SinkContextKind::After => {

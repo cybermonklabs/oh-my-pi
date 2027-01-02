@@ -531,11 +531,17 @@ fn assert_seen_lines(
 	current: Option<&str>,
 	max_columns: usize,
 ) -> Result<(), EditError> {
-	let Some(snapshot) = store.by_content(canonical, text) else {
-		// No retained read (restart, store eviction): the tag still matches the
-		// file, but which rows were displayed whole is unknown. Lines within
-		// every display cap were shown whole wherever they were shown; a longer
-		// one may have been cut, and replacing it from a cut view drops its tail.
+	let snapshot = match current {
+		// A stale tag's text is the kept version recovery found by that tag.
+		Some(_) => store.by_content(canonical, text),
+		None => store.guard_snapshot(canonical, expected, text),
+	};
+	let Some(snapshot) = snapshot else {
+		// The store knows nothing of what was displayed (a restart, a file past
+		// the snapshot cap it never kept): the tag still matches the file, but
+		// which rows were displayed whole is unknown. Lines within every display
+		// cap were shown whole wherever they were shown; a longer one may have
+		// been cut, and replacing it from a cut view drops its tail.
 		let wide = possibly_cut_anchors(section, blocks, text, max_columns)?;
 		if wide.is_empty() {
 			return Ok(());
@@ -1857,6 +1863,252 @@ mod lifecycle {
 			.await
 			.unwrap();
 		assert_eq!(ctx.text("short.txt"), format!("head\nfirst\n{wide}\nLAST\n"));
+	}
+
+	/// Replaces line 20 of the 30-line `file` under `tag`; the error text, or
+	/// `None` when it applied.
+	async fn put_line_20(ctx: &Lifecycle, file: &str, tag: &str) -> Option<String> {
+		ctx.edit(&format!("[{file}#{tag}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.err()
+	}
+
+	/// A change the tag leaves out (trailing white space, as a formatter adds)
+	/// between the read and the edit keeps the read's seen lines: an anchor it
+	/// never displayed is refused, a displayed one applies, and the version the
+	/// edit writes keeps the restriction.
+	#[tokio::test]
+	async fn trailing_space_change_keeps_the_seen_lines() {
+		let file = "spaced.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let tag = ctx.read(file, &(1..=5).collect::<Vec<_>>());
+		let spaced = ctx
+			.text(file)
+			.replace("let v0010 = 10;", "let v0010 = 10;  ");
+		ctx.write_text(file, &spaced);
+		assert_eq!(crate::store::file_hash(&spaced), tag);
+		let err = put_line_20(&ctx, file, &tag)
+			.await
+			.expect("line 20 was never displayed");
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), spaced);
+
+		ctx.edit(&format!("[{file}#{tag}]\nPUT 3.=3:\n+let v0003 = 33;\n"))
+			.await
+			.unwrap();
+		let edited = spaced.replace("let v0003 = 3;", "let v0003 = 33;");
+		assert_eq!(ctx.text(file), edited);
+		// The reply to line 20 displayed lines 18-22; line 28 stays unseen.
+		let tag = ctx.head_tag(file);
+		let err = ctx
+			.edit(&format!("[{file}#{tag}]\nPUT 28.=28:\n+let v0028 = 29;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), edited);
+	}
+
+	/// A version the store evicted keeps what it displayed: an edit of that
+	/// text, or of it with changed trailing white space, under its tag is
+	/// checked against those lines.
+	#[tokio::test]
+	async fn evicted_version_keeps_its_seen_lines() {
+		for spaced in [false, true] {
+			let file = "evicted.ts";
+			let mut ctx = Lifecycle::new(file, 30);
+			ctx.store = EditStore::with_limits(1, 4, crate::store::DEFAULT_MAX_TOTAL_BYTES);
+			let tag = ctx.read(file, &(1..=5).collect::<Vec<_>>());
+			ctx.write_text("other.ts", "let other = 1;\n");
+			ctx.read("other.ts", &[1]);
+			assert!(
+				ctx.store
+					.head(&Location::Disk(ctx.canonical(file)))
+					.is_none()
+			);
+			let text = ctx.text(file);
+			let text = if spaced {
+				text.replace("let v0010 = 10;", "let v0010 = 10;\t")
+			} else {
+				text
+			};
+			ctx.write_text(file, &text);
+			let err = put_line_20(&ctx, file, &tag)
+				.await
+				.expect("line 20 was never displayed");
+			assert!(err.contains("never displayed"), "spaced {spaced}: {err}");
+			assert_eq!(ctx.text(file), text);
+			ctx.edit(&format!("[{file}#{tag}]\nPUT 3.=3:\n+let v0003 = 33;\n"))
+				.await
+				.unwrap();
+			assert_eq!(ctx.text(file), text.replace("let v0003 = 3;", "let v0003 = 33;"));
+		}
+	}
+
+	/// A version its path's history dropped keeps what it displayed, also after
+	/// the whole history is evicted: an edit of that text under its tag is
+	/// checked against those lines. The version that replaced it shifts every
+	/// line, so none carries.
+	#[tokio::test]
+	async fn dropped_version_keeps_its_seen_lines() {
+		let file = "dropped.ts";
+		let mut ctx = Lifecycle::new(file, 30);
+		ctx.store = EditStore::with_limits(1, 1, crate::store::DEFAULT_MAX_TOTAL_BYTES);
+		let original = ctx.text(file);
+		let tag = ctx.read(file, &(1..=5).collect::<Vec<_>>());
+		ctx.write_text(file, &format!("// head\n{original}"));
+		ctx.read(file, &[1]);
+		ctx.write_text("other.ts", "let other = 1;\n");
+		ctx.read("other.ts", &[1]);
+		assert!(
+			ctx.store
+				.head(&Location::Disk(ctx.canonical(file)))
+				.is_none()
+		);
+		ctx.write_text(file, &original);
+		let err = put_line_20(&ctx, file, &tag)
+			.await
+			.expect("line 20 was never displayed");
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), original);
+		ctx.edit(&format!("[{file}#{tag}]\nPUT 3.=3:\n+let v0003 = 33;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text(file), original.replace("let v0003 = 3;", "let v0003 = 33;"));
+	}
+
+	/// A tag's 16 bits name many texts. When the live file has the tag of a
+	/// kept version but other text, the lines that version displayed carry only
+	/// where the two texts agree: an anchor on a line that differs gets the
+	/// reply that displays the rows, and the resend applies.
+	#[tokio::test]
+	async fn other_text_under_an_issued_tag_counts_its_changed_lines_unseen() {
+		let file = "collide.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let tag = ctx.read(file, &all_seen(30));
+		let other = (31..2_000_000)
+			.map(|n| original.replace("let v0030 = 30;", &format!("let v0030 = {n};")))
+			.find(|text| crate::store::file_hash(text) == tag)
+			.expect("a text with the same tag");
+		ctx.write_text(file, &other);
+		let put_30 = format!("[{file}#{tag}]\nPUT 30.=30:\n+let v0030 = 0;\n");
+		let err = ctx
+			.edit(&put_30)
+			.await
+			.expect_err("line 30 of this text was never displayed");
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), other);
+		ctx.edit(&put_30).await.unwrap();
+		let edited = original.replace("let v0030 = 30;", "let v0030 = 0;");
+		assert_eq!(ctx.text(file), edited);
+	}
+
+	/// A live text whose own bytes pass the store's budget is evicted as the
+	/// guard records it. The lines the refusal's reply displays are kept with
+	/// what the read displayed, so the edit sent again applies.
+	#[tokio::test]
+	async fn reply_to_a_text_the_store_cannot_hold_lets_the_resend_apply() {
+		let file = "wide.ts";
+		let mut ctx = Lifecycle::new(file, 30);
+		ctx.store = EditStore::with_limits(8, 4, 4_096);
+		let tag = ctx.read(file, &(1..=5).collect::<Vec<_>>());
+		let wide = ctx
+			.text(file)
+			.replace("let v0010 = 10;", &format!("let v0010 = 10;{}", " ".repeat(5_000)));
+		ctx.write_text(file, &wide);
+		assert_eq!(crate::store::file_hash(&wide), tag);
+		let err = put_line_20(&ctx, file, &tag)
+			.await
+			.expect("line 20 was never displayed");
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), wide);
+		assert_eq!(put_line_20(&ctx, file, &tag).await, None);
+		assert_eq!(ctx.text(file), wide.replace("let v0020 = 20;", "let v0020 = 21;"));
+	}
+
+	/// Versions that differ from the live text only in trailing white space
+	/// each displayed some of its lines: the guard counts every one of those
+	/// lines, and the version the edit writes keeps the restriction.
+	#[tokio::test]
+	async fn equivalent_versions_join_their_seen_lines() {
+		let file = "joined.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let tag = ctx.read(file, &[1]);
+		ctx.write_text(file, &original.replace("let v0001 = 1;", "let v0001 = 1; "));
+		ctx.read(file, &[2]);
+		let spaced = original.replace("let v0001 = 1;", "let v0001 = 1;  ");
+		ctx.write_text(file, &spaced);
+		assert_eq!(crate::store::file_hash(&spaced), tag);
+		ctx.edit(&format!(
+			"[{file}#{tag}]\nPUT 1.=1:\n+let v0001 = 11;\nPUT 2.=2:\n+let v0002 = 22;\n"
+		))
+		.await
+		.unwrap();
+		let edited = spaced
+			.replace("let v0001 = 1;  ", "let v0001 = 11;")
+			.replace("let v0002 = 2;", "let v0002 = 22;");
+		assert_eq!(ctx.text(file), edited);
+		let tag = ctx.head_tag(file);
+		let err = ctx
+			.edit(&format!("[{file}#{tag}]\nPUT 28.=28:\n+let v0028 = 29;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), edited);
+	}
+
+	/// A version without read provenance (as `ast_edit` records its result)
+	/// that differs from the live text only in trailing white space adds no
+	/// line: a line a search left unseen stays unseen, and the resend applies.
+	#[tokio::test]
+	async fn version_without_provenance_keeps_unseen_lines_unseen() {
+		let file = "unproven.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let tag = ctx
+			.store
+			.record(&Location::Disk(ctx.canonical(file)), &original, None);
+		ctx.write_text(file, &original.replace("let v0001 = 1;", "let v0001 = 1; "));
+		// A search that showed line 1 only in part records no full line of it.
+		assert_eq!(ctx.read(file, &[0]), tag);
+		let spaced = original.replace("let v0001 = 1;", "let v0001 = 1;  ");
+		ctx.write_text(file, &spaced);
+		let put_1 = format!("[{file}#{tag}]\nPUT 1.=1:\n+let v0001 = 11;\n");
+		let err = ctx
+			.edit(&put_1)
+			.await
+			.expect_err("line 1 was never displayed whole");
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), spaced);
+		ctx.edit(&put_1).await.unwrap();
+		assert_eq!(ctx.text(file), spaced.replace("let v0001 = 1;  ", "let v0001 = 11;"));
+	}
+
+	/// The live file is exactly a kept version, and another version that
+	/// differs from it only in trailing white space displayed other lines:
+	/// both sets count, and the version the edit writes keeps the restriction.
+	#[tokio::test]
+	async fn exact_version_joins_the_lines_of_its_equivalents() {
+		let file = "exact.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let tag = ctx.read(file, &[1]);
+		let spaced = original.replace("let v0001 = 1;", "let v0001 = 1; ");
+		ctx.write_text(file, &spaced);
+		assert_eq!(ctx.read(file, &[2]), tag);
+		ctx.edit(&format!("[{file}#{tag}]\nPUT 1.=1:\n+let v0001 = 11;\n"))
+			.await
+			.unwrap();
+		let edited = spaced.replace("let v0001 = 1; ", "let v0001 = 11;");
+		assert_eq!(ctx.text(file), edited);
+		let tag = ctx.head_tag(file);
+		let err = ctx
+			.edit(&format!("[{file}#{tag}]\nPUT 28.=28:\n+let v0028 = 29;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text(file), edited);
 	}
 
 	/// A stale tag still names what its read displayed. After another edit
