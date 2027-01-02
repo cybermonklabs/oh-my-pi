@@ -393,6 +393,49 @@ fn a_native_child_pumped_from_a_refused_pipe_reads_from_the_next_line() {
 	);
 }
 
+/// The interactive prompt reports a line past the limit and ends with
+/// status 1, as a failed read of the terminal does, in both dialects. Before
+/// the repair the limit reached the prompt as an ordinary end of input, and
+/// the shell exited 0 in silence. The control, a short line, still runs and
+/// exits 0.
+#[test]
+fn the_prompt_reports_a_line_past_the_limit() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let small = input(dir.path(), "small", b"echo SHORT", 0, b"\n");
+	let big = input(dir.path(), "big", b"", PAST_LIMIT, b"\necho TAIL\n");
+	for (zsh, args) in [(false, ["--norc", "-i", "-s"]), (true, ["-f", "-i", "-s"])] {
+		let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+		let shell = if zsh { "zsh" } else { "bash" };
+		let ok = run(zsh, &args, &small, Feed::File);
+		assert!(
+			ok.stdout.contains("SHORT") && ok.code == Some(0),
+			"{shell}: the short line did not run, so the row proves nothing: code {:?} stdout {:?} \
+			 stderr {:?}",
+			ok.code,
+			ok.stdout,
+			ok.stderr
+		);
+		let ran = run(zsh, &args, &big, Feed::File);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{shell}: the prompt said nothing about the limit: code {:?} stderr {:?}",
+			ran.code,
+			ran.stderr
+		);
+		assert_eq!(
+			ran.code,
+			Some(1),
+			"{shell}: status after the refused line; stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			!ran.stdout.contains("TAIL"),
+			"{shell}: the refused tail ran: stdout {:?}",
+			ran.stdout
+		);
+	}
+}
+
 /// A FRESH open of a live named pipe after a refusal starts at the next
 /// line: the drain read the rest of the refused line out of the pipe's one
 /// queue before the refusal, so what the new descriptor reads is the line
