@@ -273,6 +273,12 @@ pub struct Parser<'s> {
 	/// The error being raised is one bash recovers from by dropping the
 	/// rest of the input line.
 	discard_line:   bool,
+	/// Text no parser read before bash expands it (a here-document body, a
+	/// prompt: [`TextMode::HereDoc`]): it gives a `$( )` the text as
+	/// written (`xparse_dolparen`), not the text its parser printed for it.
+	/// Arithmetic text keeps the printed text bash put in it as it parsed
+	/// the command.
+	raw_comsub:     bool,
 }
 
 /// Where the next top-level command starts, alias text included.
@@ -329,6 +335,7 @@ pub(crate) fn parse_text_at(
 	let mut p = Parser::new(src, feat, NO_ALIASES);
 	p.base = base;
 	p.virt = 0;
+	p.raw_comsub = mode == TextMode::HereDoc;
 	let word = p.text_word(mode)?;
 	debug_assert_eq!(p.t.scratch_len(), 0, "a builder left children on the scratch stack");
 	p.fill_docs(0);
@@ -384,6 +391,7 @@ impl<'s> Parser<'s> {
 			cond_eof: false,
 			virt_comment: false,
 			discard_line: false,
+			raw_comsub: false,
 			zsh: feat
 				.contains(Features::ZSH)
 				.then(|| Box::new(crate::bash::syntax::zsh::ZshParser::new(src, feat, aliases))),

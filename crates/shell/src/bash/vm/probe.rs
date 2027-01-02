@@ -908,25 +908,14 @@ pub fn candidates(
 		name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
 	});
 	let suffixes = if has_extension { &[] } else { extensions };
-	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
-		if name.is_empty() && (dir.is_empty() || dir == b".") {
-			out.push(BString::default());
-			continue;
-		}
-		let mut base = if dir.is_empty() {
-			BString::from(cwd)
-		} else {
-			absolute_on(cwd, dir, platform)
-		};
-		if !(base.ends_with(b"/") || windows && base.ends_with(b"\\")) {
-			base.push(b'/');
-		}
-		base.extend_from_slice(name);
 		// The bare name first, then its PATHEXT spellings.
 		let at = out.len();
-		out.push(base);
+		out.push(candidate(dir, name, cwd, platform));
+		if out[at].is_empty() {
+			continue;
+		}
 		for ext in suffixes {
 			let base = &out[at];
 			let mut p = BString::from(Vec::with_capacity(base.len() + ext.len()));
@@ -936,6 +925,25 @@ pub fn candidates(
 		}
 	}
 	out
+}
+
+/// `dir/name` for the `$PATH` entry `dir` ([`candidates`]): an empty entry
+/// is the current directory; empty for an empty name there.
+pub fn candidate(dir: &[u8], name: &[u8], cwd: &[u8], platform: Platform) -> BString {
+	if name.is_empty() && (dir.is_empty() || dir == b".") {
+		return BString::default();
+	}
+	let windows = platform == Platform::Windows;
+	let mut base = if dir.is_empty() {
+		BString::from(cwd)
+	} else {
+		absolute_on(cwd, dir, platform)
+	};
+	if !(base.ends_with(b"/") || windows && base.ends_with(b"\\")) {
+		base.push(b'/');
+	}
+	base.extend_from_slice(name);
+	base
 }
 
 /// The shell's `PATHEXT` suffixes, normalized as the exec check reads them

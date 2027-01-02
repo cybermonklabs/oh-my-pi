@@ -153,6 +153,13 @@ pub struct ShellInit {
 	pub mode:        ModeId,
 	/// `$0`; also the prefix of diagnostics.
 	pub argv0:       BString,
+	/// `argv[0]` when `$0` is another (a script, or a name after `-c
+	/// command`): what `BASH` is made from. `None`: [`Self::argv0`].
+	pub invoked_as:  Option<BString>,
+	/// bash's `shell_name` when it is not `$0`: a script's shell keeps its
+	/// `argv[0]` (a name after `-c command` is both). What the prompt's
+	/// `\s` and an interactive shell's messages show.
+	pub shell_name:  Option<BString>,
 	/// Positional parameters.
 	pub args:        Vec<BString>,
 	/// Imported environment (names that are not identifiers are skipped;
@@ -227,6 +234,8 @@ impl Default for ShellInit {
 		Self {
 			mode:        ModeId::Bash,
 			argv0:       BString::from("bash"),
+			invoked_as:  None,
+			shell_name:  None,
 			args:        Vec::new(),
 			env:         Vec::new(),
 			cwd:         BString::from("/"),
@@ -1938,15 +1947,84 @@ impl Kernel {
 				utf8,
 			});
 		}
-		static COMMAND: Origin = Origin::Command;
-		let origin = vp
-			.runs
-			.front()
-			.and_then(|r| r.chain.links.first())
-			.map_or(&COMMAND, |l| &l.origin);
+		// bash's `parser_error`: `NAME: INPUT: line N:`, where INPUT is
+		// `yy_input_name`, the text the innermost `parse_and_execute` reads
+		// (a `.` file, a trap action's tag, a `$( )`'s text) or else the
+		// shell's own input (`-c`, the script's or standard input's `$0`). A
+		// shell that is not interactive leaves INPUT out when it is NAME; an
+		// interactive one prints both, and only `NAME: msg` at the prompt
+		// ([`DiagSite`]).
+		let innermost = vp
+			.frames
+			.iter()
+			.enumerate()
+			.rev()
+			.find_map(|(i, f)| match f.kind {
+				FrameKind::Script { what, .. } => Some((i, what)),
+				_ => None,
+			});
+		let (interactive, prompt) = self.interactivity(cx.store, vp);
+		let shell_name = self.diag_name(cx.store, vp);
+		let input = match innermost {
+			Some((_, ScriptKind::Source)) => callstack::source_file(vp).cloned().unwrap_or_default(),
+			Some((_, ScriptKind::Trap { key, .. })) => BString::from(trap_input_name(key)),
+			Some((i, ScriptKind::Eval)) if exec::comsub_text(vp, i) => {
+				BString::from("command substitution")
+			},
+			_ => callstack::own_input_name(self, cx.store, vp).unwrap_or_default(),
+		};
+		let input = if !interactive && input == shell_name {
+			BString::default()
+		} else {
+			input
+		};
 		let utf8 = locale::is_utf8(self, cx.store, vp);
-		// An in-engine nested shell names itself (its `$0`).
-		let shell_name = match vp
+		render(diag, DiagSite {
+			shell_name: &shell_name,
+			input: &input,
+			line,
+			utf8,
+			interactive,
+			prompt,
+		})
+	}
+
+	/// bash's `interactive_shell` and `interactive` for `vp`: whether it is
+	/// an interactive shell, and whether it reads its commands at the prompt
+	/// now, not from a `.` file or a trap action (`SEVAL_NONINT`) nor in a
+	/// subshell (which turns `interactive` off).
+	pub fn interactivity(&self, store: &mut dyn StateStore, vp: &Vproc) -> (bool, bool) {
+		let shell = matches!(
+			state::record(store, vp, Key::Misc(MiscKey::Interactive)),
+			Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
+		);
+		let prompt = shell
+			&& !nested::in_subshell(store, vp)
+			&& !vp.frames.iter().any(|f| {
+				matches!(f.kind, FrameKind::Script {
+					what: ScriptKind::Source | ScriptKind::Trap { .. },
+					..
+				})
+			});
+		(shell, prompt)
+	}
+
+	/// The name `vp`'s bash-dialect messages start with: bash's
+	/// `get_name_for_error` ([`callstack::error_name`]); an interactive
+	/// shell shows the last part of the name it started under
+	/// ([`Self::own_name`]).
+	pub fn diag_name(&self, store: &mut dyn StateStore, vp: &Vproc) -> BString {
+		if let Ok(Some(name)) = callstack::error_name(self, store, vp) {
+			return name;
+		}
+		BString::from(callstack::base_pathname(&self.own_name(vp)))
+	}
+
+	/// The name `vp`'s shell started under (bash's `shell_name` before any
+	/// `BASH_ARGV0` assignment): an in-engine nested shell's own, else the
+	/// shell's `$0` as it started; `bash` for an empty name or `-`.
+	pub fn own_name(&self, vp: &Vproc) -> BString {
+		let name = match vp
 			.image
 			.as_ref()
 			.and_then(|image| image.get(Key::Misc(MiscKey::Argv0)))
@@ -1954,7 +2032,7 @@ impl Kernel {
 			Some(Record::Misc(name)) => name.as_slice(),
 			_ => self.argv0.as_slice(),
 		};
-		render(diag, DiagSite { shell_name, origin, line, utf8 })
+		callstack::startup_name(name)
 	}
 
 	/// The `Diag` event of a diagnostic `vp` prints, `tail` after its text
@@ -2084,6 +2162,23 @@ impl Kernel {
 	}
 }
 
+/// The tag bash parses trap `key`'s action under (`parse_and_execute`'s
+/// input name, which its syntax errors print): `interrupt trap` for `INT`
+/// (`run_interrupt_trap`), `trap` for another signal's
+/// (`run_pending_traps`), else `exit trap`, `debug trap`, `error trap` or
+/// `return trap` (`run_exit_trap`, `_run_trap_internal`).
+const fn trap_input_name(key: crate::bash::store::TrapKey) -> &'static [u8] {
+	use crate::bash::store::TrapKey;
+	match key {
+		TrapKey::Signal(Signal::Int) => b"interrupt trap",
+		TrapKey::Signal(_) => b"trap",
+		TrapKey::Exit => b"exit trap",
+		TrapKey::Debug => b"debug trap",
+		TrapKey::Err => b"error trap",
+		TrapKey::Return => b"return trap",
+	}
+}
+
 /// zsh's `lineno` for a diagnostic of the code the line editor runs for a
 /// widget ([`ScriptKind::Hook`] frames on top of the stack, inside a
 /// widget): zsh calls the widget's function directly, so before the
@@ -2166,11 +2261,17 @@ fn startup_vars(k: &mut Kernel, cx: &mut Cx<'_>, init: &ShellInit) -> Result<(),
 	let values = if init.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		zsh_startup_values(cx, k.engine.config().platform)
 	} else {
-		startup_values(cx, &init.argv0, ppid, k.engine.config().platform, StartupVars {
-			lookup_shell: need_shell && !deferred_shell,
-			interactive:  init.interactive,
-			login_home:   init.login_home,
-		})
+		startup_values(
+			cx,
+			init.invoked_as.as_ref().unwrap_or(&init.argv0),
+			ppid,
+			k.engine.config().platform,
+			StartupVars {
+				lookup_shell: need_shell && !deferred_shell,
+				interactive:  init.interactive,
+				login_home:   init.login_home,
+			},
+		)
 	};
 	// zsh started as sh or ksh has no `MANPATH` and no prompt aliases
 	// (`special_params_sh`).
@@ -2630,6 +2731,11 @@ impl Shell {
 		state::init_option_vars(&mut k.root, cx.store)?;
 		k.root
 			.set_misc(cx.store, MiscKey::Argv0, init.argv0.clone());
+		// bash's `shell_name` when it is not `$0` ([`callstack::shell_name`]).
+		if !zsh && let Some(name) = &init.shell_name {
+			k.root
+				.set_misc(cx.store, MiscKey::ShellName, callstack::startup_name(name));
+		}
 		k.root
 			.set_misc(cx.store, MiscKey::ShellPid, shell_pid.to_string());
 		k.root.set_misc(cx.store, MiscKey::Cwd, cwd.clone());
@@ -4991,9 +5097,24 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	src.push(b' ');
 	src.extend_from_slice(value);
 	// bash `SEVAL_FUNCDEF`: the text must define exactly the function named.
-	// Exported functions are bash text, whatever the shell's mode.
-	let func = ir::function_from_source(&src, ModeId::Bash, crate::bash::syntax::Features::NONE)
-		.filter(|f| f.name.as_slice() == name)?;
+	// Exported functions are bash text, whatever the shell's mode. bash
+	// reads them before `line_number` starts counting: the text's first
+	// line is line 0 (`declare -F`, `$LINENO`, messages).
+	let read = |src: &[u8]| {
+		ir::function_from_source_numbered(src, ModeId::Bash, crate::bash::syntax::Features::NONE, 0)
+			.filter(|f| f.name.as_slice() == name)
+	};
+	let func = read(&src)?;
+	// Its lines are numbered as in the text bash's `export -f` gives it
+	// (`() {  body\n}`), read from line 0, whatever the lines of the value.
+	let func = match ir::export_text(&ir::FuncText::of(&func)) {
+		Some(text) if text.as_slice() != value => {
+			src.truncate(name.len() + 1);
+			src.extend_from_slice(&text);
+			read(&src).unwrap_or(func)
+		},
+		_ => func,
+	};
 	let source = ir::FuncText::of(&func);
 	let unit = k.engine.intern(Arc::unwrap_or_clone(func.body));
 	Some(Record::Func {
@@ -5959,6 +6080,8 @@ impl Vproc {
 		vp.command_name = self.command_name;
 		vp.trap_saved = self.trap_saved;
 		vp.set_rlimits(self.rlimits().to_vec());
+		// bash's parser state is process state: a fork parses on from it.
+		vp.set_bstart(self.bstart());
 		vp.lineage.clone_from(&self.lineage);
 		vp.source_snapshot.clone_from(&self.source_snapshot);
 		jobctl::inherit(k, vp.vpid, self.vpid);
@@ -6027,6 +6150,20 @@ impl Vproc {
 		// the substitution's jump target, and one whose outermost level is
 		// an EXIT trap action keeps that trap's ([`exec::fork_level`]).
 		frame.flags.set_parse_level(exec::fork_level(store, self));
+		// A child running its parent's code keeps the `$0` that code was
+		// parsed with, for the functions it defines
+		// ([`MiscKey::ParsedArgv0`]); one parsing its own text does not.
+		if !matches!(frame.kind, FrameKind::Script { .. })
+			&& let Some(parsed) = callstack::script_argv0(self)
+			&& (parsed.is_some()
+				|| vp
+					.image
+					.as_ref()
+					.is_some_and(|image| image.get(Key::Misc(MiscKey::ParsedArgv0)).is_some()))
+		{
+			let rec = parsed.map(|name| Record::Misc(name.clone()));
+			state::store_record(&mut k.root, store, &mut vp, KeyBuf::Misc(MiscKey::ParsedArgv0), rec);
+		}
 		// Room for exactly this frame: a `Frame` is ~300 bytes and a first
 		// push reserves four (idle vproc ≤ 2,048 B back to back); calls grow it.
 		vp.frames.reserve_exact(1);

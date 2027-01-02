@@ -349,6 +349,7 @@ impl Parser<'_> {
 
 	fn comsub_body(&mut self, close: u8, value: bool) -> PResult<(Id<shape::List>, Vec<u8>)> {
 		debug_assert!(self.la.is_none(), "a command substitution starts inside a word");
+		let raw_lo = self.src_pos();
 		let mut lx = LexState::new();
 		lx.extglob = self.feat.contains(Features::EXTGLOB);
 		lx.eof_token = close;
@@ -388,6 +389,15 @@ impl Parser<'_> {
 		self.pending = saved_pending;
 		self.expand_aliases = saved_expand;
 
+		// Text bash expands at run time keeps a `$( )` as it is written.
+		if close == b')'
+			&& self.raw_comsub
+			&& let Some(raw) = self
+				.src
+				.get(raw_lo..t.lo.saturating_sub(self.base) as usize)
+		{
+			return Ok((list, raw.to_vec()));
+		}
 		let tcmd = crate::bash::syntax::print::comsub_text(List::of(&self.t, list));
 		let mut text = Vec::with_capacity(tcmd.len() + 4);
 		if close == b')' {
