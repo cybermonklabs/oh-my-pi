@@ -3266,7 +3266,7 @@ export class SessionManager {
 						parked: true,
 						adopted: false,
 						claimLost: false,
-						prior: this.#openMoveWindow(),
+						prior: undefined,
 					}
 				: undefined;
 		this.#moveWindow = window;
