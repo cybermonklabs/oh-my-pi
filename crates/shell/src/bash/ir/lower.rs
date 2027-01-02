@@ -999,7 +999,7 @@ impl Lower {
 				if zsh {
 					let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
 					let mut exits = Vec::new();
-					zsh_exits_pipeline(p, super::ExitFrom::Fork, &mut exits);
+					let _ = p;
 					add_exits(&mut self.unit.exits, exits);
 				}
 				self.async_job = true;
@@ -1100,7 +1100,7 @@ impl Lower {
 				// `last1 == 2 && input`).
 				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 					let from = if i < last {
-						super::ExitFrom::Fork
+						super::ExitFrom::Last
 					} else {
 						super::ExitFrom::Last
 					};
