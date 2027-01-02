@@ -251,6 +251,10 @@ pub struct Parser<'s> {
 	compound:       Vec<(lex::T, u32)>,
 	warnings:       Vec<ParseWarning>,
 	alias_uses:     Vec<AliasUse>,
+	/// Where the first alias word read from the source since `top_list`
+	/// began (or passed a newline) starts: a command that starts with an
+	/// alias starts there, not after the word.
+	alias_lo:       Option<u32>,
 	expand_aliases: bool,
 	failed:         bool,
 	/// Text of the last token read inside `[[ … ]]`, for messages.
@@ -374,6 +378,7 @@ impl<'s> Parser<'s> {
 			compound: Vec::new(),
 			warnings: Vec::new(),
 			alias_uses: Vec::new(),
+			alias_lo: None,
 			expand_aliases: true,
 			failed: false,
 			last_cond_text: None,
