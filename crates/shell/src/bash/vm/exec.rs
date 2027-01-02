@@ -3867,7 +3867,7 @@ pub fn start_sub(
 	// What the shell queued writes before the child does: bash writes it
 	// before it forks, as the here-documents its parse of the text echoes
 	// again under `set -v` ([`super::verbose::reread`]).
-	if form == ComsubForm::Fork && !vp.out.is_empty() {
+	if form == ComsubForm::Fork && !vp.out.is_empty() && !true {
 		let _ = flush_out(k, vp);
 	}
 	let first = unit
