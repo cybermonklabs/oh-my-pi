@@ -29,7 +29,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FileLock, Process, type SpawnRawOptions, spawnBreakaway, spawnBreakawayProcess } from "@oh-my-pi/pi-natives";
+import { FileLock, Process, type SpawnRawOptions, spawnBreakawayProcess } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon, setDaemonSpawnerForTests } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
@@ -217,21 +217,21 @@ export class IsolatedDaemon {
 	 * fixture, none starts for a dir whose teardown has begun, and any other starts as the client starts it. It stays
 	 * installed: a client's launch can reach it after a teardown it raced.
 	 */
-	static #spawn(options: SpawnRawOptions): number {
+	static #spawn(options: SpawnRawOptions): Process {
 		const dir = options.env[DAEMON_DIR_ENV] ?? "";
 		if (IsolatedDaemon.#closing.has(dir)) {
 			throw new Error(`No omp daemon starts in ${dir}: its IsolatedDaemon is being or was disposed of`);
 		}
 		const fixture = IsolatedDaemon.#live.get(dir);
-		return fixture ? fixture.#launch(options) : spawnBreakaway(options);
+		return fixture ? fixture.#launch(options) : spawnBreakawayProcess(options);
 	}
 
-	#launch(options: SpawnRawOptions): number {
+	#launch(options: SpawnRawOptions): Process {
 		// The double fork leaves the daemon outside this process's tree, as the client starts it. The process comes
 		// back pinned before anything could reap it, so the reference names this daemon even if it exited at once.
 		const pinned = spawnBreakawayProcess(options);
 		this.#launched.push(pinned);
-		return pinned.pid;
+		return pinned;
 	}
 
 	[Symbol.asyncDispose](): Promise<void> {

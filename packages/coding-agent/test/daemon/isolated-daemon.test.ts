@@ -434,7 +434,7 @@ describe.skipIf(process.platform === "win32")("IsolatedDaemon", () => {
 					args: [],
 					env: { PATH: process.env.PATH ?? "/usr/bin:/bin", [DAEMON_DIR_ENV]: harness.dir },
 					cwd: harness.dir,
-				}),
+				}).pid,
 			);
 		}
 		const realKill = Process.prototype.killTree;

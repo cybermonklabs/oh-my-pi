@@ -14,11 +14,19 @@
  *
  * The promise is about the caller's environment. A Bun child that a test starts also loads the `.env` files of its
  * directory itself, which no setting of this process can stop.
+ *
+ * Then it points `OMP_DAEMON_DIR` at a temp dir of the process's own, and stops what starts there once the process's
+ * tests have run (test/preload-daemon.ts), so no test reaches or leaves the shared per-user daemon. The value reaches
+ * the bash tool's shell, a `node:child_process` child and a child given an `env` built from `process.env`. A child
+ * that Bun starts without an `env` gets the environment the process started with instead, which lacks it. A `bun test`
+ * that a test starts with this environment gets a dir of its own: its preload drops the inherited one, which a mark
+ * beside it shows is a parent test run's, before it checks for a caller's variables.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isClearedTestVariable } from "../../../scripts/test-env";
 import { isTestWorker, restartArgs } from "./preload-args";
+import { forgetInheritedDaemonDir, isolateDaemonDir } from "./preload-daemon";
 
 /** Set on the run this preload starts again: its pid, which `process.execve` keeps. */
 const RESTARTED = "OMP_TEST_PRELOAD_RESTARTED";
@@ -59,6 +67,7 @@ function refuse(message: string): never {
 const isRestart = process.env[RESTARTED] === String(process.pid);
 delete process.env[RESTARTED];
 delete Bun.env[RESTARTED];
+forgetInheritedDaemonDir();
 const cleared = Object.keys(process.env).filter(isClearedTestVariable);
 
 if (cleared.length > 0 && !isRestart && process.platform === "linux") {
@@ -85,3 +94,5 @@ for (const env of [process.env, Bun.env]) {
 		if (isClearedTestVariable(name)) delete env[name];
 	}
 }
+
+isolateDaemonDir();
