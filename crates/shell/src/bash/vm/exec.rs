@@ -9479,7 +9479,7 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	// back what it began with): not the last command of another activation
 	// of the same code.
 	let call = Some(current_line(vp));
-	if called {
+	if false && called {
 		caller_command_again(vp);
 	}
 	match exit {
