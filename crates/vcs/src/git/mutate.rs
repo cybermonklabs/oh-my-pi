@@ -5077,149 +5077,6 @@ mod tests {
 		fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 	}
 
-	/// Gives the owner write permission on every directory below its roots
-	/// when it drops, so that the temp dirs dropped after it can remove the
-	/// read-only directories a test made in them, also when the test fails
-	/// midway: `TempDir` leaves what it cannot remove in place, silently.
-	#[cfg(unix)]
-	struct Writable(Vec<PathBuf>);
-
-	#[cfg(unix)]
-	impl Drop for Writable {
-		fn drop(&mut self) {
-			use std::os::unix::fs::PermissionsExt;
-			fn walk(dir: &Path) {
-				let Ok(meta) = fs::symlink_metadata(dir) else {
-					return;
-				};
-				if !meta.is_dir() {
-					return;
-				}
-				let mode = meta.permissions().mode() | 0o700;
-				let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
-				for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-					walk(&entry.path());
-				}
-			}
-			for root in &self.0 {
-				walk(root);
-			}
-		}
-	}
-
-	/// The tree a privileged caller made around a mount for one of the two
-	/// mount tests below, at a path other runs of the test may be given too.
-	/// A run opens the tree once and holds an exclusive lock (`flock`) on that
-	/// open directory while it lasts, so runs that take the lock take turns.
-	/// It needs the tree to hold nothing but the mount, and the paths it
-	/// makes not to exist yet; where it refuses, it removes nothing. Once it
-	/// took the tree, [`Self::clear`] removes those paths through the
-	/// directories the run opened ([`Self::at`]), and the mark the add sets on
-	/// the tree through the tree's descriptor; the drop does too, so the next
-	/// run finds the tree as this one did, also when the test fails midway.
-	/// It relies on the caller: no other process writes those paths while the
-	/// run holds the tree, as the removal goes by name.
-	#[cfg(target_os = "linux")]
-	struct ProvidedTree {
-		/// The directories the paths in `made` are in, each opened once, the
-		/// tree first: its lock is the run's.
-		dirs:  Vec<(PathBuf, fs::File)>,
-		made:  Vec<PathBuf>,
-		/// Set once the run took the tree: a refusal removes nothing.
-		armed: bool,
-	}
-
-	#[cfg(target_os = "linux")]
-	impl ProvidedTree {
-		/// Takes `tree`, the directory `mount` is in, once no other run holds
-		/// it; `made` are the paths this run makes.
-		fn take(tree: &Path, mount: &Path, made: Vec<PathBuf>) -> Self {
-			let lock = fs::File::open(tree).unwrap();
-			lock
-				.lock()
-				.unwrap_or_else(|err| panic!("locking {}: {err}", tree.display()));
-			let mut dirs = vec![(tree.to_owned(), lock)];
-			for path in &made {
-				let parent = path.parent().unwrap();
-				if !dirs.iter().any(|(dir, _)| dir == parent) {
-					dirs.push((parent.to_owned(), fs::File::open(parent).unwrap()));
-				}
-			}
-			let mut provided = Self { dirs, made, armed: false };
-			let replaced = || format!("{} was made again while this run held it", tree.display());
-			assert!(provided.same_paths(), "{}", replaced());
-			let mut found: Vec<PathBuf> = fs::read_dir(tree)
-				.unwrap()
-				.map(|entry| entry.unwrap().path())
-				.filter(|path| path != mount)
-				.collect();
-			for path in &provided.made {
-				if !found.contains(path) && fs::symlink_metadata(provided.at(path)).is_ok() {
-					found.push(path.clone());
-				}
-			}
-			assert!(provided.same_paths(), "{}", replaced());
-			assert!(
-				found.is_empty(),
-				"{} holds {found:?} beside {}: another run's, or what a run that was killed left; \
-				 this run removed nothing",
-				tree.display(),
-				mount.display()
-			);
-			provided.armed = true;
-			provided
-		}
-
-		/// Whether each path in `dirs` still names the directory opened there.
-		fn same_paths(&self) -> bool {
-			use std::os::unix::fs::MetadataExt;
-			self
-				.dirs
-				.iter()
-				.all(|(path, dir)| match (fs::metadata(path), dir.metadata()) {
-					(Ok(named), Ok(held)) => (named.dev(), named.ino()) == (held.dev(), held.ino()),
-					_ => false,
-				})
-		}
-
-		/// `path`, one of `made`, reached through the directory this run
-		/// opened for its parent: `/proc/self/fd/<fd>/<name>`.
-		fn at(&self, path: &Path) -> PathBuf {
-			use std::os::fd::AsRawFd;
-			let parent = path.parent().unwrap_or(path);
-			let fd = self
-				.dirs
-				.iter()
-				.find(|(dir, _)| dir == parent)
-				.map_or(-1, |(_, dir)| dir.as_raw_fd());
-			Path::new("/proc/self/fd")
-				.join(fd.to_string())
-				.join(path.file_name().unwrap_or_default())
-		}
-
-		/// Removes what this run made, and the mark its add set on the tree.
-		fn clear(&self) {
-			use std::os::fd::AsRawFd;
-			for path in &self.made {
-				let at = self.at(path);
-				let _ = fs::remove_dir_all(&at).or_else(|_| fs::remove_file(&at));
-			}
-			// Through the tree's own descriptor, whatever its path names now.
-			// SAFETY: the descriptor is the open tree `self` owns, and the name
-			// is a live NUL-terminated string.
-			unsafe { libc::fremovexattr(self.dirs[0].1.as_raw_fd(), tree_mark::NAME.as_ptr()) };
-		}
-	}
-
-	#[cfg(target_os = "linux")]
-	impl Drop for ProvidedTree {
-		fn drop(&mut self) {
-			if self.armed {
-				self.clear();
-			}
-		}
-	}
-
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn reclaim_empties_a_dead_adds_tree_removes_its_registration_and_reports_it() {
@@ -5385,8 +5242,7 @@ mod tests {
 	#[test]
 	fn a_reclaim_whose_registration_cannot_be_removed_can_be_retried() {
 		use std::os::unix::fs::PermissionsExt;
-		let (temp, repo) = fixture();
-		let _writable = Writable(vec![temp.path().to_owned()]);
+		let (_temp, repo) = fixture();
 		let trees = tempfile::tempdir().unwrap();
 		let tree = trees.path().join("wt");
 		let admin = abandoned_add(&repo, &tree, None);
@@ -5419,8 +5275,7 @@ mod tests {
 	#[test]
 	fn a_registration_that_cannot_be_fully_deleted_still_leaves_gits_view() {
 		use std::os::unix::fs::PermissionsExt;
-		let (temp, repo) = fixture();
-		let _writable = Writable(vec![temp.path().to_owned()]);
+		let (_temp, repo) = fixture();
 		let trees = tempfile::tempdir().unwrap();
 		let tree = trees.path().join("wt");
 		let admin = abandoned_add(&repo, &tree, None);
@@ -5455,6 +5310,7 @@ mod tests {
 			})
 			.collect();
 		assert_eq!(moved.len(), 1, "{moved:?}");
+		fs::set_permissions(moved[0].join("stuck"), fs::Permissions::from_mode(0o700)).unwrap();
 	}
 
 	/// A commit or a checkout in a dead add's tree is recorded only in its
@@ -5535,8 +5391,8 @@ mod tests {
 	/// emptying alone, as when the mount appears after the checks, stops at
 	/// the mount point too. Making a mount point needs privileges the tests
 	/// lack: the builds Job mounts one inside a directory the test user owns
-	/// and names it in `PI_VCS_TEST_MOUNT_POINT`; that directory is the tree,
-	/// and holds nothing else ([`ProvidedTree`]). Run with `--ignored`.
+	/// and names it in `PI_VCS_TEST_MOUNT_POINT`; that directory is the tree.
+	/// Run with `--ignored`.
 	#[cfg(target_os = "linux")]
 	#[test]
 	#[ignore = "needs a mount point inside a directory the test user owns: PI_VCS_TEST_MOUNT_POINT"]
@@ -5545,12 +5401,6 @@ mod tests {
 			"PI_VCS_TEST_MOUNT_POINT names a mount point inside a directory the test user owns",
 		));
 		let tree = mount.parent().unwrap().to_path_buf();
-		let data = mount.join("data");
-		let provided = ProvidedTree::take(&tree, &mount, vec![
-			tree.join(".git"),
-			tree.join("partial"),
-			data.clone(),
-		]);
 		// Device, mount id and mount-root attribute, as `statx` gives them: a
 		// bind mount from the same filesystem shares the device.
 		let ids = |path: &Path| {
@@ -5589,8 +5439,14 @@ mod tests {
 		// mount-root attribute, and only the opened directory's mount id
 		// tells it.
 		for ids in [test_hooks::MountIds::Statx, test_hooks::MountIds::FdinfoOnly] {
-			// What the round before this one made.
-			provided.clear();
+			// What an earlier run left in the tree, beside the mount point.
+			for entry in fs::read_dir(&tree).unwrap() {
+				let path = entry.unwrap().path();
+				if path != mount {
+					let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+				}
+			}
+			let data = mount.join("data");
 			fs::write(&data, "someone's\n").unwrap();
 			let (_temp, repo) = fixture();
 			let admin = abandoned_add(&repo, &tree, None);
@@ -5625,8 +5481,7 @@ mod tests {
 	/// stops at it too. A bind mount needs
 	/// privileges the tests lack: the builds Job mounts a file inside a
 	/// directory the test user owns and names it in `PI_VCS_TEST_MOUNTED_FILE`;
-	/// that directory is the tree, and holds nothing else ([`ProvidedTree`]).
-	/// Run with `--ignored`.
+	/// that directory is the tree. Run with `--ignored`.
 	#[cfg(target_os = "linux")]
 	#[test]
 	#[ignore = "needs a file mounted inside a directory the test user owns: PI_VCS_TEST_MOUNTED_FILE"]
@@ -5635,12 +5490,14 @@ mod tests {
 			"PI_VCS_TEST_MOUNTED_FILE names a file mounted inside a directory the test user owns",
 		));
 		let tree = file.parent().unwrap().to_path_buf();
-		let provided =
-			ProvidedTree::take(&tree, &file, vec![tree.join(".git"), tree.join("partial")]);
 		let before = fs::read(&file).unwrap();
 		for ids in [test_hooks::MountIds::Statx, test_hooks::MountIds::FdinfoOnly] {
-			// What the round before this one made.
-			provided.clear();
+			for entry in fs::read_dir(&tree).unwrap() {
+				let path = entry.unwrap().path();
+				if path != file {
+					let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+				}
+			}
 			let (_temp, repo) = fixture();
 			let admin = abandoned_add(&repo, &tree, None);
 			test_hooks::set_mount_ids(ids);
@@ -9065,9 +8922,6 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		if !clone_works_on(temp.path()) {
 			return;
 		}
-		let destination = tempfile::tempdir().unwrap();
-		let linked = destination.path().join("linked");
-		let _writable = Writable(vec![temp.path().to_owned(), destination.path().to_owned()]);
 		fs::write(temp.path().join(".gitignore"), "kept/\n").unwrap();
 		fs::write(temp.path().join("c"), "three\n").unwrap();
 		git(temp.path(), &["add", "c"]);
@@ -9093,6 +8947,8 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 			chmod(&dir, 0o555);
 		}
 
+		let destination = tempfile::tempdir().unwrap();
+		let linked = destination.path().join("linked");
 		let result = repo
 			.worktree_add(&linked, "target", WorktreeAddOptions {
 				detach:       false,
@@ -9116,6 +8972,11 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		assert_eq!(mode(&temp.path().join("a")), 0o444);
 		assert_eq!(mode(&temp.path().join("b")), 0o464);
 		assert_eq!(mode(&temp.path().join("cache")), 0o555);
+
+		chmod(&temp.path().join("c"), 0o755);
+		chmod(&temp.path().join("cache"), 0o755);
+		chmod(&temp.path().join("kept"), 0o755);
+		chmod(&linked.join("kept"), 0o755);
 	}
 
 	#[cfg(unix)]

@@ -213,106 +213,6 @@ fn a_failed_clone_leaves_the_checkout_a_writable_tree() {
 	assert_eq!(git(&target, &["rev-parse", "HEAD"]), git(&source, &["rev-parse", "HEAD"]));
 }
 
-/// The directory a privileged caller made for the test below. A run opens it
-/// once and holds an exclusive lock (`flock`) on that open directory while it
-/// lasts, so runs that take the lock take turns, and needs it empty when it
-/// takes it; where it refuses, it removes nothing. Its drop removes, through
-/// that open directory, only the files the run's add made ([`Self::made`]),
-/// each only if it still has the inode it had after the add, also when the
-/// test fails midway. It relies on the caller: each invocation gets a
-/// directory no other process writes while the run holds it, as the inode
-/// check and the removal are two calls.
-#[cfg(unix)]
-struct Taken {
-	dir:  fs::File,
-	path: PathBuf,
-	made: Vec<(std::ffi::CString, libc::ino_t)>,
-}
-
-#[cfg(unix)]
-impl Taken {
-	/// Takes `path` once no other run holds it.
-	fn take(path: &Path) -> Self {
-		let dir = fs::File::open(path).unwrap();
-		dir.lock()
-			.unwrap_or_else(|err| panic!("locking {}: {err}", path.display()));
-		let taken = Self { dir, path: path.to_owned(), made: Vec::new() };
-		taken.assert_same_path();
-		let entries: Vec<_> = fs::read_dir(path)
-			.unwrap()
-			.map(|entry| entry.unwrap().file_name())
-			.collect();
-		taken.assert_same_path();
-		assert!(
-			entries.is_empty(),
-			"{} is not empty: {entries:?} is another run's, or what a run that was killed left; this \
-			 run removed nothing",
-			path.display()
-		);
-		taken
-	}
-
-	/// Checks that the path still names the directory this run holds.
-	fn assert_same_path(&self) {
-		use std::os::unix::fs::MetadataExt;
-		let held = self.dir.metadata().unwrap();
-		let named = fs::metadata(&self.path).unwrap();
-		assert_eq!(
-			(named.dev(), named.ino()),
-			(held.dev(), held.ino()),
-			"{} was made again while this run held it",
-			self.path.display()
-		);
-	}
-
-	/// Records `names`, files the run's add made in the directory it holds,
-	/// with the inode each has now, for the drop to remove.
-	fn made(&mut self, names: &[&str]) {
-		for name in names {
-			let name = std::ffi::CString::new(*name).unwrap();
-			if let Some(stat) = self.stat(&name) {
-				self.made.push((name, stat.st_ino));
-			}
-		}
-	}
-
-	/// `name` in the directory this run holds, not followed if a symlink.
-	fn stat(&self, name: &std::ffi::CStr) -> Option<libc::stat> {
-		use std::os::fd::AsRawFd;
-		let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-		// SAFETY: the descriptor is the open directory `self` owns, `name` is
-		// NUL-terminated, and `stat` is writable memory of the size the call
-		// fills.
-		let done = unsafe {
-			libc::fstatat(
-				self.dir.as_raw_fd(),
-				name.as_ptr(),
-				stat.as_mut_ptr(),
-				libc::AT_SYMLINK_NOFOLLOW,
-			)
-		};
-		// SAFETY: the call succeeded, so it filled `stat`.
-		(done == 0).then(|| unsafe { stat.assume_init() })
-	}
-}
-
-#[cfg(unix)]
-impl Drop for Taken {
-	fn drop(&mut self) {
-		use std::os::fd::AsRawFd;
-		for (name, inode) in &self.made {
-			let ours = self.stat(name).is_some_and(|stat| {
-				stat.st_ino == *inode && (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
-			});
-			if ours {
-				// SAFETY: the descriptor is the open directory `self` owns and
-				// `name` is NUL-terminated.
-				unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) };
-			}
-		}
-	}
-}
-
 /// An add into an empty directory the user can write but does not own (a
 /// mount point, or one in a directory owned by root) succeeds, as git's does:
 /// where a clone attempt fails, the directory keeps its mode, and only its
@@ -320,9 +220,7 @@ impl Drop for Taken {
 ///
 /// It needs such a directory, which a test run as an unprivileged user cannot
 /// make: the builds Job makes one as root and names it in
-/// `PI_VCS_TEST_FOREIGN_EMPTY_DIR`, and each run removes the files its add made
-/// there ([`Taken`]).
-/// Run with `--ignored`.
+/// `PI_VCS_TEST_FOREIGN_EMPTY_DIR`. Run with `--ignored`.
 #[cfg(unix)]
 #[test]
 #[ignore = "needs an empty directory owned by another user: PI_VCS_TEST_FOREIGN_EMPTY_DIR"]
@@ -336,7 +234,7 @@ fn an_add_into_an_empty_directory_someone_else_owns_succeeds() {
 	let me = unsafe { libc::geteuid() };
 	let meta = fs::metadata(&target).unwrap();
 	assert_ne!(meta.uid(), me, "{} is owned by this user", target.display());
-	let mut taken = Taken::take(&target);
+	assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "{} is not empty", target.display());
 	let mode = meta.mode() & 0o7777;
 	let temp = tempfile::tempdir().unwrap();
 	let source = temp.path().join("source");
@@ -359,8 +257,6 @@ fn an_add_into_an_empty_directory_someone_else_owns_succeeds() {
 			lock:         None,
 		})
 		.unwrap_or_else(|err| panic!("the add into {} failed: {err}", target.display()));
-	taken.made(&[".git", "a.txt"]);
-	taken.assert_same_path();
 	eprintln!("cloned_with={:?} clone_error={:?}", result.cloned_with, result.clone_error);
 	assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "tracked\n");
 	let after = fs::metadata(&target).unwrap();
