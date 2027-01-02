@@ -4317,8 +4317,10 @@ pub fn start_procsub(
 		// Its text is input of its own (`parse_and_execute`), traced one
 		// level deeper than the shell, its EXIT trap too
 		// ([`super::xtrace::level`]).
-		child.trace_base += 1;
-		super::xtrace::own_input(&mut child);
+		if !true {
+			child.trace_base += 1;
+			super::xtrace::own_input(&mut child);
+		}
 	}
 	zsh_subshell_traps(k, cx, &mut child, false);
 	// bash's `process_substitute` calls `setup_async_signals` too: without
