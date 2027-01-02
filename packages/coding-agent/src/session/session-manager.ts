@@ -6868,6 +6868,10 @@ export class SessionManager {
 					// A store that recovers queued conflicts reads the stored size again in its recovery,
 					// which publishes this transcript: a size the store refused published nothing to read back.
 					if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+					// A lease check that could not finish refused the body before the commit that publishes it was sent, so
+					// the stored transcript did not change and no publish is left unanswered; and the read could wait for
+					// the pool connection that the claim the check waited for still holds.
+					if (error instanceof SessionLeaseFenceTimeoutError) throw error;
 					// Before the read-back, which goes over the lines again: they may no longer give what was sent.
 					this.#noteUnansweredFirstPublish(sessionFile, body, error);
 					let landed = false;
@@ -6981,6 +6985,15 @@ export class SessionManager {
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
+		}
+
+		// A new entry after the end of a lock wait's retry starts a fresh attempt: the ended retry's failure is reported,
+		// and the entry's send has a lease wait of its own, one expiry from its start, not the ended retry's bound on the
+		// file, and carries the entries still owed. The ended retry sends nothing more. A close sends for itself.
+		const lockWait = this.#lockWait;
+		if (lockWait && performance.now() >= lockWait.until && this.#runningCloses === 0) {
+			if (this.#diskFailure) this.#reportDiskFailure(this.#diskFailure);
+			this.#endLockWait();
 		}
 
 		// The first durable entry after draft consumption races the old manager's
