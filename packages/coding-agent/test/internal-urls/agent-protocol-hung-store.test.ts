@@ -619,15 +619,21 @@ describe("a message to a name that matches one live agent ignoring case asks the
 		expect([...new Set(store.methods)]).toEqual(["exists"]);
 	});
 
-	it("delivers a miscased name from the main session to the live agent it matches", async () => {
-		store.release();
-		parkedTree();
-		const worker = liveRecipient("Worker");
+	// Only where `worker.jsonl` and `Worker.jsonl` are two files: this test store's `exists` follows the filesystem, so
+	// where the filesystem ignores case it finds the live agent's `Worker.jsonl` under the typed name, which a store
+	// exact by key does not.
+	it.skipIf(process.platform === "darwin" || process.platform === "win32")(
+		"delivers a miscased name from the main session to the live agent it matches",
+		async () => {
+			store.release();
+			parkedTree();
+			const worker = liveRecipient("Worker");
 
-		await sendAs("Main", rootSessionFile, "agent://worker");
+			await sendAs("Main", rootSessionFile, "agent://worker");
 
-		expect(worker.map(message => [message.from, message.to])).toEqual([["Main", "Worker"]]);
-		expect(AgentRegistry.global().get("Other")).toBeUndefined();
-		expect([...new Set(store.methods)]).toEqual(["exists"]);
-	});
+			expect(worker.map(message => [message.from, message.to])).toEqual([["Main", "Worker"]]);
+			expect(AgentRegistry.global().get("Other")).toBeUndefined();
+			expect([...new Set(store.methods)]).toEqual(["exists"]);
+		},
+	);
 });
