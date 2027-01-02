@@ -267,9 +267,13 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}
 		// A zsh list marker: the DEBUG trap point before or after a list.
 		if op.code == Opcode::Nop && unit.mode.dialect() == Dialect::Zsh {
-			let ran = vp.frames[fi].debug_pc == Some(vp.frames[fi].pc);
+			let at = vp.frames[fi].pc;
+			let ran = vp.frames[fi].debug_pc == Some(at);
 			if !ran {
-				zsh_debug_takes(k, cx, vp, unit, op);
+				if op.b == Op::LIST_START {
+					zsh_debug_list_run(vp, unit, at, op);
+				}
+				zsh_debug_takes(k, cx, vp, unit, at, op);
 			}
 			if op.b == Op::LIST_START && !unit.exits.is_empty() {
 				zsh_exiting_item(k, cx, vp, unit, op);
@@ -283,6 +287,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			frame.pc += 1;
 			if op.b == Op::LIST_END && !unit.exits.is_empty() {
 				zsh_exiting_list_end(k, cx, vp, unit, op);
+			}
+			if op.b == Op::LIST_END {
+				zsh_debug_list_run(vp, unit, at, op);
 			}
 			continue;
 		}
@@ -10184,8 +10191,9 @@ pub(super) fn zsh_debug_took(
 	zsh_debug_trapped(k, cx, vp).is_some() || debug_took_in(vp, unit, node, false)
 }
 
-/// Whether the DEBUG trap ran in the list that holds `node` in `unit`, or
-/// in a list around it ([`VprocZsh::debug_took`]); `after`: after an item.
+/// Whether the DEBUG trap ran in the list run that holds `node` in `unit`,
+/// or in a list run around it that has not ended
+/// ([`VprocZsh::debug_took`]); `after`: after an item.
 ///
 /// [`VprocZsh::debug_took`]: super::proc::VprocZsh::debug_took
 fn debug_took_in(vp: &Vproc, unit: &Unit, node: u32, after: bool) -> bool {
@@ -10194,7 +10202,8 @@ fn debug_took_in(vp: &Vproc, unit: &Unit, node: u32, after: bool) -> bool {
 	};
 	vp.zsh.as_deref().is_some_and(|z| {
 		z.debug_took.iter().any(|t| {
-			(!after || !t.before)
+			!t.ended
+				&& (!after || !t.before)
 				&& t
 					.list
 					.is_none_or(|(lo, hi)| t.line == unit.line && lo <= n.lo && n.hi <= hi)
@@ -10202,31 +10211,22 @@ fn debug_took_in(vp: &Vproc, unit: &Unit, node: u32, after: bool) -> bool {
 	})
 }
 
-/// The list marker `op` of the shell's own code (the base frame, or a
-/// pipeline stage it runs in the shell) where zsh `execlist` runs the
-/// DEBUG trap ([`zsh_debug_trapped`]: before the item at its start under
-/// `DEBUG_BEFORE_CMD`, else after it at its end): the run takes the
-/// `exiting` of the list that holds the item, the body of the innermost
-/// compound command around it, or the code's own list
-/// ([`VprocZsh::debug_took`]). A function's, an `eval`'s or a `.` file's
-/// list is a list of its own.
-///
-/// [`VprocZsh::debug_took`]: super::proc::VprocZsh::debug_took
-fn zsh_debug_takes(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, unit: &Unit, op: Op) {
-	if !vp.frames.iter().skip(1).all(|f| f.kind == FrameKind::Stage) {
-		return;
+/// The list that the list marker `op` at `at` belongs to: the `pc` of the
+/// start marker of its first item (the end markers' operand `a`).
+fn list_run(unit: &Unit, at: u32, op: Op) -> u32 {
+	if op.b == Op::LIST_START {
+		unit.ops.get(op.a as usize).map_or(at, |end| end.a)
+	} else {
+		op.a
 	}
-	let Some(before) = zsh_debug_trapped(k, cx, vp) else {
-		return;
-	};
-	if before != (op.b == Op::LIST_START) {
-		return;
-	}
-	let Some(n) = unit.nodes.get(op.node as usize) else {
-		return;
-	};
-	let list = unit
-		.nodes
+}
+
+/// The bytes of the innermost compound command whose body holds the list
+/// (the and-or list `node`) in `unit`: the list's
+/// [`super::proc::DebugTook::list`]; `None` for the code's own list.
+fn list_compound(unit: &Unit, node: u32) -> Option<(u32, u32)> {
+	let n = unit.nodes.get(node as usize)?;
+	unit.nodes
 		.iter()
 		.filter(|c| {
 			matches!(
@@ -10247,8 +10247,80 @@ fn zsh_debug_takes(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, unit: &Unit,
 				&& c.hi - c.lo > n.hi - n.lo
 		})
 		.min_by_key(|c| c.hi - c.lo)
-		.map(|c| (c.lo, c.hi));
-	let took = super::proc::DebugTook { line: unit.line, list, before };
+		.map(|c| (c.lo, c.hi))
+}
+
+/// zsh keeps a list's `exiting = donetrap` for one `execlist` call
+/// ([`VprocZsh::debug_took`]). The list marker `op` at `at` of the shell's
+/// own code starts a run of a list inside a compound command (at its first
+/// item): a compound command runs one of its lists at a time, so what the
+/// compound's lists recorded before goes (its condition's or an earlier
+/// pass's run, a run that `break` or `continue` left). Or it ends a run
+/// (after its last item), whose records then take nothing from the lists
+/// that run after it (an `if`'s branch after its condition, the next pass
+/// of a loop). The code's own list runs until the code ends.
+///
+/// [`VprocZsh::debug_took`]: super::proc::VprocZsh::debug_took
+fn zsh_debug_list_run(vp: &mut Vproc, unit: &Unit, at: u32, op: Op) {
+	if !vp.frames.iter().skip(1).all(|f| f.kind == FrameKind::Stage) {
+		return;
+	}
+	let run = list_run(unit, at, op);
+	let starts = op.b == Op::LIST_START;
+	if starts && run != at {
+		return;
+	}
+	// The next item of the same list starts right after an item's end.
+	let goes_on = unit.ops.get(at as usize + 1).is_some_and(|next| {
+		next.code == Opcode::Nop && next.b == Op::LIST_START && list_run(unit, at + 1, *next) == run
+	});
+	if !starts && goes_on {
+		return;
+	}
+	let Some(list) = list_compound(unit, op.node) else {
+		return;
+	};
+	let Some(z) = vp.zsh.as_deref_mut() else {
+		return;
+	};
+	let here = |t: &super::proc::DebugTook| t.line == unit.line && t.list == Some(list);
+	if starts {
+		z.debug_took.retain(|t| !here(t));
+	} else {
+		for t in &mut z.debug_took {
+			if here(t) && t.run == run {
+				t.ended = true;
+			}
+		}
+	}
+}
+
+/// The list marker `op` of the shell's own code (the base frame, or a
+/// pipeline stage it runs in the shell) where zsh `execlist` runs the
+/// DEBUG trap ([`zsh_debug_trapped`]: before the item at its start under
+/// `DEBUG_BEFORE_CMD`, else after it at its end): the run takes the
+/// `exiting` of the list that holds the item, the body of the innermost
+/// compound command around it, or the code's own list
+/// ([`VprocZsh::debug_took`]). A function's, an `eval`'s or a `.` file's
+/// list is a list of its own.
+///
+/// [`VprocZsh::debug_took`]: super::proc::VprocZsh::debug_took
+fn zsh_debug_takes(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, unit: &Unit, at: u32, op: Op) {
+	if !vp.frames.iter().skip(1).all(|f| f.kind == FrameKind::Stage) {
+		return;
+	}
+	let Some(before) = zsh_debug_trapped(k, cx, vp) else {
+		return;
+	};
+	if before != (op.b == Op::LIST_START) {
+		return;
+	}
+	if unit.nodes.get(op.node as usize).is_none() {
+		return;
+	}
+	let list = list_compound(unit, op.node);
+	let run = list_run(unit, at, op);
+	let took = super::proc::DebugTook { line: unit.line, list, run, before, ended: false };
 	let z = vp.zsh_state();
 	if !z.debug_took.contains(&took) {
 		z.debug_took.push(took);

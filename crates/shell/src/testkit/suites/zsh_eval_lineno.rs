@@ -3903,6 +3903,160 @@ fn a_string_parses_whole_before_it_runs() {
 	]);
 }
 
+/// zsh keeps `exiting = donetrap` (exec.c 1383, 1538) for one `execlist`
+/// call: an `if`'s condition and each of its branches, a `while` condition,
+/// a `case` arm (also one that `;&` reaches) and each pass of a loop's body
+/// are calls of their own (loop.c 174-175, 561, 582). A DEBUG trap that ran
+/// in one of them takes nothing from the next: under sh emulation, a
+/// pipeline that gets `last1` there runs its last stage in the shell. One
+/// that ran before the pipeline in the same run of its list takes `last1`:
+/// the stage forks.
+#[test]
+fn a_debug_trap_takes_the_exiting_of_one_list_run() {
+	check(&[
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"if\n  trap 'trap - DEBUG' DEBUG\n",
+				"  true\nthen\n  : | { x=1; }\nfi"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1 2; do\n  if [[ $i = 1 ]]; then trap 'trap - DEBUG' DEBU",
+				"G; fi\n  :\n  : | { x=$i; }\ndone"
+			),
+			"2\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"if trap 'trap - DEBUG' DEBUG; false; then :; else : | { x=1; }; fi"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"case a in\na) trap 'trap - DEBUG' DEBUG; : ;&\n",
+				"b) : | { x=1; } ;;\nesac"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1 2; do\n  if [ $i = 1 ]; then trap 'trap - DEBUG' DEBUG;",
+				" :; continue; else : | { x=$i; }; fi\n",
+				"done"
+			),
+			"2\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"i=0\nwhile trap 'trap - DEBUG' DEBUG; [ $i -lt 1 ]; do i=1; done\n",
+				": | { x=1; }"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"if trap 'trap - DEBUG' DEBUG; true; then { : | { x=1; }; }; fi"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"if false; then :; elif trap 'trap - DEBUG' DEBUG; true; then : | {",
+				" x=1; }; fi"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1 2; do case $i in 1) trap 'trap - DEBUG' DEBUG; : ;; 2) ",
+				": | { x=$i; } ;; esac; done"
+			),
+			"2\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1 2; do\n  if true; then\n",
+				"    [ $i = 1 ] && trap 'trap - DEBUG' DEBUG\n",
+				"    :\n    [ $i = 1 ] && continue\n",
+				"    : | { x=$i; }\n  fi\ndone"
+			),
+			"2\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\nunsetopt debugbeforecmd\n",
+				"trap 'print ${x-unset}' EXIT\nif trap 'trap - DEBUG' DEBUG; then :",
+				" | { x=1; }; fi"
+			),
+			"1\n",
+			"",
+			0,
+		),
+		// Controls: the same at the join.
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1; do trap 'trap - DEBUG' DEBUG; :; : | { x=$i; }; done"
+			),
+			"unset\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"if true; then trap 'trap - DEBUG' DEBUG; :; : | { x=1; }; fi"
+			),
+			"unset\n",
+			"",
+			0,
+		),
+		(
+			concat!(
+				"emulate sh\ntrap 'print ${x-unset}' EXIT\n",
+				"for i in 1 2; do\n  [ $i = 2 ] && trap 'trap - DEBUG' DEBUG\n",
+				"  :\n  : | { x=$i; }\ndone"
+			),
+			"unset\n",
+			"",
+			0,
+		),
+	]);
+}
+
 // Stated limits, no rows: zsh gives a line below 0 where several `%I`
 // escapes in one command, more than the eval's line number, come before
 // it. The engine keeps these lines unsigned and gives 0 (zsh 5.9 output,

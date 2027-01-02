@@ -960,6 +960,9 @@ impl Lower {
 			return Ok(());
 		}
 		let zsh = self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// The start marker of the first item: each end marker names it, so a
+		// run of the list starts and ends where the VM can tell.
+		let mut first = None;
 		for item in list.items() {
 			let ao = item.and_or();
 			let ao_id = ao.id().0;
@@ -968,6 +971,7 @@ impl Lower {
 			// or after each list: a `Nop` with `b` 1 marks its start (`a` the
 			// end marker, where a skipped list goes), one with `b` 2 its end.
 			let start = zsh.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, ao_id));
+			first = first.or(start);
 			if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) {
 				let spawn = self.unit.spawns.len() as u32;
 				self.unit.spawns.push(SpawnIr {
@@ -1016,7 +1020,7 @@ impl Lower {
 				self.and_or(ao)?;
 			}
 			if let Some(start) = start {
-				let end = self.emit(Opcode::Nop, 0, Op::LIST_END, ao_id);
+				let end = self.emit(Opcode::Nop, first.unwrap_or(start), Op::LIST_END, ao_id);
 				self.patch_a(start, end);
 			}
 		}

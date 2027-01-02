@@ -589,16 +589,16 @@ pub struct VprocZsh {
 	/// gone ([`super::exec::start_trap_at`]), which takes it.
 	#[serde(default)]
 	pub exit_line:          Option<i64>,
-	/// zsh `execlist`'s `exiting = donetrap` (exec.c 1383, 1538): the lists
-	/// of this shell's own code (its base frame and the pipeline stages it
-	/// runs in the shell) where the DEBUG trap ran. Such a list passes no
-	/// `exiting` on from then, also once the trap is gone
+	/// zsh `execlist`'s `exiting = donetrap` (exec.c 1383, 1538): the list
+	/// runs of this shell's own code (its base frame and the pipeline stages
+	/// it runs in the shell) where the DEBUG trap ran. Such a run passes no
+	/// `exiting` on from then, also once the trap is gone, until it ends
 	/// ([`super::exec::zsh_debug_took`]). A subshell starts without.
 	#[serde(default)]
 	pub debug_took:         Vec<DebugTook>,
 }
 
-/// A list of a zsh shell's own code where the DEBUG trap ran
+/// A list run of a zsh shell's own code where the DEBUG trap ran
 /// ([`VprocZsh::debug_took`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugTook {
@@ -608,9 +608,17 @@ pub struct DebugTook {
 	/// list is; `None` for the code's own list (a `-c` string's, a command
 	/// substitution's text).
 	pub list:   Option<(u32, u32)>,
+	/// The list: the `pc` of its first item's start marker (the operand `a`
+	/// of the list's end markers, `Op::LIST_END`). An `if`'s condition and
+	/// its branches, and each pass of a loop's body, are runs of their own.
+	pub run:    u32,
 	/// Whether the trap ran before an item (`DEBUG_BEFORE_CMD`), else after
 	/// one.
 	pub before: bool,
+	/// The run has ended (its last item did): it takes nothing from the
+	/// lists that run after it, and counts only for a child whose own list
+	/// it was (`exec::zsh_child_debug_took`).
+	pub ended:  bool,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a

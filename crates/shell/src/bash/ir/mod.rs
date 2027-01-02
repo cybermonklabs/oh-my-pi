@@ -219,7 +219,8 @@ impl Op {
 	/// the `if` that is `node` ([`ExitItem`]).
 	pub const EMPTY_BODY: u32 = 1;
 	/// `Nop` operand `b` in a zsh unit: the end of a list (the DEBUG trap
-	/// point after it).
+	/// point after it); operand `a` is the [`Self::LIST_START`] of the first
+	/// list of its `execlist`, where a run of that list starts.
 	pub const LIST_END: u32 = 2;
 	/// `Nop` operand `b` in a zsh unit: the start of a list (`execlist`'s
 	/// DEBUG trap point before it); operand `a` is its [`Self::LIST_END`].
