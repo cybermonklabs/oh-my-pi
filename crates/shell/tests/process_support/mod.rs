@@ -711,8 +711,7 @@ fn outcome(out: std::process::Output) -> Outcome {
 	}
 }
 
-/// Whether the real zsh exists (when not, it reports the test uncompared
-/// and fails it, unless `PI_TEST_ALLOW_UNCOMPARED=1`: [`zsh_oracle::exists`]).
+/// Whether the real zsh exists (it reports the test uncompared when not).
 pub fn have_zsh() -> bool {
 	zsh_oracle::exists()
 }

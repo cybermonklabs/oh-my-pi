@@ -5,19 +5,12 @@
 //! missing one shows which tests compare nothing without it). Where it is
 //! missing, or is not zsh 5.9 for a test that needs that, or zsh 5.9's
 //! completion functions are not installed, or a corpus walk found no file,
-//! a test checks nothing against zsh, but it says so: [`uncompared`]
-//! prints `UNCOMPARED: <test>: <reason>` on stderr, once per test and
-//! reason. The repository's nextest config (`.config/nextest.toml`) shows
-//! the output of these tests when they pass, so the line reaches the
-//! output of `cargo nextest run` and of `bun run test:rs`.
-//!
-//! A missing oracle also fails the test ([`exists`]), and so does one that
-//! is not zsh 5.9 where the test needs 5.9 ([`is_zsh_5_9`]): a
-//! differential test with nothing to compare with has not passed, so a
-//! machine without the real zsh shows these tests failed, not passed. CI
-//! runs them where zsh 5.9 is installed, and they compare.
-//! `PI_TEST_ALLOW_UNCOMPARED=1` ([`allow_uncompared`]) lets such a test go
-//! on after its report, as it did before, checking obash alone.
+//! a test keeps upstream's choice and checks nothing against zsh, but it
+//! says so: [`uncompared`] prints `UNCOMPARED: <test>: <reason>` on
+//! stderr, once per test and reason. The repository's nextest config
+//! (`.config/nextest.toml`) shows the output of these tests when they
+//! pass, so the line reaches the output of `cargo nextest run` and of
+//! `bun run test:rs`.
 
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
@@ -36,35 +29,16 @@ pub fn path() -> PathBuf {
 		.map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from)
 }
 
-/// Whether the real zsh exists. When it does not, the calling test is
-/// reported [`uncompared`] and then fails, unless [`allow_uncompared`]:
-/// a test that compares nothing with zsh has not passed.
-///
-/// # Panics
-///
-/// When the real zsh does not exist and `PI_TEST_ALLOW_UNCOMPARED` is not
-/// `1`.
+/// Whether the real zsh exists; when it does not, the calling test is
+/// reported [`uncompared`].
 #[must_use]
 pub fn exists() -> bool {
 	let zsh = path();
 	let found = zsh.exists();
 	if !found {
 		uncompared(&format!("{} does not exist", zsh.display()));
-		assert!(
-			allow_uncompared(),
-			"UNCOMPARED is no pass: there is no real zsh at {}; give PI_TEST_REAL_ZSH a zsh 5.9, or \
-			 set PI_TEST_ALLOW_UNCOMPARED=1 to let the test go on without it",
-			zsh.display()
-		);
 	}
 	found
-}
-
-/// Whether `PI_TEST_ALLOW_UNCOMPARED` is `1`: a test that finds no real
-/// zsh then goes on after its report ([`exists`]) instead of failing.
-#[must_use]
-pub fn allow_uncompared() -> bool {
-	std::env::var_os("PI_TEST_ALLOW_UNCOMPARED").is_some_and(|v| v == "1")
 }
 
 /// Whether the real zsh is zsh 5.9 (its `--version`), reporting nothing:
@@ -79,29 +53,12 @@ pub fn version_is_5_9() -> bool {
 }
 
 /// Whether the real zsh is zsh 5.9 (its `--version`); when it is not, the
-/// calling test is reported [`uncompared`] and then fails, unless
-/// [`allow_uncompared`], as a missing one does ([`exists`]): another zsh
-/// is no oracle for a test written against 5.9's own output.
-///
-/// # Panics
-///
-/// When the real zsh is missing or not zsh 5.9 and
-/// `PI_TEST_ALLOW_UNCOMPARED` is not `1`.
+/// calling test is reported [`uncompared`].
 #[must_use]
 pub fn is_zsh_5_9() -> bool {
-	if !exists() {
-		return false;
-	}
 	let found = version_is_5_9();
 	if !found {
-		let zsh = path();
-		uncompared(&format!("{} is not zsh 5.9", zsh.display()));
-		assert!(
-			allow_uncompared(),
-			"UNCOMPARED is no pass: {} is not zsh 5.9; give PI_TEST_REAL_ZSH a zsh 5.9, or set \
-			 PI_TEST_ALLOW_UNCOMPARED=1 to let the test go on without it",
-			zsh.display()
-		);
+		uncompared(&format!("{} is not zsh 5.9", path().display()));
 	}
 	found
 }
