@@ -1434,8 +1434,6 @@ fn hold_name(
 		held = held.saturating_add(more);
 		names.reserve_exact(slots - names.len());
 	}
-	held = held.saturating_add(name.capacity());
-	crate::held::check_limit(held, limit)?;
 	names.push(name);
 	Ok(held)
 }
