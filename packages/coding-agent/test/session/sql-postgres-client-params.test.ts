@@ -141,19 +141,33 @@ const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL;
 const serverSocket = STORE_URL ? await localSocketOf(ADMIN_URL) : undefined;
 const serverSettings = STORE_URL ? await serverSettingsOf(ADMIN_URL) : undefined;
 
+/** The login and database keys postgres.js 4.4.0 reads from a URL's query before its authority and path (index.js `parseOptions`). */
+const QUERY_IDENTITY = ["user", "password", "dbname"] as const;
+
 /**
- * `STORE_URL`'s login and database on the server's unix socket `path`, with the server's own `port` as the URL's only
- * port and PostgreSQL's plain negotiation with no TLS, whatever address, port or TLS parameters `STORE_URL` carries.
+ * `STORE_URL`'s login and database, from its authority and path and from the query keys postgres.js reads first
+ * ({@link QUERY_IDENTITY}), on the server's unix socket `path`, with the server's own `port` as the URL's only port and
+ * PostgreSQL's plain negotiation with no TLS, whatever address, port or TLS parameters `STORE_URL` carries.
  */
 function socketUrl(path: string, port: string): string {
 	const store = new URL(STORE_URL as string);
 	const url = new URL(`postgres://localhost:${port}${store.pathname}`);
 	url.username = store.username;
 	url.password = store.password;
+	for (const key of QUERY_IDENTITY) {
+		const value = store.searchParams.get(key);
+		if (value !== null) url.searchParams.set(key, value);
+	}
 	url.searchParams.set("path", path);
 	url.searchParams.set("sslmode", "disable");
 	url.searchParams.set("sslnegotiation", "postgres");
 	return url.href;
+}
+
+/** The database and login postgres.js opens `STORE_URL` with. */
+function storeIdentity(): { database: string | null; user: string } {
+	const { database, user } = postgres(STORE_URL as string).options;
+	return { database, user: String(user) };
 }
 
 describe("the SQL session store's PostgreSQL client and the URL's client parameters", () => {
@@ -303,14 +317,15 @@ describe("the SQL session store's PostgreSQL client and the URL's client paramet
 				const client = new PostgresStoreClient(socketUrl(path, port), { max: 1, idleTimeoutSeconds: 1 });
 				try {
 					const [row] = (await client.unsafe(
-						"SELECT inet_server_addr() IS NULL AS unix, current_setting('port') AS port",
-					)) as unknown as Array<{ unix: boolean; port: string }>;
+						"SELECT inet_server_addr() IS NULL AS unix, current_setting('port') AS port, current_database() AS database, current_user AS user",
+					)) as unknown as Array<{ unix: boolean; port: string; database: string; user: string }>;
 					opened[form] = row;
 				} finally {
 					await client.end();
 				}
 			}
-			expect(opened).toEqual({ directory: { unix: true, port }, "socket file": { unix: true, port } });
+			const reached = { unix: true, port, ...storeIdentity() };
+			expect(opened).toEqual({ directory: reached, "socket file": reached });
 		},
 	);
 });
