@@ -28,12 +28,11 @@ export interface ApiKeyResolverOptions {
  * retry asks again; the message carries what is left of the command's failure backoff as the standard
  * `retry-after-ms` hint, so each retry runs the command. It never holds the command, which can carry credentials.
  */
-export class ApiKeyCommandError extends Error {
+export class ApiKeyCommandError extends AIError.CredentialUnavailableError {
 	constructor(provider: string, retryAfterMs: number | undefined) {
 		const hint = retryAfterMs ? ` retry-after-ms=${retryAfterMs}` : "";
 		super(`The apiKey command for provider ${provider} produced no key${hint}`);
 		this.name = "ApiKeyCommandError";
-		AIError.attach(this, AIError.create(AIError.Flag.Transient));
 	}
 }
 

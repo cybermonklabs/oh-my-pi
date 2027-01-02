@@ -2093,6 +2093,12 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
+	 * The turn failed because no credential could give a key for the request (a
+	 * thrown `CredentialUnavailableError`): nothing was sent to the provider, so
+	 * `omp --restore` can go on with the turn.
+	 */
+	credentialUnavailable?: true;
+	/**
 	 * True when the failure is a usage limit the provider stated for `model` alone
 	 * (a per-model quota pool): credential bookkeeping blocks only that model and
 	 * the credential's other models keep serving. Set from `AIError.markModelScopedLimit`.

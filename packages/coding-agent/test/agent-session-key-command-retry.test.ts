@@ -7,12 +7,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { invalidateAllCommandConfigs } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { hasRestorableTurn, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { answer, toolCallAnswer } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -221,5 +224,96 @@ describe("a turn whose key command fails", () => {
 		expect(requests).toEqual(["keyed/main first-key", "keyed/main first-key"]);
 		expect(retryDelays).toEqual([]);
 		expect(commandRuns()).toBe(2);
+	});
+});
+
+describe("a turn whose key outage outlasts its retries", () => {
+	it("is a turn that omp --restore and /restart go on with, and it runs once the key is back", async () => {
+		const session = await startSession({ recovers: false });
+		const reply = await ask(session);
+		expect(reply.stopReason).toBe("error");
+		expect(retryDelays).toHaveLength(3);
+
+		expect(hasRestorableTurn(session.sessionManager.getBranch())).toBe(true);
+		fs.writeFileSync(keyFile, "late-key");
+		expect(await session.restoreInterruptedTurn()).toBe(true);
+		await session.waitForIdle();
+		expect(requests).toEqual(["keyed/main late-key"]);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+	});
+
+	it("is not one after a person stopped it while it waited to retry", async () => {
+		const session = await startSession({ recovers: false });
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") session.abortRetry();
+		});
+		const reply = await ask(session);
+		expect(reply.stopReason).toBe("error");
+		expect(retryDelays).toHaveLength(1);
+
+		expect(hasRestorableTurn(session.sessionManager.getBranch())).toBe(false);
+	});
+
+	it("is not one when the provider refused the key", async () => {
+		callsTool = true;
+		dropsCachedKey = false;
+		const session = await startSession();
+		fs.writeFileSync(keyFile, "first-key");
+		session.subscribe(event => {
+			if (event.type === "tool_execution_end") refusedKeys.add("first-key");
+		});
+		expect(await ask(session)).toMatchObject({ stopReason: "error", errorStatus: 401 });
+
+		expect(hasRestorableTurn(session.sessionManager.getBranch())).toBe(false);
+	});
+
+	/** A branch whose turn failed with `failure`, then a SIGTERM exit. */
+	function branchEndingOn(failure: Partial<AssistantMessage>) {
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "" }],
+			api: "anthropic-messages",
+			provider: "keyed",
+			model: "main",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			timestamp: Date.now(),
+			...failure,
+		});
+		sm.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "SIGTERM",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		return sm.getBranch();
+	}
+
+	it("is not one when the context was full", () => {
+		const branch = branchEndingOn({
+			errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
+			errorId: AIError.create(AIError.Flag.ContextOverflow),
+		});
+
+		expect(hasRestorableTurn(branch)).toBe(false);
+	});
+
+	it("is one for the session, and not for a subagent, whose parent may hold the failure", () => {
+		const branch = branchEndingOn({
+			errorMessage: "OAuth token refresh failed for provider keyed: ETIMEDOUT",
+			errorId: AIError.create(AIError.Flag.Transient),
+			credentialUnavailable: true,
+		});
+
+		expect(hasRestorableTurn(branch)).toBe(true);
+		expect(hasRestorableTurn(branch, { keyOutage: false })).toBe(false);
 	});
 });

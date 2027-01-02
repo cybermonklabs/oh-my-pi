@@ -227,7 +227,8 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			spawned: hasChildren ? readSpawnRecords(sub.entries, sub.leafId) : undefined,
 		};
 		subjects.set(file.key, subject);
-		if (sub.aborted || !hasRestorableTurn(branch)) continue;
+		// A key outage's failed turn is left: the parent may hold that failure, and a revive would run the work twice.
+		if (sub.aborted || !hasRestorableTurn(branch, { keyOutage: false })) continue;
 		const id = sub.agentId;
 		const lastMessage = lastMessageTime(branch);
 		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(id))) continue;
