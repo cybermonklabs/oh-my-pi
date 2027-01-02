@@ -1,8 +1,16 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { agentPauseGate, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import {
+	addModelCallGuard,
+	type AssistantMessage,
+	completeSimple,
+	Effort,
+	type Model,
+	retryTransientCompletion,
+} from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { errorMessage, prompt, withFileLock } from "@oh-my-pi/pi-utils";
 
@@ -57,6 +65,9 @@ const PROMPT_FRAMING_TOKENS = 1024;
 /** Floor and ceiling of the retry delay after a failed consolidation pass. */
 const MIN_RETRY_BACKOFF_MS = 60_000;
 const MAX_RETRY_BACKOFF_MS = 6 * 60 * 60_000;
+
+/** The model calls of each running consolidation pass: the model-call check a pass adds answers for its own calls. */
+const passCalls = new AsyncLocalStorage<object>();
 
 const replaceMemoryFilesTool = {
 	name: "replace_memory_files",
@@ -260,24 +271,28 @@ async function consolidateLocked(
 		// going out (`onSend`, for a model whose transport reports its send); an HTTP send before that is a
 		// thinking-capability probe's, which forwards neither hook, reads the cap too and leaves that read to the
 		// request. After that send the attempt's further sends (the loop guard's continuation after a cut, a
-		// provider's resend) are part of the admitted attempt, as the session's own stream treats them: none is
-		// refused, so the spend the attempt already made comes back in its final message. The pass asks for no
-		// Responses WebSocket, whose send runs no `beforeHttpAttempt`. What each attempt cost, a failed one's reported
-		// usage included, is charged to the gate that admitted it and written to that session's journal before the
-		// retry decision, so a retry reads the cap with it counted.
+		// provider's resend) are part of the admitted attempt, as the session's own stream treats them: neither the
+		// cap nor the timer refuses them, so the spend the attempt already made comes back in its final message. The
+		// pass asks for no Responses WebSocket, whose send runs no `beforeHttpAttempt`. What each attempt cost, a
+		// failed one's reported usage included, is charged to the gate that admitted it and written to that session's
+		// journal before the retry decision, so a retry reads the cap with it counted.
 		//
-		// `/pause` holds each dispatch first. Before the attempt is admitted, its owner going away (`options.signal`)
-		// ends that wait and drops the attempt. After, the wait lasts until the resume: a continuation or a resend is
-		// never dropped, so it still brings back the spend the attempt already made. An admission older than a pause
-		// wait is read again while the attempt's own request has not gone out, since the provider slot is waited for
-		// after the pause: the owner, the timer and the cap are read as the request is first built (`onPayload`, after
-		// the dispatch's waits) or as the last step before its first HTTP send, whichever comes first.
+		// `/pause` holds each dispatch first. An attempt not admitted yet is dropped, nothing sent, if its owner
+		// (`options.signal`) goes away while it waits. When a wait ends, the pass's own model-call check reads what it
+		// changed: pi-ai asks that check after the last wait of a dispatch, the provider slot's included, as the last
+		// step before it calls the provider, whatever the transport. The check admits an attempt not admitted yet,
+		// and refuses the send when the owner went away. The wait of an admitted attempt ends with its owner too, so a
+		// continuation that `/pause` holds ends then with an error that carries the spend of the request the loop
+		// guard cut, charged and journaled while the owning session closes. An admission older than a pause wait is
+		// read again, with the owner and the timer, as the last step before the attempt's first HTTP send.
 		const ledger = options.usageLedger;
 		const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
 		let charge: SideCallCharge | undefined;
 		let ownRequest = false;
 		let sent = false;
-		// The admission came before a `/pause` wait, and the attempt's own request has not gone out since.
+		// A `/pause` wait ended, and the pass's model-call check has not read it yet.
+		let waited = false;
+		// The admission is older than a `/pause` wait, and the attempt's own request has not gone out over HTTP.
 		let stale = false;
 		const admitAttempt = (): void => {
 			if (charge && !stale) return;
@@ -293,10 +308,6 @@ async function consolidateLocked(
 			if (sent) return;
 			options.costGate?.()?.admit();
 			if (ownRequest) sent = true;
-		};
-		const markOwnRequest = (): void => {
-			if (!ownRequest && stale) admitAttempt();
-			ownRequest = true;
 		};
 		const chargeAttempt = (message: AssistantMessage): void => {
 			const attemptCharge = charge;
@@ -321,64 +332,79 @@ async function consolidateLocked(
 				journalSideCallUsage(ledger, usage, owner, notice => options.costGate?.()?.report?.(notice));
 			}
 		};
-		const ownerPauseHold = agentPauseGate.userPauseHold(options.signal);
-		const admittedPauseHold = agentPauseGate.userPauseHold();
-		const holdThenAdmit = (): void | Promise<void> => {
-			if (!charge) {
-				const held = ownerPauseHold();
-				if (!held) {
-					admitAttempt();
-					return;
-				}
-				return held.then(() => {
-					admitAttempt();
-					stale = true;
-				});
+		const holdDispatch = (): void | Promise<void> => {
+			if (!agentPauseGate.userPauseHolds) {
+				if (!charge) admitAttempt();
+				return;
 			}
-			const held = admittedPauseHold();
-			if (!held) return;
-			return held.then(() => {
-				if (!sent) stale = true;
+			const admitted = charge !== undefined;
+			return agentPauseGate.waitOutUserPause(options.signal).then(() => {
+				if (!admitted) options.signal?.throwIfAborted();
+				waited = true;
+				if (admitted && !sent) stale = true;
 			});
 		};
-		const response = await retryTransientCompletion(
-			() => {
-				if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
-					throw new Error("Sharpshooter model provider differs from the active session provider");
-				}
-				charge = undefined;
-				ownRequest = false;
-				sent = false;
-				stale = false;
-				return completeSimple(
-					model,
-					{
-						systemPrompt: [system],
-						messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
-						tools: [replaceMemoryFilesTool],
+		const readAfterWait = (): string | undefined => {
+			if (!waited) return undefined;
+			waited = false;
+			try {
+				options.signal?.throwIfAborted();
+				if (!charge) admitAttempt();
+				return undefined;
+			} catch (error) {
+				return errorMessage(error);
+			}
+		};
+		const pass = {};
+		const removeCheck = addModelCallGuard({
+			refuse: () => (passCalls.getStore() === pass ? readAfterWait() : undefined),
+		});
+		let response: AssistantMessage;
+		try {
+			response = await passCalls.run(pass, () =>
+				retryTransientCompletion(
+					() => {
+						if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
+							throw new Error("Sharpshooter model provider differs from the active session provider");
+						}
+						charge = undefined;
+						ownRequest = false;
+						sent = false;
+						waited = false;
+						stale = false;
+						return completeSimple(
+							model,
+							{
+								systemPrompt: [system],
+								messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
+								tools: [replaceMemoryFilesTool],
+							},
+							{
+								apiKey: options.modelRegistry.resolver(model, options.sessionId),
+								sessionId: options.sessionId,
+								maxTokens,
+								reasoning: clampThinkingLevelForModel(model, Effort.Medium),
+								toolChoice: "required",
+								oneOff: true,
+								preferWebsockets: false,
+								beforeDispatch: holdDispatch,
+								beforeHttpAttempt: readCapBeforeSend,
+								onPayload: () => {
+									ownRequest = true;
+									return undefined;
+								},
+								onSend: () => {
+									ownRequest = true;
+								},
+							},
+						);
 					},
-					{
-						apiKey: options.modelRegistry.resolver(model, options.sessionId),
-						sessionId: options.sessionId,
-						maxTokens,
-						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
-						toolChoice: "required",
-						oneOff: true,
-						preferWebsockets: false,
-						beforeDispatch: holdThenAdmit,
-						beforeHttpAttempt: readCapBeforeSend,
-						onPayload: () => {
-							markOwnRequest();
-							return undefined;
-						},
-						onSend: () => {
-							ownRequest = true;
-						},
-					},
-				);
-			},
-			{ provider: model.provider, onAttempt: chargeAttempt },
-		);
+					{ provider: model.provider, onAttempt: chargeAttempt },
+				),
+			);
+		} finally {
+			removeCheck();
+		}
 		if (response.stopReason === "error") {
 			throw new Error(response.errorMessage || "sharpshooter consolidation model error");
 		}
