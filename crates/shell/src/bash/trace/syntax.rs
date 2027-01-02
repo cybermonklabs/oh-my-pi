@@ -229,7 +229,7 @@ impl UnitSyntax {
 					.0
 					.iter()
 					.find(|alias| {
-						!alias.suffix && alias.global == global && alias.name.as_slice() == name
+						alias.global == global && alias.name.as_slice() == name
 					})
 					.map(|alias| alias.value.as_slice())
 			}
