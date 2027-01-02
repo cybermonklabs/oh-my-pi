@@ -418,7 +418,9 @@ impl LateWriters {
 	/// How many chunks writer threads have written late since the guard was
 	/// made: none means no write took the writer-thread route.
 	pub(crate) fn writes(&self) -> u64 {
-		WRITER_LAG_HITS.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(self.from)
+		WRITER_LAG_HITS
+			.load(std::sync::atomic::Ordering::SeqCst)
+			.saturating_sub(self.from)
 	}
 }
 
@@ -4677,7 +4679,9 @@ mod tests {
 
 		/// A pty's master side is a terminal too, whose device is `/dev/ptmx`:
 		/// opening it again makes a new pty. A key read of it must take what
-		/// its terminal side wrote, on the master the shell holds.
+		/// its terminal side wrote, on the master the shell holds. The line
+		/// discipline can pass "out" and the "\r\n" it makes of "\n" (ONLCR)
+		/// to the master as two parts, so the row reads until the line ends.
 		#[cfg(target_os = "linux")]
 		#[test]
 		fn a_pty_masters_key_read_takes_what_its_terminal_side_wrote() {
@@ -4689,10 +4693,18 @@ mod tests {
 			let flag = Arc::new(Flag::default());
 			let waker = Waker::from(Arc::clone(&flag));
 			let mut cx = Context::from_waker(&waker);
-			let mut buf = [0u8; 64];
-			let n = read_ready(&mut cx, &flag, |cx| master.poll_read_key(cx, &mut buf))
-				.expect("the master never read what its terminal side wrote within 10 s");
-			assert_eq!(&buf[..n.unwrap()], b"out\r\n");
+			let want = b"out\r\n";
+			let mut got = Vec::new();
+			// Each read takes a byte or more, or fails the row after 10 s.
+			while got.len() < want.len() && !got.ends_with(b"\n") {
+				let mut buf = [0u8; 64];
+				let n = read_ready(&mut cx, &flag, |cx| master.poll_read_key(cx, &mut buf))
+					.unwrap_or_else(|| panic!("the master read {got:?}, then nothing for 10 s"))
+					.unwrap();
+				assert_ne!(n, 0, "the master's key read ended after {got:?}");
+				got.extend_from_slice(&buf[..n]);
+			}
+			assert_eq!(got, want);
 		}
 
 		/// A terminal read other than a key read returns what a blocking

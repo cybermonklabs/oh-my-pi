@@ -604,10 +604,13 @@ export declare class IpcServer {
    * Bind and listen.
    *
    * Unix: creates the parent dir (0700) if missing; under an exclusive flock
-   * on `<path>.bind.lock`, rejects EADDRINUSE when a live server answers,
-   * otherwise replaces the stale socket file; the socket is chmod 0600 before
-   * `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
-   * clients rejected, DACL granting only the current user.
+   * on `<path>.bind.lock`, which the bind tries once to remove before it
+   * resolves (a failed unlink leaves it; `ipcRemoveBindLock` removes it),
+   * rejects EADDRINUSE when a live server answers, otherwise replaces the
+   * stale socket file; the socket is chmod 0600 before `listen()`. Rejects
+   * EAGAIN, leaving the path as it is, when that file was renamed or removed
+   * during the bind. Windows: first pipe instance (exists → EADDRINUSE),
+   * remote clients rejected, DACL granting only the current user.
    * `onConnection` receives each accepted, peer-verified connection (not yet
    * started).
    */
@@ -786,6 +789,8 @@ export type MacosFrontApp = MacOSFrontApp
  */
 export declare class MessageCounter {
   constructor(options: MessageCounterOptions)
+  /** Bytes of UTF-16 text retained in this counter's fragment cache. */
+  get cachedTextBytes(): number
   /**
    * Tokens a request carrying `message` is charged for it.
    *
@@ -802,10 +807,13 @@ export declare class MessageCounter {
    * - `fileMention` (`@file`): each file's path, content and image.
    * - any other role, or content of the wrong shape: 0.
    *
+   * Set `cacheText` to false when the caller memoizes the message's estimate.
+   * It defaults to true for callers that count the message again.
+   *
    * Errors: a missing `plan` on an assistant message, or a throwing getter
    * or hook.
    */
-  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null, cacheText?: boolean): number
 }
 
 /** A transactional, process-owned native OAuth callback receiver. */
@@ -4019,6 +4027,27 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/**
+ * Remove a `<endpoint>.bind.lock` that a listener of a Unix `endpoint` left.
+ *
+ * Older builds kept that file after a bind; a listener now tries once to
+ * remove it before its bind resolves, and a failed unlink leaves it. This
+ * takes the steps a bind takes: lock the file, check that the path still
+ * names the locked file, and remove it while it holds the lock; it never
+ * makes the file, and never waits for its lock. A rename between that check
+ * and the unlink can still swap in another file, which is then removed: no
+ * call unlinks by inode. Resolves true when it removed the file and false
+ * when there was none; always false on Windows, which has no such file.
+ * Rejects with EBUSY, leaving the file, while another process holds its lock
+ * or when the path came to name another file while this held the lock; with
+ * the unlink's error when the file stays; like `IpcServer.listen` when the
+ * endpoint is in the shared relocation directory, by any spelling of its
+ * path, a bare name in it as the working directory included, and that is not
+ * a directory this user owns (EACCES), or when the file is a symbolic link
+ * (ELOOP) or cannot be opened.
+ */
+export declare function ipcRemoveBindLock(endpoint: string): Promise<boolean>
 
 /** Shared credential basename policy for host change tracking and jfind. */
 export declare function isCredentialFileName(name: string): boolean

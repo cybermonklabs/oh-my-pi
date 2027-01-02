@@ -144,7 +144,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 
 /// Which tools a session offers; fixed when the session starts, as pi
 /// registers its builtins once per shell.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ToolConfig {
 	/// `nohup` is the tool (off with `PI_DISABLE_NOHUP_BUILTIN`: the system
 	/// binary runs).
@@ -174,6 +174,28 @@ pub struct ToolConfig {
 	pub speech:         Speech,
 	/// The session commands of the run in flight ([`crate::commands`]).
 	pub commands:       CommandSlot,
+	/// The most bytes of input a builtin utility holds at one time: the
+	/// engine's [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit),
+	/// handed to each extra ([`omp_builtins::extras::Invocation::input_limit`]).
+	pub input_limit:    usize,
+}
+
+impl Default for ToolConfig {
+	fn default() -> Self {
+		Self {
+			nohup:          false,
+			setsid:         false,
+			timeout:        false,
+			git:            GitLayers::default(),
+			vfs:            None,
+			extras:         ExtrasGate::default(),
+			runtime:        None,
+			reported_error: ReportedError::default(),
+			speech:         Speech::default(),
+			commands:       CommandSlot::default(),
+			input_limit:    crate::bash::EngineConfig::default().input_limit,
+		}
+	}
 }
 
 impl ToolConfig {
@@ -202,6 +224,7 @@ impl ToolConfig {
 			reported_error: ReportedError::default(),
 			speech: Speech::default(),
 			commands: CommandSlot::default(),
+			input_limit: crate::bash::EngineConfig::default().input_limit,
 		}
 	}
 

@@ -74,9 +74,15 @@ async function createWorld() {
 		models: [{ ...model, maxTokens: 1024 }],
 	};
 	await Bun.write(path.join(agentDir, "models.yml"), JSON.stringify({ providers: { local } }));
+	// `task.crossInstance: false`: the mesh is not under test, and an RPC run would join it and start the
+	// per-user daemon, which outlives a quit by 3 to 18 s, past the file's end.
 	await Bun.write(
 		path.join(agentDir, "config.yml"),
-		JSON.stringify({ modelRoles: { default: "local/model" }, retry: { enabled: false } }),
+		JSON.stringify({
+			modelRoles: { default: "local/model" },
+			retry: { enabled: false },
+			task: { crossInstance: false },
+		}),
 	);
 
 	const database = `sqlite:${path.join(root, "sessions.db")}`;

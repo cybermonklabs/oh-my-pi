@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
@@ -929,4 +929,36 @@ describe("TermBackend main surface", () => {
 		render();
 		expect(driver.frames.at(-1)!.history).toBeUndefined();
 	});
+});
+
+describe("TermBackend.paintAhead", () => {
+	let paints = 0;
+	defineRolePainter("rows", "test.painted-ahead", node => {
+		paints++;
+		const props = node.props();
+		return { rows: "lines" in props && Array.isArray(props.lines) ? props.lines : [] };
+	});
+
+	const screens: [string, MountOptions][] = [
+		["the normal screen", {}],
+		["the full screen beside its scrollbar lane", { screen: () => "fullscreen" }],
+		["the full screen without a lane", { screen: () => "fullscreen", scrollbar: () => false }],
+	];
+	for (const [screen, options] of screens) {
+		it(`leaves the frame that first shows a block painted ahead nothing to paint on ${screen}`, () => {
+			const shown = signal<readonly UiNode[]>([]);
+			const { driver, backend, render } = mount(() => ({ main: () => shown() }), options);
+			render();
+			const [ahead, late] = createRoot(() =>
+				[["AHEAD"], ["LATE"]].map(rows => <rows role="test.painted-ahead" lines={rows} />).filter(isUiNode),
+			);
+			backend.paintAhead(ahead!);
+			paints = 0;
+			shown.set([ahead!, late!]);
+			render();
+			// The block not painted ahead is painted, once: the count sees what the frame paints.
+			expect(paints).toBe(1);
+			expect((driver.frames.at(-1)!.fullscreen ?? driver.viewport).join("\n")).toContain("AHEAD");
+		});
+	}
 });

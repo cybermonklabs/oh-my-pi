@@ -40,7 +40,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
-import { PromptDroppedError } from "../../session/agent-session";
+import { isHandedBackPromptError, PromptDroppedError } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -638,16 +638,22 @@ export class InputController {
 	}
 
 	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
-	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
+	#clearDraft(
+		historyText?: string,
+		richText?: readonly RichTextPart[],
+		images?: readonly ImageContent[],
+		imageLinks?: readonly (string | undefined)[],
+	): void {
 		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
-			this.ctx.composer.addToHistory(historyText, richText);
+			this.ctx.composer.addToHistory(historyText, richText, images, imageLinks);
 		}
 		this.ctx.composer.setRichText([], []);
 	}
 
 	/**
 	 * Hands a failed submission back to the editor (images first, then the collapsed text so
-	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 * chip tokens survive) and reports the error, so the user can retry the draft. A prompt the
+	 * session already handed back (`restoreDroppedPrompt`) is not given back again.
 	 */
 	#restoreFailedSubmission(
 		rich: RichText,
@@ -655,7 +661,7 @@ export class InputController {
 		imageLinks: readonly (string | undefined)[] | undefined,
 		error: unknown,
 	): void {
-		restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
+		if (!isHandedBackPromptError(error)) restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
 	}
 
@@ -2398,7 +2404,7 @@ export class InputController {
 			if (result !== false) {
 				this.#recordSlashCommandUsage(text);
 				if (result === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
+					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 					return;
 				}
 				// A residual prompt (a command that expands to one) steers the focused agent.
@@ -2427,7 +2433,7 @@ export class InputController {
 			return;
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
-		this.#clearDraft(text, richText);
+		this.#clearDraft(text, richText, images, imageLinks);
 		try {
 			if (resume) {
 				await target.resume();
@@ -2762,7 +2768,7 @@ export class InputController {
 			}
 		};
 
-		if (preserveDraft) this.ctx.composer.addToHistory(text, richText);
+		if (preserveDraft) this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 		else this.#clearDraft(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
@@ -2875,8 +2881,9 @@ export class InputController {
 		} else {
 			const split = splitQueuedMessages(text);
 			if (split.length === 0 && options.images?.length) split.push("");
+			// Each item carries its document, as typed prompts do, so a dropped one is known to be in the input history.
 			for (const [index, item] of split.entries())
-				messages.push({ text: item, images: index === 0 ? options.images : undefined });
+				messages.push({ text: item, richText: [item], images: index === 0 ? options.images : undefined });
 		}
 		if (messages.length === 0) {
 			if (!options.original) this.#clearDraft();
@@ -2960,7 +2967,10 @@ export class InputController {
 			}
 		} catch (error) {
 			if (queuedCount === 0) {
-				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+				// A prompt the session refused before its start it already handed back.
+				if (!isHandedBackPromptError(error)) {
+					restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+				}
 			} else {
 				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}
@@ -3115,16 +3125,14 @@ export class InputController {
 			return;
 		}
 
-		// Hand the message back on dispatch failure (model/API-key validation,
-		// queue rejection): restore both text AND pending images so an image-only
-		// or text+image draft can be retried, mirroring the main submit error path.
-		const restoreOnError = (error: unknown) => {
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		};
+		// Hand the message back on dispatch failure (queue rejection; a model or API-key refusal the
+		// session hands back itself): restore both text AND pending images so an image-only or
+		// text+image draft can be retried, as the main submit error path does.
+		const restoreOnError = (error: unknown) =>
+			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 
 		if (this.ctx.session.isStreaming) {
-			this.ctx.composer.addToHistory(text, richText);
+			this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -3148,7 +3156,7 @@ export class InputController {
 		}
 
 		// Not streaming — just submit normally
-		this.ctx.composer.addToHistory(text, richText);
+		this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 		try {
 			await this.ctx.withLocalSubmission(
 				text,

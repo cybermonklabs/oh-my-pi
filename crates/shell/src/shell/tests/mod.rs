@@ -15,6 +15,9 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+#[cfg(target_os = "linux")]
+mod glob_runaway;
+mod held_text_utils;
 mod output_completeness;
 mod output_drain;
 mod process_control;
@@ -25,6 +28,9 @@ mod run_deadline;
 mod session;
 mod stopped_reader;
 mod urlmap;
+
+mod read_runaway_kit;
+mod read_runaway_rest;
 
 /// The standard streams of a command a test runs on a session directly;
 /// `None` is the null device.

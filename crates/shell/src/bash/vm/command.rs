@@ -1026,7 +1026,17 @@ fn expand(
 	}
 	if !st(vp).expanded {
 		let words = &unit.lists[cmd.words as usize];
-		let record = words.iter().any(|&w| unit.words[w as usize].parks);
+		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// A compound value's walks (`local -a c=($((i++)) */*)`) run before
+		// the words count as expanded: a bash walk that gives the turn back
+		// or waits runs this expansion again, which then replays its log.
+		let record = words.iter().any(|&w| {
+			let word = &unit.words[w as usize];
+			word.parks
+				|| (!zsh
+					&& word.parts.iter().any(|p| matches!(p, Part::Compound(_)))
+					&& unit.may_glob(w))
+		});
 		// Expand into the state's (recycled) vectors; a replay starts over.
 		let s = st(vp);
 		let mut argv = std::mem::take(&mut s.argv);
@@ -1052,7 +1062,6 @@ fn expand(
 		keywords.clear();
 		let mut arrayref = std::mem::take(&mut st(vp).arrayref);
 		arrayref.clear();
-		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
 			keywords.clear();
 			arrayref.clear();
@@ -1099,8 +1108,9 @@ fn expand(
 				// Directory walks: `CmdExpanded` reads the clock after them.
 				k.clock_stale();
 			}
-			// A park re-runs the expansion (replayed) and the walks (their
-			// answers are cached in the scratch).
+			// A walk that gives the turn back or waits runs this op again:
+			// the expansion replays its log and the walks read their cached
+			// answers.
 			if !elem_globs.is_empty()
 				&& let Err(flow) = if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 					super::zsh::zglob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
@@ -1224,7 +1234,7 @@ fn expand(
 			// with no temporary of the name in scope runs its value function
 			// ([`super::dynvars::Site::Temp`]), once although a park replays
 			// the expansion.
-			let record = assign_parks(unit, a);
+			let record = assign_records(unit, a);
 			let res = expanding(k, vp, cx, Slot::Assigns, record, line, |ex| {
 				if !assign_only {
 					ex.look_temp(&a.name)?;
@@ -1251,7 +1261,8 @@ fn expand(
 			let value = match value {
 				Ok(scalar) => AssignValue::Scalar(scalar),
 				Err((mut elems, globs)) => {
-					// `a=(*)`: pathname expansion of the unkeyed words; a park
+					// `a=(*)`: pathname expansion of the unkeyed words; a walk
+					// that gives the turn back or waits runs this again, which
 					// replays the expansion (its log is kept until here).
 					if !globs.is_empty()
 						&& let Err(flow) =
@@ -2077,6 +2088,16 @@ fn assign_parks(unit: &Unit, a: &ir::AssignOp) -> bool {
 				.iter()
 				.any(|e| e.key.is_some_and(word) || word(e.value)),
 		}
+}
+
+/// Whether a bash assignment's expansion keeps a replay log: it may run a
+/// command or wait ([`assign_parks`]), or an element of its compound value
+/// may glob, whose walk can give the turn back or wait and so run the
+/// expansion again. bash does no pathname expansion in a scalar value.
+fn assign_records(unit: &Unit, a: &ir::AssignOp) -> bool {
+	assign_parks(unit, a)
+		|| matches!(&a.value, AssignVal::Array(elems)
+			if elems.iter().any(|e| e.key.is_none() && unit.may_glob(e.value)))
 }
 
 /// A shell assignment (`NAME=value` without a command), including the

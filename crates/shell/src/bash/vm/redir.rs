@@ -652,10 +652,12 @@ fn target_text(
 			} else {
 				// Files and dup targets: no field or several is
 				// `$word: ambiguous redirect` with the source text. Outside
-				// posix mode the word is pathname-expanded too (a park
-				// replays the expansion; the walk's answers are cached).
+				// posix mode the word is pathname-expanded too: a walk that
+				// gives the turn back or waits runs this again, which replays
+				// the expansion's log (the walk's answers are cached).
 				let glob = !state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
-				let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
+				let record = word.parks || (glob && unit.may_glob(*w));
+				let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, record, line, |ex| {
 					let mut out = Vec::new();
 					let mut globs = Vec::new();
 					if glob {

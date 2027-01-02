@@ -19,9 +19,13 @@
 
 - A timeout or a cancel of the builtin `rg` or `grep` now stops it also while it walks the matches of one long line (`-o`, `--vimgrep`, `-r`, `--count-matches`), from a file or piped input. Before, `rg -o . big` over one line of 200 MB went on after the run ended, and after its shell was gone, for 17 s with a worker at a full core, and `grep -o` for 9 s; `cat big | rg -o .` went on for 22 s, and `cat big | grep -o .` for 13 s. `rg` without `--count-matches` also no longer walks every match of a line to count them: `rg . big` takes 0.5 s, as `grep . big` does, where it took 8 s.
 - On Linux, `listProcessesWithEnvPrefix(Async)` opens no file of a process whose environment it cannot read (another user's, or for root a kernel thread) and reads the rest of a record only for a match, and `processInfo(Async)` reads only the asked pids instead of the whole process table. On a host with 12,000-14,000 processes, most of them kernel threads, at load 590-690, a scan took 477-1,301 ms (median 651) and now takes 124-960 ms (median 297), and a lookup of 3 pids took 316-1,064 ms and now takes 1-4 ms. A match is reported only if its environment still carries the value after its record was read.
+- A pathname expansion over many names, such as `ls -d dir/*/*/*/x-*.log` over millions of entries, now takes a time in proportion to the names it reaches. A bash expansion also gives the turn back between its directory reads, so a timeout, a cancel or a kill of the `bash` command ends it; a zsh expansion does not give the turn back. Before, its time grew with the square of the names, and no timeout, cancel or kill reached it: one over 3 million names kept a thread at a full core for hours after its command was cancelled.
+- In zsh code, a `$RANDOM` in a word beside a command substitution, or beside a pathname expansion that waits for the file system, is drawn once, also in arithmetic before a math function's call, and a `${RANDOM::=N}` in such a word seeds once. Before, it was drawn again each time the expansion ran again, so `RANDOM=42; a=( $RANDOM $(true) )` gave the second value of the sequence and moved the next `$RANDOM` on by one.
+- In zsh code, arithmetic that calls a math function or reads `mapfile` is evaluated once and keeps its value: in an arithmetic command, an arithmetic `for` header and `$((…))`. Before, an arithmetic command ran the function twice, `(( w = $x + mapfile[f] ))` left `w` unset, `$(( RANDOM + mapfile[f] ))` beside a command substitution gave the file's text, and `$((…))` beside one evaluated again.
 - A timeout or a cancel of a `bash` command ends the background jobs that command started also when the output minimizer runs it as several scripts. Before, a job that an earlier part of the command started kept running.
 - Fixed `Shell` on macOS leaving external programs that share a process substitution or piped input waiting forever at its end.
 - Fixed `Shell` on macOS leaving the programs of a pipeline waiting forever for the end of their input when a signal the shell caught ended it (bash's EXIT trap): the shell's last read of their input took its end from them, and the end did not reach every program that read it at once. The input stays a pipe for the programs (`[ -p /dev/stdin ]` holds, `/dev/stdin` opens, also when empty). After its end the shell brings it again until no program holds that input, for at most 2 s; a shell process waits up to a quarter of a second for that before it ends.
+- In zsh code, a read of `$commands` in a command that also runs a command substitution, reads a file with `$(< file)` or waits for the file system now gives zsh's value and runs the substitution once, also in a quoted word, an assignment and arithmetic (`echo $commands[ls] "$(date)"`, `x=${commands[ls]}:$(cmd)`, `(( $+commands[ls] + $(cmd) ))`), and so does a `=ls` before it. Before, when the read filled the command table first (`HASH_LIST_ALL`, on by default), such a command never ended: it ran its substitution again and again at a full core, 10,000 times in 4 s, and `echo $commands[ls] $(< file)` gave the file's text as empty and printed an error whose text was a command name.
 - A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. PTY-backed `!` commands and interactive bash runs now report the start error at once. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
 - Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
 - Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.
@@ -1535,34 +1539,4 @@
 
 - Fixed executable scripts without a `#!` line failing with "Exec format error" in the embedded shell ([#15271](https://github.com/can1357/oh-my-pi/pull/15271) by [@iliaal](https://github.com/iliaal)).
 
-## [18.9.0] - 2026-10-11
-
-### Added
-
-- Added `applyBinaryPatch(oldPath, patchPath, outPath)` for applying HDiffPatch single-stream delta patches, including zstd-compressed patches, to files.
-- macOS desktop sessions now keep the display awake while in use and expose screen-lock and display-sleep state through capabilities, `screenState`, and screen captures.
-
-### Changed
-
-- Improved Linux embedded-shell startup performance for external commands.
-- Improved macOS computer-use performance, including faster screenshots and accessibility queries, with better handling of large numbers of off-screen windows.
-- Updated `grep()` and `search()` to truncate matching lines around the first match when they exceed `maxColumns`, mark truncated sides with `...`, and report the match's character column.
-
-### Fixed
-
-- Fixed macOS accessibility and window-management operations requiring Screen Recording permission; only screenshots and display listing now require that permission, and window listing includes windows beyond the frontmost 48. Window titles from other applications remain unavailable without Screen Recording permission.
-- Fixed macOS menu inspection and selection for menus containing items whose titles cannot be read; those items are now skipped safely.
-- Fixed syntax highlighting and language detection for several languages, including TOML, PowerShell, SCSS, Less, Vim script, GraphQL, Protobuf, Terraform/HCL, Dockerfile, CMake, INI, gitignore, Kotlin, Swift, Elixir, Sass, Python f-strings, Julia interpolations, and Elixir interpolations.
-
-## [18.8.8] - 2026-10-10
-
-### Changed
-
-- Reduced macOS accessibility-tree latency for `ax()` without changing its text output: each element's children are read once, and its bounds, which the tree never shows, are no longer read ([#15159](https://github.com/can1357/oh-my-pi/pull/15159) by [@will-bogusz](https://github.com/will-bogusz))
-
-### Fixed
-
-- Fixed macOS computer use reporting `AxFailed` instead of `StaleRef` for a ref whose element the app had removed ([#15156](https://github.com/can1357/oh-my-pi/pull/15156) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed macOS `el.press()` and `el.perform()` reporting `AxFailed` when the app did not answer in time, such as a press that opens a modal dialog; they now report `AxUnconfirmed` ([#15156](https://github.com/can1357/oh-my-pi/pull/15156) by [@will-bogusz](https://github.com/will-bogusz))
-
-Older entries are archived in [packages/natives/CHANGELOG.md@65f6bc57b768](https://github.com/cybermonklabs/oh-my-pi/blob/65f6bc57b76875cf78a7b3a3f818cfc961db14fb/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@a2a5a7c88495](https://github.com/cybermonklabs/oh-my-pi/blob/a2a5a7c88495023b966d722978376d2ea9c48c9b/packages/natives/CHANGELOG.md).

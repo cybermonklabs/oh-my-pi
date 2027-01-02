@@ -11,7 +11,7 @@ import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
-import type { AgentSessionEvent } from "../../session/agent-session";
+import { type AgentSessionEvent, RESULT_LEFT_OUT_NOTICE_SOURCE } from "../../session/agent-session";
 import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
@@ -89,6 +89,7 @@ import { type ConversationPosition, continuesConversation, conversationPosition 
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
+import type { ShownByRebuild } from "./session-focus-controller";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
@@ -429,6 +430,8 @@ export class EventController {
 	// retracted card below the rewind's fresh blocks (#6879).
 	#retractedToolCallIds = new Set<string>();
 	#executionStartedCallIds = new Set<string>();
+	/** Calls whose `tool_execution_start` waits behind a rebuild. */
+	#heldExecutionStarts = new Set<string>();
 	// Settled tool cards from the turn that just ended, keyed by call id. A
 	// repeated toolCallId in the next run can only be a tool-replay retry
 	// (AgentSession.retry re-executing a stripped failed batch);
@@ -597,6 +600,15 @@ export class EventController {
 	#dispatchGeneration = 0;
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
+	/** Events of the viewed session, numbered as they arrive: a rebuild reads the count to tell which its reads show. */
+	#viewArrivals = 0;
+	/** A rebuild holds the chain, until its restore runs: each `message_update` waits in its own link. */
+	#viewHeld = false;
+	/** Which held events a committed replay shows, until the last of them ran. */
+	#shownByRebuild: ShownByRebuild | undefined;
+	#collectCommit: ((context: { messages: readonly AgentMessage[] }) => void) | undefined;
+	/** Events that arrived during the hold and have not run yet. */
+	#heldLeft = 0;
 	#unwatchRequests: (() => void) | undefined;
 	// Deltas already fed to speech at arrival by the coalescer. `#handleMessageUpdate`
 	// also vocalizes so the direct `handleEvent` path (tests, session focus replay)
@@ -844,6 +856,18 @@ export class EventController {
 		this.#closedReadGroups.clear();
 		this.#finalizeAbandonedPostToolSegments();
 	}
+
+	/**
+	 * Before a held `agent_start` seals: a call whose card a replay drew counts as started while it
+	 * runs (its held start is still to come, or it reports progress), so the seal keeps that card.
+	 */
+	#keepReplayedExecutions(): void {
+		const running = this.ctx.viewSession.activeToolExecutionUpdates?.().map(update => update.toolCallId) ?? [];
+		for (const toolCallId of [...this.#heldExecutionStarts, ...running]) {
+			if (this.ctx.pendingTools.has(toolCallId)) this.#executionStartedCallIds.add(toolCallId);
+		}
+	}
+
 	/**
 	 * Seal live tool cards no result can reach any more, as a new assistant message opens: a card
 	 * no call id routes to, and, when the message is new rather than restored (`fresh`), a streamed
@@ -1749,6 +1773,76 @@ export class EventController {
 		if (forgotten.size > 0) this.#seedHeldCompletionsFromPendingResults(forgotten);
 	}
 
+	/** How many events of the viewed session arrived so far (see `dispatchSessionEvent`). */
+	get viewArrivals(): number {
+		return this.#viewArrivals;
+	}
+
+	/**
+	 * Run `build`, a rebuild of the view, as one link of the dispatch chain. The view's events wait
+	 * behind it in arrival order, a `message_update` in its own link too, until {@link endRebuild},
+	 * which runs here unless `build` resolves true: it queued the restore that ends the hold.
+	 */
+	async rebuildView(build: () => Promise<boolean>): Promise<void> {
+		this.#viewHeld = true;
+		let restoring = false;
+		try {
+			await this.runSerialized(async () => {
+				restoring = await build();
+			});
+		} finally {
+			if (!restoring) this.endRebuild();
+		}
+	}
+
+	/** Held events drop what `shown` says; `collect` adds each later replay's commit to what it counts. */
+	holdShown(shown: ShownByRebuild, collect: (context: { messages: readonly AgentMessage[] }) => void): void {
+		this.#shownByRebuild = shown;
+		this.#collectCommit = collect;
+	}
+
+	/** A replay other than the held rebuild's own committed `context`. */
+	replayCommitted(context: { messages: readonly AgentMessage[] }): void {
+		this.#collectCommit?.(context);
+	}
+
+	/** The hold ends: later events draw as they come; the held ones still drop what a replay showed. */
+	endRebuild(): void {
+		this.#viewHeld = false;
+		if (this.#heldLeft === 0) this.#shownByRebuild = this.#collectCommit = undefined;
+	}
+
+	/** Open the view of `message`, a reply whose start this view has not drawn, or bring the open one up to it. */
+	async restoreReply(message: AssistantMessage, current: () => boolean): Promise<void> {
+		if (!current()) return;
+		if (this.ctx.streaming?.block.node.disposed) this.ctx.streaming = undefined;
+		if (!this.ctx.streaming) {
+			await this.handleEvent({ type: "message_start", message });
+			if (!current()) return;
+		}
+		await this.syncAssistantMessage(message);
+		if (current()) this.restorePendingToolResults();
+	}
+
+	/**
+	 * With no reply view open, open the one `event` continues, whose start the held rebuild's reads
+	 * showed. `streamMessage`: the stream as `event` arrived. Undefined when there is nothing to open.
+	 */
+	#openReply(
+		event: AgentSessionEvent,
+		streamMessage: AgentMessage | null | undefined,
+		current: () => boolean,
+	): Promise<void> | undefined {
+		if (!this.#shownByRebuild || (this.ctx.streaming && !this.ctx.streaming.block.node.disposed)) return undefined;
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			return this.restoreReply(event.message, current);
+		}
+		if (event.type === "tool_execution_start" && streamMessage?.role === "assistant") {
+			return this.restoreReply(streamMessage, current);
+		}
+		return undefined;
+	}
+
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
 	#repositionPendingReply(): void {
 		const trace = this.#pendingReply?.request.peek();
@@ -1770,14 +1864,35 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
+		const arrival = ++this.#viewArrivals;
+		const held = this.#viewHeld;
 		if (event.type === "message_update") {
-			this.#enqueueMessageUpdate(event);
-			return;
+			if (!held) {
+				this.#enqueueMessageUpdate(event);
+				return;
+			}
+			// Spoken at arrival, as the coalescer does, though the rebuild may show it already.
+			this.#vocalizeDelta(event);
+			this.#vocalizedMessageUpdates.add(event);
 		}
-		await this.runSerialized(async () => {
-			if (subscription && !subscription.live) return;
-			await this.handleEvent(event);
-		});
+		if (held) this.#heldLeft++;
+		const heldStart = held && event.type === "tool_execution_start" ? event.toolCallId : undefined;
+		if (heldStart) this.#heldExecutionStarts.add(heldStart);
+		const streamMessage =
+			event.type === "tool_execution_start" ? this.ctx.viewSession.agent.state.streamMessage : undefined;
+		const current = () => !subscription || subscription.live;
+		try {
+			await this.runSerialized(async () => {
+				if (!current() || (held && this.#shownByRebuild?.(event, arrival))) return;
+				if (held && event.type === "agent_start") this.#keepReplayedExecutions();
+				const opening = held ? this.#openReply(event, streamMessage, current) : undefined;
+				if (opening) await opening;
+				if (current()) await this.handleEvent(event);
+			});
+		} finally {
+			if (heldStart) this.#heldExecutionStarts.delete(heldStart);
+			if (held && --this.#heldLeft === 0 && !this.#viewHeld) this.#shownByRebuild = this.#collectCommit = undefined;
+		}
 	}
 
 	/**
@@ -2610,7 +2725,10 @@ export class EventController {
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
-			this.ctx.showWarning(message);
+			// A session change redraws the transcript, which would clear the warning of a result that missed it.
+			if (event.source === RESULT_LEFT_OUT_NOTICE_SOURCE && this.ctx.showWarningAfterTransition) {
+				this.ctx.showWarningAfterTransition(message);
+			} else this.ctx.showWarning(message);
 		} else {
 			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}

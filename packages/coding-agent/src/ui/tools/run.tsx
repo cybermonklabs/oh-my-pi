@@ -7,7 +7,7 @@
  */
 import * as path from "node:path";
 import { formatBytes, getProjectDir, parseSpillUrl, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import {
@@ -129,7 +129,7 @@ export function RunOutput(props: {
 /** One run as one box: children in order, tinted for failed and timed-out runs. */
 export function RunBox(props: {
 	readonly nodeKey: string;
-	readonly tone?: TspTone;
+	readonly tone?: Reactive<TspTone | undefined>;
 	readonly children?: JSXNode;
 }): JSXNode {
 	return (

@@ -389,7 +389,12 @@ it.skipIf(process.platform === "win32")(
 		const deadline = Promise.withResolvers<false>();
 		const watchdog = setTimeout(() => deadline.resolve(false), 3_000);
 		try {
-			const cancelled = await new WriteTool(session()).execute("cancel-cleanup", {
+			// Services are not under test: the kill would look the id up among them in the per-user daemon, which
+			// outlives the file's end.
+			const cancelled = await new WriteTool({
+				...session(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+			}).execute("cancel-cleanup", {
 				path: `proc://${id}/kill`,
 				content: "",
 			});

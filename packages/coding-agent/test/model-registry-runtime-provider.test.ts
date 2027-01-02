@@ -462,11 +462,13 @@ describe("ModelRegistry runtime provider registration", () => {
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {
 		const provider = "flaky-runtime-provider";
 		let failing = true;
+		let fetches = 0;
 		register(
 			provider,
 			runtime({
 				models: [spec("fallback-model")],
 				fetchDynamicModels: async () => {
+					fetches++;
 					if (failing) throw new Error("transient discovery failure");
 					return [spec("dynamic-model")];
 				},
@@ -474,11 +476,16 @@ describe("ModelRegistry runtime provider registration", () => {
 		);
 		await registry.refreshRuntimeProviders("online");
 		expect(ids(provider)).toEqual(["fallback-model"]);
+		// Asking whether a retry is due starts none.
+		const before = fetches;
+		expect(registry.discoveryRetryDue()).toBe(true);
+		expect(fetches).toBe(before);
 
 		failing = false;
 		await registry.retryUnavailableDiscovery();
 		expect(registry.find(provider, "dynamic-model")).toBeDefined();
 		expect(registry.find(provider, "fallback-model")).toBeDefined();
+		expect(registry.discoveryRetryDue()).toBe(false);
 	});
 
 	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {

@@ -9123,8 +9123,10 @@ fn group_rows(pgid: libc::pid_t) -> String {
 	let pgid = pgid.to_string();
 	out.lines()
 		.filter(|row| row.split_whitespace().nth(1) == Some(pgid.as_str()))
-		.map(|row| format!("{row}\n"))
-		.collect()
+		.fold(String::new(), |mut rows, row| {
+			let _ = writeln!(rows, "{row}");
+			rows
+		})
 }
 
 /// An interactive shell's `HUP` from outside, with an EXIT trap that

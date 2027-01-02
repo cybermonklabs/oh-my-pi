@@ -26,6 +26,7 @@ import type {
 	TranscriptSessionContextOptions,
 } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
+import { SHAKE_DELTA_TYPE } from "../../session/shake-delta";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
@@ -33,7 +34,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { isLiveTranscriptMessage } from "../../session/transcript/messages";
+import { isLiveTranscriptMessage, LIVE_TRANSCRIPT_ENTRY_TYPE } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -325,6 +326,43 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
 		a.runStartedAt === b.runStartedAt &&
 		a.collapsed === b.collapsed
 	);
+}
+
+/**
+ * Changes of the session a replay must start over for: a rewind or other branch selection, a patch,
+ * a reload. Appended entries are not among them.
+ */
+export function rewriteMark(manager: AgentViewSession["sessionManager"]): string {
+	const own = manager as Partial<AgentSession["sessionManager"]>;
+	return `${own.bodyRevision}:${own.branchNavigationRevision}:${own.loadRevision}`;
+}
+
+/** Entry kinds no transcript row comes from. */
+const ROWLESS_ENTRY_TYPES: Partial<Record<SessionEntry["type"], true>> = {
+	model_usage: true,
+	thinking_level_change: true,
+	model_change: true,
+	service_tier_change: true,
+	model_preset: true,
+	sampling_change: true,
+	label: true,
+	title_change: true,
+	ttsr_injection: true,
+	session_init: true,
+	mode_change: true,
+	credential_pin: true,
+};
+
+/**
+ * Whether an entry saved while the start replay builds is drawn by its own events, or draws no row. A `!`/`$`
+ * run, a fleet row or a custom message can be saved without events; those, and every kind not named here, start
+ * the replay over.
+ */
+function drawnByItsEvents(entry: SessionEntry): boolean {
+	if (entry.type === "message") return ["user", "assistant", "toolResult"].includes(entry.message.role);
+	if (entry.type === "custom")
+		return entry.customType !== SHAKE_DELTA_TYPE && entry.customType !== LIVE_TRANSCRIPT_ENTRY_TYPE;
+	return ROWLESS_ENTRY_TYPES[entry.type] === true;
 }
 
 /**
@@ -1371,11 +1409,11 @@ export class UiHelpers {
 			if (superseded()) return undefined;
 			const latest = viewKey(ctx.session);
 			if (sameViewKey(key, latest)) break;
-			// A rewind must win even on the last allowed pass. Events appended after the final
-			// snapshot are delivered by the serialized focus subscription once the replay commits.
+			// A catch-up that keeps meeting new entries gives way to the full replay, whose last pass draws in one
+			// piece: a row saved without events during its own last pass would stay hidden.
+			if (pass >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) return undefined;
 			const next = buildContext();
 			if (!canExtendView(key, latest) || !end.matches(next)) return undefined;
-			if (pass >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) break;
 			resume.from = end.length;
 			resume.entriesFrom = key.entries;
 			context = next;
@@ -1397,6 +1435,11 @@ export class UiHelpers {
 		if (!this.#parked) return;
 		this.#parked = undefined;
 		this.ctx.shell.transcript.dropParked();
+	}
+
+	/** Resolves once no replay is queued or building. */
+	async replaysSettled(): Promise<void> {
+		for (let tail: Promise<void> | undefined; tail !== this.#replayTail;) await (tail = this.#replayTail);
 	}
 
 	/**
@@ -1473,6 +1516,13 @@ export class UiHelpers {
 				}
 			}
 			let replayEntryCount = session.sessionManager.getEntries().length;
+			let rewrites = rewriteMark(session.sessionManager);
+			// Input runs between the context's build and the first chunk. A replay drawn in one piece while a run
+			// streams does not wait: live events must not land between its reads.
+			if (!ctx.viewSession.isStreaming || options.focus) {
+				await waitForImmediate();
+				if (superseded()) return;
+			}
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
 			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 			if (superseded()) return;
@@ -1499,6 +1549,9 @@ export class UiHelpers {
 			ctx.clearPendingExecRuns();
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
+			let paintedAhead = false;
+			// The last pass allowed runs in one piece from its context to its commit: nothing saved meanwhile stays hidden.
+			let onePiece = false;
 			while (true) {
 				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
@@ -1508,23 +1561,41 @@ export class UiHelpers {
 				// Live events mutate the same maps; keep their replay atomic so a delta cannot land
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
+				let yielded = !onePiece;
 				if (transcript.repairing || irc) {
-					await this.#renderChunks(
-						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
-					);
-				} else if (ctx.viewSession.isStreaming && !options.focus) {
+					const steps = this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc);
+					if (onePiece)
+						batch(() => {
+							while (!steps.next().done) {}
+						});
+					else await this.#renderChunks(steps);
+				} else if (onePiece || (ctx.viewSession.isStreaming && !options.focus)) {
 					ctx.renderSessionContext(context, renderOptions);
+					yielded = false;
 				} else {
 					await ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
+				// The events of the user, assistant and tool-result entries saved while the start replay builds
+				// wait behind it and draw them: a rewrite, or an entry drawn without events, starts it over.
+				const startsOver = (): boolean =>
+					passRendererSetVersion !== this.#textRendererSetVersion ||
+					(options.inRebuild
+						? rewriteMark(ctx.viewSession.sessionManager) !== rewrites ||
+							!ctx.viewSession.sessionManager.getEntries().slice(replayEntryCount).every(drawnByItsEvents)
+						: ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount);
+				// Paint the history as the commit's first frame would, in slices input runs between: that frame then
+				// finds it painted instead of painting all of it in one piece. At most one pass paints: when rows keep
+				// arriving, the passes after it are as short as without the painting, and the first frame paints the
+				// last one. A pass that starts over paints nothing, and a replaced replay stops before its next block.
+				if (yielded && !paintedAhead && !superseded() && !startsOver()) {
+					paintedAhead = true;
+					await this.#renderChunks(transcript.paintStaged(superseded));
+				}
 				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
+				if (!startsOver()) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
-					// A source keeps persisting entries faster than a full replay pass
-					// completes. Accept the transcript just replayed instead of
-					// restarting forever (see TRANSCRIPT_REPLAY_MAX_ATTEMPTS).
+					// Only a change made while the one-piece pass drew (not a save) gets here.
 					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
 						attempts: replayAttempts,
 						replayEntryCount,
@@ -1532,14 +1603,27 @@ export class UiHelpers {
 					});
 					break;
 				}
+				onePiece = replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
+				if (onePiece) {
+					// Its link targets first, the one wait: those of a context built now, so only a reply saved during the
+					// wait itself lacks its target. The context, the counts and the drawing follow in one step.
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(buildContext()));
+					if (superseded()) return;
+					logger.warn("renderInitialMessages: entries kept arriving; drawing the last replay pass in one piece", {
+						attempts: replayAttempts,
+					});
+				}
 				// An extension persisted a display message, or the extension text renderer set
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
 				context = buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
-				if (superseded()) return;
+				rewrites = rewriteMark(ctx.viewSession.sessionManager);
+				if (!onePiece) {
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+					if (superseded()) return;
+				}
 				transcript.abort();
 				stage();
 				ctx.transcriptBlocks = new WeakMap();
@@ -1571,6 +1655,7 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
+			if (!options.inRebuild) ctx.eventController?.replayCommitted?.(context);
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1584,7 +1669,7 @@ export class UiHelpers {
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
 			// A reply that began while this replay or a discarded one built was drawn into blocks since dropped.
-			if (committed && !options.focus && ctx.viewSession === session && session.isStreaming)
+			if (committed && !options.focus && !options.inRebuild && ctx.viewSession === session && session.isStreaming)
 				void ctx.eventController?.restoreDroppedReply(session);
 		}
 	}
@@ -1680,7 +1765,7 @@ export class UiHelpers {
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
 		});
-		this.ctx.composer.addToHistory(text, richText);
+		this.ctx.composer.addToHistory(text, richText, images);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(

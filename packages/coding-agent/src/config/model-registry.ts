@@ -950,6 +950,12 @@ export class ModelRegistry {
 		DiscoveryProviderConfig,
 		Map<ModelRefreshStrategy | "forced-online", Promise<ConfiguredModelDiscoveryResult>>
 	> = new Map();
+	/** Online discovery of a built-in model manager, shared by concurrent passes of one credential. */
+	#builtInDiscoveryInFlight = new Map<string, Promise<BuiltInDiscoveryResult>>();
+	/** A fingerprint of the key and logins each built-in manager's options were built with; never the key. */
+	readonly #managerCredentials = new WeakMap<ModelManagerOptions<Api>, string>();
+	/** Per provider, when a session-model restore's refresh of it last failed or outlasted the restore's wait. */
+	readonly #restoreRefreshMissedAt = new Map<string, number>();
 	#policyReapply?: Promise<void>;
 	// Window tiers of models whose extended window is larger: per row as the
 	// hardcoded policies produced it (custom overlays replacing that row never
@@ -2016,6 +2022,41 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * {@link refreshDiscoverableProviders} for a session-model restore, waiting at most `waitMs` (else the whole pass).
+	 * A restore given `waitMs`, which can fall back, skips a provider whose last such refresh failed or outlasted its
+	 * wait within {@link DISCOVERY_RETRY_INTERVAL_MS}. A restore without it, which refuses without the saved model, asks
+	 * the provider anyway, and joins its pass while one still runs. The pass goes on in the background. Never rejects.
+	 * Resolves whether it asked any provider.
+	 */
+	async refreshForSessionModelRestore(providerIds: Iterable<string>, waitMs?: number): Promise<boolean> {
+		const now = Date.now();
+		const providers = [...providerIds].filter(
+			provider =>
+				waitMs === undefined ||
+				(this.#restoreRefreshMissedAt.get(provider) ?? -Infinity) + DISCOVERY_RETRY_INTERVAL_MS <= now,
+		);
+		if (providers.length === 0) return false;
+		const pass = this.refreshDiscoverableProviders(providers).then(
+			() => true,
+			error => {
+				logger.warn("session model discovery failed", { providers, error: String(error) });
+				return false;
+			},
+		);
+		const timeout = Promise.withResolvers<boolean>();
+		const timer = waitMs === undefined ? undefined : setTimeout(timeout.resolve, waitMs, false);
+		const finished = await Promise.race([pass, timeout.promise]);
+		clearTimeout(timer);
+		for (const provider of providers) {
+			const status = this.getProviderDiscoveryState(provider)?.status;
+			if (!finished || status === "unavailable" || status === "unauthenticated") {
+				this.#restoreRefreshMissedAt.set(provider, Date.now());
+			}
+		}
+		return true;
+	}
+
+	/**
 	 * Re-run discovery for providers whose last attempt left them `unavailable`,
 	 * and for signed-in ones an offline rebuild found no cached list for, so a
 	 * long-lived session recovers discovered models (Codex rosters, local
@@ -2032,18 +2073,7 @@ export class ModelRegistry {
 	retryUnavailableDiscovery(): Promise<void> | undefined {
 		if (this.#discoveryRetry) return this.#discoveryRetry;
 		const now = Date.now();
-		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
-		const providers: string[] = [];
-		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
-		let isAvailable: ((provider: string) => boolean) | undefined;
-		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
-			if (status === "unavailable") {
-				providers.push(provider);
-			} else if (refreshedOnline && status === "idle" && stale) {
-				isAvailable ??= this.#createProviderAvailabilityCheck();
-				if (isAvailable(provider)) providers.push(provider);
-			}
-		}
+		const providers = this.#discoveryRetryProviders(now);
 		if (providers.length === 0) return undefined;
 		this.#lastDiscoveryRetryAt = now;
 		const pass = this.isBackgroundRefreshPending()
@@ -2061,6 +2091,28 @@ export class ModelRegistry {
 			});
 		this.#discoveryRetry = retry;
 		return retry;
+	}
+
+	/** Whether {@link retryUnavailableDiscovery} would start or join a pass now. It starts none. */
+	discoveryRetryDue(): boolean {
+		return this.#discoveryRetry !== undefined || this.#discoveryRetryProviders(Date.now()).length > 0;
+	}
+
+	/** The providers a discovery retry at `now` asks again: none while the last pass is recent. */
+	#discoveryRetryProviders(now: number): string[] {
+		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return [];
+		const providers: string[] = [];
+		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
+		let isAvailable: ((provider: string) => boolean) | undefined;
+		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
+			if (status === "unavailable") {
+				providers.push(provider);
+			} else if (refreshedOnline && status === "idle" && stale) {
+				isAvailable ??= this.#createProviderAvailabilityCheck();
+				if (isAvailable(provider)) providers.push(provider);
+			}
+		}
+		return providers;
 	}
 
 	/**
@@ -4160,7 +4212,14 @@ export class ModelRegistry {
 					return result;
 				}),
 			),
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, partial, generations),
+			this.#discoverBuiltInProviderModels(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				partial,
+				generations,
+				forceLocalProbe,
+			),
 		]);
 		const landing = partial?.close();
 		if (landing) await landing;
@@ -4914,6 +4973,7 @@ export class ModelRegistry {
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		partial: PartialDiscoveryLandings | undefined,
 		generations: ReadonlyMap<string, number>,
+		forced: boolean,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
@@ -4927,7 +4987,8 @@ export class ModelRegistry {
 		const writesBefore = getModelCacheWriteStats();
 		// Online, each provider fetches as soon as its own key resolves: an OAuth
 		// refresh can take many seconds and must not hold the others back.
-		const online = partial && (await this.#discoverBuiltInSourcesOnline(sources, strategy, partial, generations));
+		const online =
+			partial && (await this.#discoverBuiltInSourcesOnline(sources, strategy, partial, generations, forced));
 		const managerOptions = (await Promise.all(sources.map(source => source.options))).filter(
 			options => options !== undefined,
 		);
@@ -4981,6 +5042,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		partial: PartialDiscoveryLandings,
 		generations: ReadonlyMap<string, number>,
+		forced: boolean,
 	): Promise<BuiltInDiscoveryResult[]> {
 		const managerCounts = new Map<string, number>();
 		for (const { providerId } of sources) managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
@@ -4988,19 +5050,52 @@ export class ModelRegistry {
 			sources.map(async ({ providerId, options }) => {
 				const managerOptions = await options;
 				if (!managerOptions) return undefined;
-				const discovery = await this.#discoverWithModelManager(
-					managerOptions,
-					strategy,
-					generations.get(providerId) ?? 0,
-					undefined,
-					undefined,
-				);
-				// Several managers of one provider form one composite, which only lands whole.
-				if (managerCounts.get(providerId) === 1) partial.addBuiltIn(providerId, discovery);
+				// Several managers of one provider form one composite, which only lands whole
+				// and fetches on its own; a sole manager shares a concurrent pass's fetch, unless forced (F5).
+				const sole = managerCounts.get(providerId) === 1;
+				const shares = sole && !forced;
+				const generation = generations.get(providerId) ?? 0;
+				const discovery = shares
+					? await this.#discoverWithModelManagerCoalesced(managerOptions, strategy, generation)
+					: await this.#discoverWithModelManager(managerOptions, strategy, generation, undefined, undefined);
+				if (sole) partial.addBuiltIn(providerId, discovery);
 				return discovery;
 			}),
 		);
 		return discoveries.filter(discovery => discovery !== undefined);
+	}
+
+	/**
+	 * Share a built-in manager's online discovery between concurrent full and
+	 * provider-scoped refreshes (a session-model restore) that use the same
+	 * strategy and cache row, as {@link #discoverProviderModelsCoalesced} does
+	 * for configured providers. A pass that read another endpoint generation
+	 * of the provider (its endpoint moved) or another key or login, or that is forced (F5), does not share the fetch.
+	 */
+	#discoverWithModelManagerCoalesced(
+		options: ModelManagerOptions<Api>,
+		strategy: ModelRefreshStrategy,
+		generation: number,
+	): Promise<BuiltInDiscoveryResult> {
+		const credential = this.#managerCredentials.get(options) ?? "";
+		const key = `${strategy}\0${options.providerId}\0${options.cacheProviderId ?? ""}\0${generation}\0${credential}`;
+		const inFlight = this.#builtInDiscoveryInFlight.get(key);
+		if (inFlight) return inFlight;
+		const discovery = this.#discoverWithModelManager(options, strategy, generation, undefined, undefined).finally(
+			() => {
+				if (this.#builtInDiscoveryInFlight.get(key) === discovery) this.#builtInDiscoveryInFlight.delete(key);
+			},
+		);
+		this.#builtInDiscoveryInFlight.set(key, discovery);
+		return discovery;
+	}
+
+	/** `options`, holding a fingerprint of `key` and the provider's logins for {@link #discoverWithModelManagerCoalesced}. */
+	#credentialed(options: ModelManagerOptions<Api>, key: unknown): ModelManagerOptions<Api> {
+		const logins = getOAuthCredentialsForProvider(this.authStorage, options.providerId).map(login => login.access);
+		const fingerprint = Bun.hash(JSON.stringify([typeof key === "string" ? key : null, logins])).toString(36);
+		this.#managerCredentials.set(options, fingerprint);
+		return options;
 	}
 
 	/** Reads every manager's cached rows, reusing the launch's hits where nothing changed since. */
@@ -5402,7 +5497,7 @@ export class ModelRegistry {
 			// send the old owner's key.
 			if ((this.#endpointGenerations.get(providerId) ?? 0) !== generation) return undefined;
 			return isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)
-				? this.#createDescriptorModelManagerOptions(descriptor, apiKey, generation)
+				? this.#credentialed(this.#createDescriptorModelManagerOptions(descriptor, apiKey, generation), apiKey)
 				: undefined;
 		};
 		const specialOptions = async (descriptor: (typeof specialProviderDescriptors)[number]) => {
@@ -5413,7 +5508,7 @@ export class ModelRegistry {
 			);
 			const key = descriptor.resolveKey(rawKey);
 			return isAuthenticated(key)
-				? this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key)
+				? this.#credentialed(this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key), key)
 				: undefined;
 		};
 		const sources: BuiltInDiscoverySource[] = [];
@@ -5437,7 +5532,7 @@ export class ModelRegistry {
 				// Stencil's gateway roster includes workspace entitlements. Resolve the
 				// bearer before naming its cache, just like direct pass discovery.
 				const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
-				return piNativeModelManagerOptions({
+				const options = piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
@@ -5446,6 +5541,7 @@ export class ModelRegistry {
 						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#discoveryFetch(providerId),
 				});
+				return this.#credentialed(options, apiKey);
 			};
 			sources.push({ providerId, options: gatewayOptions() });
 		}
@@ -6758,6 +6854,25 @@ export class ModelRegistry {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Canonical id of a provider whose built-in model manager (a provider
+	 * descriptor, a special manager, or a pi-native gateway's roster) a
+	 * provider-scoped {@link refreshDiscoverableProviders} pass can fetch: one
+	 * that configured or extension discovery does not replace, and that has
+	 * usable auth, without which no restore can use what discovery lists.
+	 */
+	getBuiltInDiscoveryProviderId(requestedId: string): string | undefined {
+		const lowered = requestedId.toLowerCase();
+		const provider =
+			BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[lowered] === true
+				? lowered
+				: this.#piNativeGateway(requestedId)
+					? requestedId
+					: undefined;
+		if (provider === undefined || this.getDiscoveryProviderId(provider) !== undefined) return undefined;
+		return this.#createProviderAvailabilityCheck()(provider) ? provider : undefined;
 	}
 
 	/**

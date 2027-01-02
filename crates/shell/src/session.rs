@@ -710,7 +710,22 @@ impl Session {
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
 		let extras = extras.unwrap_or_else(|| runtime.clone());
-		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
+		// A subshell's background in-engine work ends with it: nothing
+		// (no process for `pkill`, no job for `kill %N`) could reach it.
+		let engine_config = EngineConfig {
+			end_orphan_jobs: true,
+			#[cfg(test)]
+			input_limit: match TEST_INPUT_LIMIT.load(Ordering::Relaxed) {
+				0 => EngineConfig::default().input_limit,
+				limit => limit,
+			},
+			..EngineConfig::default()
+		};
+		// The builtin utilities hold input within the engine's own limit.
+		let tools = ToolConfig {
+			input_limit: engine_config.input_limit,
+			..ToolConfig::from_env(&env, vfs.clone(), extras)
+		};
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions, term_grace);
 		host.units = units.clone();
 		if output_decoding.is_some() {
@@ -720,17 +735,7 @@ impl Session {
 		host.set_vfs(vfs);
 		host.set_tools(tools.clone());
 		let tools = ToolCalls::new(tools, host.spawn_log(), waker.clone());
-		// A subshell's background in-engine work ends with it: nothing
-		// (no process for `pkill`, no job for `kill %N`) could reach it.
-		let engine = Engine::new(EngineConfig {
-			end_orphan_jobs: true,
-			#[cfg(test)]
-			input_limit: match TEST_INPUT_LIMIT.load(Ordering::Relaxed) {
-				0 => EngineConfig::default().input_limit,
-				limit => limit,
-			},
-			..EngineConfig::default()
-		});
+		let engine = Engine::new(engine_config);
 		let (mut shell, store) = match image {
 			None => {
 				let mut store = MemStore::new();
@@ -2645,8 +2650,12 @@ mod tests {
 		let gates = tempfile::tempdir().unwrap();
 		let mut gate = crate::testkit::child::Gate::new();
 		gate.link(&gates.path().join("finish"));
+		// The tool's bound is the fixtures' lifetime, past the bound per
+		// test (.config/nextest.toml): with `timeout 1` on a loaded host, the
+		// tool child's run ended after 1.7 s with status 143.
 		let script = format!(
-			"timeout 1 /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			"timeout {} /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			crate::testkit::child::LIFETIME.as_secs(),
 			crate::testkit::child::AWAIT_GATE,
 			gates.path().join("finish").display()
 		);
@@ -2656,21 +2665,25 @@ mod tests {
 			text_capture: true,
 			..RunOptions::new(script.as_str())
 		};
+		// The root waits at the gate, so the first RunEnd is the tool
+		// child's, whatever its status. The probe opens the gate before it
+		// asserts, so a wrong status fails the row instead of hanging it.
 		let probe = async {
-			loop {
+			let (status, snapshot) = loop {
 				let snapshot = trace.snapshot();
-				if snapshot
-					.history
-					.iter()
-					.any(|entry| matches!(entry.data, HistoryData::RunEnd { status: 0 }))
-				{
-					assert_eq!(snapshot.status, None, "a tool child cannot complete the root snapshot");
-					assert_eq!(trace_output(&snapshot), "hi");
-					gate.open();
-					break;
+				let status = snapshot.history.iter().find_map(|entry| match entry.data {
+					HistoryData::RunEnd { status } => Some(status),
+					_ => None,
+				});
+				if let Some(status) = status {
+					break (status, snapshot);
 				}
-				tokio::task::yield_now().await;
-			}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			};
+			gate.open();
+			assert_eq!(status, 0, "the tool child's run did not end with status 0");
+			assert_eq!(snapshot.status, None, "a tool child cannot complete the root snapshot");
+			assert_eq!(trace_output(&snapshot), "hi");
 		};
 		let (captured, ()) = tokio::join!(capture(&mut session, options), probe);
 		assert_eq!(captured.outcome.status, 1);

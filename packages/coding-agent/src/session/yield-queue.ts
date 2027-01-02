@@ -34,7 +34,8 @@ interface StoredDispatcher {
 	skipIdleFlush?: boolean;
 }
 
-interface StoredEntry {
+/** A queued entry with its receipt, as {@link YieldQueue.takeEntries} hands it back. */
+export interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
@@ -256,6 +257,28 @@ export class YieldQueue {
 		return built.message;
 	}
 
+	/**
+	 * Remove the entries of `kind` whose value `pick` selects and hand them back, receipts and all, for {@link restore}.
+	 * One that its dispatcher calls stale is rejected instead, as {@link take} drops it: a `wait` has returned it, say.
+	 */
+	takeEntries(kind: string, pick: (value: unknown) => boolean): StoredEntry[] {
+		const entries = this.#entries.get(kind) ?? [];
+		const taken = entries.filter(entry => pick(entry.value));
+		this.#entries.set(
+			kind,
+			entries.filter(entry => !taken.includes(entry)),
+		);
+		return this.#withoutStale(kind, this.#dispatchers.get(kind), taken);
+	}
+
+	/** Queue again entries {@link takeEntries} took, each value as `update` rewrites it, with their receipts. */
+	restore(kind: string, entries: readonly StoredEntry[], update: (value: unknown) => unknown): void {
+		for (const entry of entries) {
+			if (this.#enqueue(kind, { ...entry, value: update(entry.value) })) continue;
+			entry.reject?.(new Error(`Yield queue entry ignored for unregistered kind: ${kind}`));
+		}
+	}
+
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
 	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
 	clear(kind?: string): void {
@@ -297,26 +320,31 @@ export class YieldQueue {
 		return entries;
 	}
 
-	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {
+	/** `entries` without those the dispatcher of `kind` calls stale, each of which is rejected. */
+	#withoutStale(kind: string, dispatcher: StoredDispatcher | undefined, entries: StoredEntry[]): StoredEntry[] {
+		if (!dispatcher?.isStale) return entries;
 		const survivors: StoredEntry[] = [];
 		for (const entry of entries) {
-			if (dispatcher.isStale) {
-				let stale: boolean;
-				try {
-					stale = dispatcher.isStale(entry.value);
-				} catch (error) {
-					const staleError = toError(error);
-					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
-					continue;
-				}
-				if (stale) {
-					entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
-					continue;
-				}
+			let stale: boolean;
+			try {
+				stale = dispatcher.isStale(entry.value);
+			} catch (error) {
+				const staleError = toError(error);
+				entry.reject?.(staleError);
+				logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
+				continue;
+			}
+			if (stale) {
+				entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
+				continue;
 			}
 			survivors.push(entry);
 		}
+		return survivors;
+	}
+
+	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {
+		const survivors = this.#withoutStale(kind, dispatcher, entries);
 		if (survivors.length === 0) return null;
 		try {
 			const message = dispatcher.build(survivors.map(entry => entry.value));

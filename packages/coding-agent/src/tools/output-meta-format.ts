@@ -1,4 +1,4 @@
-import { formatBytes, spillUrl } from "@oh-my-pi/pi-utils";
+import { formatBytes, isRecord, spillUrl } from "@oh-my-pi/pi-utils";
 import { formatGroupedFiles } from "./grouped-file-output";
 import type { OutputArtifactError } from "./streaming-output";
 
@@ -75,6 +75,96 @@ export interface OutputMeta {
 	diagnostics?: { summary: string; messages: string[] };
 	limits?: LimitsMeta;
 	minimized?: MinimizedMeta;
+}
+
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isString = (value: unknown): value is string => typeof value === "string";
+/** Absent, null, or of the checked shape. */
+const optional = (value: unknown, check: (value: unknown) => boolean): boolean => value == null || check(value);
+const isLineRange = (value: unknown): boolean => isRecord(value) && isNumber(value.start) && isNumber(value.end);
+const oneOf =
+	(...allowed: string[]) =>
+	(value: unknown): boolean =>
+		typeof value === "string" && allowed.includes(value);
+
+function isTruncationMeta(value: unknown): value is TruncationMeta {
+	return (
+		isRecord(value) &&
+		oneOf("head", "tail", "middle")(value.direction) &&
+		oneOf("lines", "bytes", "middle")(value.truncatedBy) &&
+		isNumber(value.totalLines) &&
+		isNumber(value.totalBytes) &&
+		isNumber(value.outputLines) &&
+		isNumber(value.outputBytes) &&
+		optional(value.maxBytes, isNumber) &&
+		optional(value.shownRange, isLineRange) &&
+		optional(value.headRange, isLineRange) &&
+		optional(value.tailRange, isLineRange) &&
+		optional(value.elidedBytes, isNumber) &&
+		optional(value.elidedLines, isNumber) &&
+		optional(value.artifactId, isString) &&
+		optional(value.artifactElidedBytes, isNumber) &&
+		optional(value.nextOffset, isNumber) &&
+		optional(value.partialLine, v => typeof v === "boolean")
+	);
+}
+
+function readLimitsMeta(value: unknown): LimitsMeta | undefined {
+	if (!isRecord(value)) return undefined;
+	const limits: LimitsMeta = {};
+	const { matchLimit, resultLimit, headLimit, columnTruncated: c } = value;
+	if (isRecord(matchLimit) && isNumber(matchLimit.reached) && isNumber(matchLimit.suggestion)) {
+		limits.matchLimit = { reached: matchLimit.reached, suggestion: matchLimit.suggestion };
+	}
+	if (
+		isRecord(resultLimit) &&
+		isNumber(resultLimit.reached) &&
+		optional(resultLimit.suggestion, isNumber) &&
+		optional(resultLimit.requested, isNumber)
+	) {
+		limits.resultLimit = resultLimit as LimitsMeta["resultLimit"];
+	}
+	if (isRecord(headLimit) && isNumber(headLimit.reached) && isNumber(headLimit.suggestion)) {
+		limits.headLimit = { reached: headLimit.reached, suggestion: headLimit.suggestion };
+	}
+	if (
+		isRecord(c) &&
+		isNumber(c.maxColumn) &&
+		optional(c.unit, oneOf("bytes", "chars")) &&
+		optional(c.artifactId, isString) &&
+		optional(c.artifactElidedBytes, isNumber) &&
+		optional(c.lines, v => isRecord(v) && isNumber(v.first) && isNumber(v.last)) &&
+		optional(c.selectorBase, isString) &&
+		optional(c.rawByteCap, isNumber)
+	) {
+		limits.columnTruncated = c as LimitsMeta["columnTruncated"];
+	}
+	return Object.keys(limits).length > 0 ? limits : undefined;
+}
+
+/**
+ * The parts of `value` that {@link formatOutputNotice} can format, each kept only when it has the shape
+ * {@link OutputMeta} gives it; undefined when none does. For metadata from outside omp's own tools (an
+ * extension's `details.meta`), whose unrelated fields must not break the notice.
+ */
+export function readOutputMeta(value: unknown): OutputMeta | undefined {
+	if (!isRecord(value)) return undefined;
+	const meta: OutputMeta = {};
+	if (isTruncationMeta(value.truncation)) meta.truncation = value.truncation;
+	if (oneOf("open", "write", "flush", "end")(value.artifactError)) {
+		meta.artifactError = value.artifactError as OutputArtifactError;
+	}
+	const source = value.source;
+	if (isRecord(source) && oneOf("path", "url", "internal", "report")(source.type) && isString(source.value)) {
+		meta.source = source as SourceMeta;
+	}
+	const limits = readLimitsMeta(value.limits);
+	if (limits) meta.limits = limits;
+	const d = value.diagnostics;
+	if (isRecord(d) && isString(d.summary) && Array.isArray(d.messages) && d.messages.every(isString)) {
+		meta.diagnostics = { summary: d.summary, messages: d.messages };
+	}
+	return meta.truncation || meta.artifactError || meta.limits || meta.diagnostics ? meta : undefined;
 }
 
 // Split on the first `:digits:digits` boundary to separate path from the rest.

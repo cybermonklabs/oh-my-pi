@@ -2051,23 +2051,44 @@ export function resolveSessionModelSelector(
 	return options?.keyless || modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
+const SESSION_MODEL_RESTORE_WAIT_MS = 3_000;
+
 /**
- * Discovery-backed providers (models.yml `discovery:` or extension
- * `fetchDynamicModels`) that could still supply one of the saved selectors
- * after a provider-scoped refresh. Disabled providers are skipped.
+ * After the saved selectors missed the static and cached catalog, refresh the
+ * providers that could still supply one of them: discovery-backed providers
+ * (models.yml `discovery:` or extension `fetchDynamicModels`), and signed-in
+ * built-in model managers, whose cached list is missing on the first start of
+ * a new build. `extraProviders` (the chain targets a removed provider's saved
+ * model may move to) are refreshed in the same pass. Disabled providers are
+ * skipped. A fetch already running for one of them (the background refresh's)
+ * is shared, not repeated. A session that can go on with another model
+ * (`canFallBack`) waits for the pass at most 3 s, token exchange included; one that
+ * would refuse waits for the whole pass. A provider that failed or outlasted
+ * that wait within the last minute is not asked again. Resolves `false` when
+ * it asked no provider, so the caller need not retry.
  */
-export function sessionModelDiscoveryProviders(
+export async function refreshSessionModelProviders(
 	modelRegistry: ModelRegistry,
 	selectors: readonly string[],
 	disabledProviders: ReadonlySet<string>,
-): Set<string> {
+	extraProviders: Iterable<string> = [],
+	canFallBack = true,
+): Promise<boolean> {
 	const providers = new Set<string>();
 	for (const selector of selectors) {
 		const parsed = parseSessionModelSelector(modelRegistry, selector);
-		const provider = parsed && modelRegistry.getDiscoveryProviderId(parsed.provider);
+		const provider =
+			parsed &&
+			(modelRegistry.getDiscoveryProviderId(parsed.provider) ??
+				modelRegistry.getBuiltInDiscoveryProviderId(parsed.provider));
 		if (provider && !disabledProviders.has(provider)) providers.add(provider);
 	}
-	return providers;
+	for (const provider of extraProviders) if (!disabledProviders.has(provider)) providers.add(provider);
+	if (providers.size === 0) return false;
+	return modelRegistry.refreshForSessionModelRestore(
+		providers,
+		canFallBack ? SESSION_MODEL_RESTORE_WAIT_MS : undefined,
+	);
 }
 
 /**

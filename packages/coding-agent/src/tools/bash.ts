@@ -92,7 +92,7 @@ import { O2CTL_COMMAND, o2ctlNamespaces, shellCommandsWithO2ctl } from "../o2ctl
 import { canLaunchNamed, canManageServices } from "../o2ctl/services";
 import { formatArtifactErrorNotice } from "./output-meta-format";
 import { formatOutputNotice } from "./output-meta-format";
-import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
+import { isProgrammaticCall, outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	bashApprovalDialect,
@@ -652,6 +652,15 @@ function formatShellResetNotice(result: BashResult | BashInteractiveResult, sess
 
 function normalizeResultOutput(result: BashResult | BashInteractiveResult): string {
 	return result.output || "";
+}
+
+/**
+ * Result text from the output line and the notice blocks after it, each block led by a blank line. An empty output
+ * line (a program gets the output as printed) drops with the blank line after it, so the text does not start with
+ * two newlines.
+ */
+function joinOutputLines(lines: readonly string[]): string {
+	return (lines[0] === "" ? lines.slice(2) : lines).join("\n");
 }
 
 /**
@@ -1344,6 +1353,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			sessionEnv: Record<string, string>;
 			timeoutMs: number | undefined;
 			signal: AbortSignal | undefined;
+			/** A program parses the result: no `Image saved:` link lines (see {@link runInteractiveBashPty}). */
+			keepRawOutput?: boolean;
 			sanitizeOutput?: (text: string) => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
@@ -1365,6 +1376,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				env: { ...seed.env, ...run.sessionEnv },
 				timeoutMs: run.timeoutMs,
 				signal: run.signal,
+				keepRawOutput: run.keepRawOutput,
 				allocateArtifact: this.session.allocateOutputArtifact,
 				sanitizeOutput: run.sanitizeOutput,
 				onStart: pid => {
@@ -1458,14 +1470,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (safeOutput !== result.output) result = { ...result, output: safeOutput };
 		const command = sanitizeOutput?.(options.command) ?? options.command;
 
+		// A program parses the result: it gets the output as the command printed it, and none of the notices that
+		// only tell the model what it already has in details (wall time, jobs) or in its own command (exit, cd, set -e).
+		const programmatic = options.programmatic === true;
 		const shaped =
-			options.toolCallId === undefined || options.programmatic
+			options.toolCallId === undefined || programmatic
 				? undefined
 				: await this.#shapeOutput(result, options.toolCallId, command);
-		const outputLines = [shaped?.text ?? this.#formatResultOutput(result)];
+		const outputLines = [
+			shaped?.text ?? (programmatic ? normalizeResultOutput(result) : this.#formatResultOutput(result)),
+		];
 		const notices: string[] = [];
 		const wallTimeMs = options.wallTimeMs;
-		const wallTimeNoticeEmitted = wallTimeMs !== undefined && wallTimeMs >= WALL_TIME_NOTICE_MIN_MS;
+		const wallTimeNoticeEmitted = !programmatic && wallTimeMs !== undefined && wallTimeMs >= WALL_TIME_NOTICE_MIN_MS;
 		if (wallTimeNoticeEmitted) {
 			notices.push(formatWallTimeNotice(wallTimeMs));
 		}
@@ -1474,7 +1491,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notice) notices.push(notice);
 			}
 		}
-		if ("exited" in result && result.exited) notices.push(ENDED_BY_EXIT_NOTICE);
+		if (!programmatic && "exited" in result && result.exited) notices.push(ENDED_BY_EXIT_NOTICE);
 		const outputIncomplete = "outputIncomplete" in result && result.outputIncomplete === true;
 		if (outputIncomplete) {
 			// executeBash leads its output with this notice; output shaped from the artifact does not carry it.
@@ -1482,22 +1499,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const lead = outputLines[0];
 			if (lead !== notice && !lead.startsWith(`${notice}\n`)) notices.push(notice);
 		}
-		const resetNotice = formatShellResetNotice(result, this.session.cwd);
+		const resetNotice = programmatic ? undefined : formatShellResetNotice(result, this.session.cwd);
 		if (resetNotice) notices.push(resetNotice);
 		const fork = "fork" in result ? result.fork : undefined;
 		if (fork && !fork.carried) notices.push(FORK_STATE_LOST_NOTICE);
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
-		if (published?.length) {
+		if (published?.length && !programmatic) {
 			const lifecycle = this.session.backgroundLifecycle;
 			notices.push(
 				shellJobNotice(published, lifecycle === "interactive", reapsBackground(lifecycle, this.session.settings)),
 			);
 		}
-		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
+		if (fork?.jobs && !programmatic) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.
 		if (failedExit && !shaped?.text?.startsWith("[exit code ")) outputLines.push("", formatExitCodeNotice(exitCode));
-		const outputText = outputLines.join("\n");
+		const outputText = joinOutputLines(outputLines);
 
 		// Timeouts are not failures — the command ran its course. Return an error
 		// result (isError=true for the model) but flag timedOut so the renderer
@@ -1508,6 +1525,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const details: BashToolDetails = { wallTimeNoticeEmitted };
 		if (published?.length) details.backgroundJobs = published;
+		if (fork?.jobs) details.forkJobsInvisible = true;
 		if (timeoutSec === undefined) {
 			details.timeoutDisabled = true;
 		} else {
@@ -1554,7 +1572,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (lead !== `[${message}]` && !lead.startsWith(`[${message}]\n`)) {
 				outputLines.push("", `[${message}]`);
 			}
-			const timeoutOutputText = await enforceInlineByteCap(outputLines.join("\n"), inlineCap);
+			const timeoutOutputText = await enforceInlineByteCap(joinOutputLines(outputLines), inlineCap);
 			const timeoutBuilder = toolResult(details).content([
 				{ type: "text", text: timeoutOutputText },
 				...(result.images ?? []),
@@ -1701,6 +1719,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		toolCommands: readonly string[];
 		/** Tool context the run's tool commands execute under. */
 		context?: AgentToolContext;
+		/** A program parses the result (see `AgentToolContext.programmatic`), as the call resolved it. */
+		programmatic: boolean;
 		/** A tool command is about to ask the user for approval while the call still waits on the run. */
 		onApprovalPrompt?: () => void;
 		/** A tool command waits on a user's verdict while the call still waits on the run; returns its release. */
@@ -1826,6 +1846,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
 						minimize: !nativeShapingOff(this.session),
+						// A program gets the raw output, not the minimizer's summary.
+						keepRawOutput: options.programmatic,
 						sessionKey: options.sessionId,
 						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
 						timeout: options.timeoutMs ?? 0,
@@ -1915,7 +1937,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notices,
 						wallTimeMs,
 						toolCallId: options.toolCallId,
-						programmatic: options.context?.programmatic === true,
+						programmatic: options.programmatic,
 						toolCommands: toolCommandRecorder.list(),
 						access,
 					});
@@ -2047,6 +2069,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// Whether a program parses this call's result, resolved once: the job callback may run outside the call's scope.
+		const programmatic = isProgrammaticCall(ctx, toolCallId);
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2291,7 +2315,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
 		// Only a supplied timeout can be clamped; a capped default is not a request (#24003).
-		if (rawTimeout !== undefined && timeoutSec !== undefined && timeoutSec !== rawTimeout) {
+		// A program reads the clamp from details (`timeoutSeconds`, `requestedTimeoutSeconds`).
+		if (rawTimeout !== undefined && timeoutSec !== undefined && timeoutSec !== rawTimeout && !programmatic) {
 			pendingNotices.push(formatTimeoutClampNotice(rawTimeout, timeoutSec));
 		}
 
@@ -2330,6 +2355,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCallId,
 				toolCommands: toolCommandNameList,
 				context: ctx,
+				programmatic,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
 				onAwaitingVerdict: () => verdictHold.acquire(),
 				liveOutput,
@@ -2451,6 +2477,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sessionEnv,
 					timeoutMs,
 					signal,
+					keepRawOutput: programmatic,
 					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
 					sanitizeOutput,
 				})
@@ -2461,6 +2488,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: sessionEnv,
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
+					// A program gets the raw output, not the minimizer's summary.
+					keepRawOutput: programmatic,
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
 					timeout: timeoutMs ?? 0,
 					deadline,
@@ -2552,7 +2581,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
-			programmatic: ctx?.programmatic === true,
+			programmatic,
 			sanitizeOutput,
 			access,
 		});

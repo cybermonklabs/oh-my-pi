@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from "bun:test";
 import type { EventEmitter } from "node:events";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -22,12 +22,14 @@ import {
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
+import * as textPrediction from "@oh-my-pi/pi-coding-agent/predict/client";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
@@ -114,6 +116,16 @@ describe("outer startup collaboration gate", () => {
 		const originalIsTTY = process.stdin.isTTY;
 		resetSettingsForTest();
 		await initTheme();
+		const project = TempDir.createSync("omp-outer-gate-");
+		// Runs when the row ends, also when its setup throws before the try below: back to the original project
+		// dir first, since Windows cannot delete the process cwd, then the temp tree.
+		onTestFinished(() => {
+			setProjectDir(originalProject);
+			project.removeSync();
+		});
+		// Set before the session exists: its in-memory session manager takes the project dir as its cwd, and the
+		// mode's mention cache reads that repository's git status, which in the runner's checkout can outlive the file.
+		setProjectDir(project.path());
 		const testSession = await createTestSession({
 			inMemory: true,
 			settingsOverrides: {
@@ -122,12 +134,14 @@ describe("outer startup collaboration gate", () => {
 				"collab.webUrl": "https://collab.example",
 			},
 		});
-		setProjectDir(testSession.tempDir);
-		const activeSettings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+		const activeSettings = await Settings.init({ inMemory: true, cwd: project.path() });
 		for (const flag of [cfgStartupCheckUpdate, cfgStartupSetupWizard, cfgStartupShowSplash])
 			flag.override(activeSettings, false);
 		cfgStartupChangelogMode.override(activeSettings, "hidden");
 		cfgMarketplaceAutoUpdate.override(activeSettings, "off");
+		// The mesh is not under test: main would join it and start the per-user daemon, which outlives the
+		// file's end.
+		cfgTaskCrossInstance.override(activeSettings, false);
 		installInMemoryRelay();
 		const publish = registry.publishCollabHost;
 		vi.spyOn(registry, "publishCollabHost").mockImplementation((source, options) =>
@@ -281,8 +295,6 @@ describe("outer startup collaboration gate", () => {
 			vi.restoreAllMocks();
 			uninstallInMemoryRelay();
 			authStorage.close();
-			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
-			setProjectDir(originalProject);
 			await testSession.cleanup();
 			resetSettingsForTest();
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
@@ -297,11 +309,19 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let project: TempDir;
+	let originalProject: string;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
 		initTheme();
-		settings = await Settings.init({ inMemory: true });
+		// A project of the test's own: the session, its composer's git mentions and the status line read the project
+		// directory, which is otherwise the runner's checkout, where a `git status` still running at the file's end
+		// outlives it.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("omp-prepaint-");
+		setProjectDir(project.path());
+		settings = await Settings.init({ inMemory: true, cwd: project.path() });
 		config = {
 			quiet: cfgStartupQuiet.get(settings),
 			composerShape: cfgComposerShape.get(settings),
@@ -314,15 +334,21 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
@@ -849,6 +875,19 @@ describe("early Enter without a prepaint frame, as on --resume", () => {
 
 		expect(await mode.getUserInput()).toEqual(expect.objectContaining({ text: "alpha" }));
 		expect(mode.composer.text()).toBe("");
+	});
+
+	it("asks no word predictor while a word is typed", async () => {
+		// The word predictor runs in the per-user daemon, which outlives the test file; it is not under test. The mode's
+		// provider asks for a backend on each render of a word unless completion is off, whatever the predictor holds.
+		const backend = vi.spyOn(textPrediction, "textPredictionBackend");
+		h = await createModeHarness({ startTerminal: true });
+		const { mode, term } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		term.type("alpha");
+		await term.waitFor(() => mode.composer.text() === "alpha");
+		await term.settle();
+		expect(backend).not.toHaveBeenCalled();
 	});
 
 	/**

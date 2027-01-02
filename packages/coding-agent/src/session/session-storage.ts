@@ -472,7 +472,9 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
  * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * time under a new lease check. A SQL directory delete that found a session
+ * under a new lease at each of its attempts refuses with it too, `message`
+ * saying so: `path` and `sessionId` name the last such session.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -481,9 +483,10 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, message?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			message ??
+				`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
@@ -1177,9 +1180,11 @@ export interface SessionStorage {
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
 	 * {@link readTextSlices} windows. Optional: backends without cheap full scans
-	 * omit it and callers keep the window evidence.
+	 * omit it and callers keep the window evidence. `headBytes` is where the
+	 * caller expects `visit` to stop: a store that fetches in large stored parts
+	 * asks for that many bytes first, and reads on only when `visit` does.
 	 */
-	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
+	scanLines?(path: string, visit: (line: string) => boolean, headBytes?: number): Promise<void>;
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
@@ -1342,6 +1347,17 @@ export interface SessionStorage {
 	 * every failure of any session and logs the first.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
+	/**
+	 * {@link drain} of `path` for the writes queued on it when this is called:
+	 * a write queued after the call is not waited for, and its failure stays
+	 * for the next drain of `path`. Rejects as `drain(path)` does. For a
+	 * session that waits for its own writes while it keeps writing (a flush):
+	 * `drain(path)` waits until nothing is queued on `path`, which such a
+	 * session can put off for as long as it writes. A close, move, switch or
+	 * claim release, which must not miss a later write, uses `drain(path)`.
+	 * A store whose writes are complete when the call returns omits it.
+	 */
+	drainQueued?(path: string): Promise<void>;
 	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.

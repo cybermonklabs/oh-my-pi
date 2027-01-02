@@ -101,6 +101,7 @@ import {
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
+	refreshSessionModelProviders,
 	resolveAllowedModels,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
@@ -108,7 +109,6 @@ import {
 	resolveModelRoleValue,
 	type RestoredSessionModel,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
@@ -3987,37 +3987,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
-				// belongs to a discovery-backed provider that hasn't been fetched
-				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
-				// before resume silently downgrades to the default role. The
-				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh. Where a removed provider's
-				// saved model may move, the same pass fetches its chain targets.
-				const disabledProviders = disabledProviderIds(settings);
+				// belongs to a provider whose discovery could list it (models.yml
+				// `discovery:`, extension `fetchDynamicModels`, or a built-in model
+				// manager whose cached list this build lacks), run a cache-aware,
+				// provider-scoped discovery pass and retry before resume silently
+				// downgrades to the default role. The pass skips the static reload
+				// and all-other-runtime restore performed by `refreshProvider`, so
+				// unrelated runtime providers continue independently. Where a removed
+				// provider's saved model may move, the same pass fetches its chain targets.
+				// A resume that can fall back waits for it only briefly: nothing is drawn yet.
 				const mayMigrate = restoredSessionModelIndex < 0 && sessionModelRestoreRefuses;
-				const candidateProviders = sessionModelDiscoveryProviders(
-					modelRegistry,
-					retryCandidates,
-					disabledProviders,
-				);
+				const migrationProviders = new Set<string>();
 				if (mayMigrate) {
 					for (const selector of retryCandidates) {
 						for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
-							if (!disabledProviders.has(provider)) candidateProviders.add(provider);
+							migrationProviders.add(provider);
 						}
 					}
 				}
-				let restored = false;
-				if (candidateProviders.size > 0) {
-					// This skips the static reload and all-other-runtime restore
-					// performed by `refreshProvider`, so unrelated runtime providers
-					// continue independently.
-					await logger.time("restoreSessionModelDiscoveryFallback", () =>
-						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
-					);
-					restored = restoreSessionModel();
-				}
+				const refreshed = await logger.time("restoreSessionModelDiscoveryFallback", () =>
+					refreshSessionModelProviders(
+						modelRegistry,
+						retryCandidates,
+						disabledProviderIds(settings),
+						migrationProviders,
+						restoredSessionModelIndex >= 0 || !sessionModelRestoreRefuses,
+					),
+				);
+				const restored = refreshed && restoreSessionModel();
 				if (!restored && mayMigrate) migrateRetiredSessionModel();
 			}
 		}

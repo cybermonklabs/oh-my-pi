@@ -865,6 +865,25 @@ describe("live Cursor focus recovery without another delta", () => {
 		expect(count(ctx, "SECOND_APPEND")).toBe(1);
 	});
 
+	it("gives a catch-up that keeps meeting new rows to a full replay, which shows each row once", async () => {
+		const messages = [user("PARKED_PREFIX", 1)];
+		const { ctx, focus } = createFixture(makeSession(messages, false));
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		messages.push(reply("APPEND_0_END [link](link.md)", 2));
+		// Each link check, in each pass of the catch-up and of the replay after it, meets one more row without events.
+		let saved = 0;
+		ctx.resolveAssistantMessageLinkHrefs = async () => {
+			if (saved < 8) messages.push(reply(`APPEND_${++saved}_END [link](link.md)`, 2 + saved));
+			return new Map();
+		};
+		await focus.unfocus();
+		const shown = Array.from({ length: saved + 1 }, (_, row) => count(ctx, `APPEND_${row}_END`));
+		expect(shown).toEqual(shown.map(() => 1));
+		// More rows than the catch-up's five passes met.
+		expect(saved).toBeGreaterThan(5);
+	});
+
 	async function roundTrip(main: SessionStub) {
 		const fixture = createFixture(main);
 		await fixture.focus.focusAgent("Worker");

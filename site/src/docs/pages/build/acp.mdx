@@ -230,6 +230,52 @@ omp reads the same settings in an editor as in the terminal: your global setting
 
 omp supports creating, listing, loading, resuming, forking, and closing sessions. It accepts images and embedded context in prompts, and MCP servers over stdio, HTTP, and SSE. It uses the client's file system and terminal capabilities when the client advertises them, and it requests permission through the standard permission request. Message schemas are in the [ACP specification](https://agentclientprotocol.com).
 
+### Turns that omp starts itself
+
+omp can start a turn that no `session/prompt` asked for, for example when a background job ends and the model reads its result, or when an extension sends a message that starts a turn. A client sees these turns only if it asks for them in `initialize`, with `agentTurns` under `clientCapabilities._meta.omp`:
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"omp":{"agentTurns":true}}}}}
+```
+
+omp grants the flag only for the value `true`. The `_meta` of the answer then holds `"omp":{"agentTurns":true}`, or `false` when the client sent `_meta.omp` without it. A client that sends no `_meta.omp` gets no `omp` key back.
+
+With the flag granted, omp sends three notifications of its own:
+
+| Method | Params | When |
+| --- | --- | --- |
+| `_omp/turn/start` | `sessionId`, `turnId`, `cause`, optional `detail` | Before the first update of a turn that no `session/prompt` owns |
+| `_omp/turn/end` | `sessionId`, `turnId`, `stopReason`, `moreWorkOwed`, optional `error` | After the last update of that turn |
+| `_omp/jobs` | `sessionId`, `jobs` | Each time the list of the session's background jobs changes |
+
+Between a start and its end, the turn sends the same `session/update` notifications as the turn of a prompt. Turns do not overlap: the next `_omp/turn/start` comes after the previous `_omp/turn/end`. omp sends the end after it writes the turn's messages to the session, also when that write fails, so a client that reads the saved session after the end finds the turn there unless the write failed.
+
+- `cause` is `"agent"` when the agent started the run. It is `"prompt"` for the rest of a run that a `session/prompt` started, after omp answered that prompt: a slash command can be answered before the run it starts has ended.
+- `detail` says what the turn opens with: `"message"` for a user message, or the custom type of the message, such as `"async-result"` for the result of a background job. It is left out when the turn does not open with such a message, and on a `"prompt"` turn.
+- `stopReason` has the values of a `session/prompt` answer: `end_turn`, `cancelled`, `max_tokens` or `refusal`. When the turn failed, `error` is the JSON-RPC error (`code`, `message`, `data`) that a prompt would fail with, and `stopReason` is `end_turn`.
+- `moreWorkOwed` is `true` when the agent stopped to wait for a subagent, a queued message, or a background job with a deadline: the turn that this work starts comes next. It is `false` on a cancelled turn. Other background work, such as a command left running with `&` in a `bash` call with no `timeout`, does not set it, but its result still starts a turn when it ends.
+- `jobs` is a list of objects with `id`, `type`, `label` and `startedAt`: one for each background job that runs, and one for each job that ended whose result is not in the conversation yet. `type` is `bash`, `task`, `eval` or `extension`, and `startedAt` is in Unix milliseconds. An empty list means that no job is left.
+
+A background job ends, and its result starts a turn:
+
+```json
+{"jsonrpc":"2.0","method":"_omp/turn/start","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","turnId":"019c625b-b900-4000-8000-000000000002","cause":"agent","detail":"async-result"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All 212 tests pass."},"messageId":"019c625b-b900-4000-8000-000000000003"}}}
+{"jsonrpc":"2.0","method":"_omp/turn/end","params":{"sessionId":"019c625b-b900-7000-8000-000000000001","turnId":"019c625b-b900-4000-8000-000000000002","stopReason":"end_turn","moreWorkOwed":false}}
+```
+
+While the flag is granted:
+
+- A `session/prompt` sent during such a turn waits for its `_omp/turn/end`, then runs as a turn of its own. omp does not cancel the agent's turn for it.
+- omp's `_session/steering` request sent during such a turn answers `injected`, and the model reads the text in that turn.
+- `session/cancel` stops the turn. Its `_omp/turn/end` has `stopReason: "cancelled"`.
+- A `session/prompt` whose run stops to wait for a background job is answered then. The job's result starts a turn of its own when the job ends.
+- A command left running with `&` in a `bash` call with neither `timeout` nor `notify` starts no turn when it succeeds within one second. As in the terminal, its result stays in `proc://`.
+- A turn that starts before the client has the session's ID, such as one that an extension starts when the session opens, is sent once the client has it.
+- After `session/close`, the session starts no more turns.
+
+A client that does not ask gets none of these notifications and sees no change. A `_session/steering` request sent while none of its prompts runs still answers `promptRequired`.
+
 ## Related
 
 <Cards>

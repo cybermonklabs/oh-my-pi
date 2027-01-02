@@ -154,6 +154,11 @@ export interface MentionPart {
 		signal: AbortSignal,
 		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null>;
+	/**
+	 * Optional step that answers after the final result and never holds it: the caller gets its answer as one more
+	 * partial while the request's signal is not aborted.
+	 */
+	queryLate?(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null>;
 	/** Optional non-blocking background cache warm. */
 	warm?(): void;
 }

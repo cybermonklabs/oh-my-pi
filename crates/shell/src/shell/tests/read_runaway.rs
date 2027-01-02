@@ -28,18 +28,18 @@ use super::*;
 use crate::cancel::AbortReason;
 
 /// The longest a run here may take unless it says otherwise.
-const BOUND: Duration = Duration::from_secs(60);
+pub(super) const BOUND: Duration = Duration::from_secs(60);
 
 /// What a bounded run gave: its result, its output (stdout and stderr) and
 /// how long it took.
-struct Ran {
-	output:  String,
-	elapsed: Duration,
+pub(super) struct Ran {
+	pub(super) output:  String,
+	pub(super) elapsed: Duration,
 }
 
 /// Run `command` in `cwd`, stopped by `cancel`, and wait for it at most
 /// `bound`. `None` when it did not report by then.
-fn run_within(
+pub(super) fn run_within(
 	command: &str,
 	cwd: Option<&std::path::Path>,
 	cancel: CancelToken,
@@ -76,14 +76,18 @@ fn run_within(
 }
 
 /// [`run_within`] [`BOUND`]; panics when the run did not report by then.
-fn run_bounded(command: &str, cwd: Option<&std::path::Path>, cancel: CancelToken) -> Ran {
+pub(super) fn run_bounded(
+	command: &str,
+	cwd: Option<&std::path::Path>,
+	cancel: CancelToken,
+) -> Ran {
 	run_within(command, cwd, cancel, BOUND)
 		.unwrap_or_else(|| panic!("{command}: the run did not end within {BOUND:?}"))
 }
 
 /// A token aborted `delay` from now, as the bash tool's cancel aborts a
 /// run.
-fn aborted_after(delay: Duration) -> CancelToken {
+pub(super) fn aborted_after(delay: Duration) -> CancelToken {
 	let mut token = CancelToken::default();
 	let abort = token.emplace_abort_token();
 	std::thread::spawn(move || {
@@ -109,7 +113,7 @@ fn cpu_time() -> Duration {
 
 /// The CPU time this process uses in the next 2 s: a read that goes on
 /// after its run reported keeps a worker thread busy, as in the incident.
-fn cpu_in_next_2s() -> Duration {
+pub(super) fn cpu_in_next_2s() -> Duration {
 	let before = cpu_time();
 	std::thread::sleep(Duration::from_secs(2));
 	cpu_time().saturating_sub(before)
@@ -337,7 +341,7 @@ const OWN_PROCESS_BOUND: Duration = Duration::from_secs(120);
 /// test-only input limit and tallies are the process's. A name that matches
 /// no test runs nothing and exits 0, so the count of tests run is checked
 /// too.
-fn in_own_process(test_name: &str, marker: &str) {
+pub(super) fn in_own_process(test_name: &str, marker: &str) {
 	let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
 		.args(["--exact", test_name, "--nocapture"])
 		.env(marker, "1")

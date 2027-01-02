@@ -7,6 +7,7 @@ import {
 	checkpointWal,
 	getHistoryDbPath,
 	isSqliteCorruptionError,
+	isTestRunnerOnRealAgentDir,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
@@ -416,13 +417,14 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/**
 	 * Opens the process-wide prompt history database. A corrupt store is
 	 * quarantined once and the rows it can still decode are copied into the
-	 * replacement.
+	 * replacement. A test on the developer's own agent dir ({@link isTestRunnerOnRealAgentDir})
+	 * that names no path gets a store in memory: it neither reads nor writes their history.db.
 	 */
-	static open(dbPath: string = getHistoryDbPath()): HistoryStorage {
+	static open(dbPath: string = isTestRunnerOnRealAgentDir() ? ":memory:" : getHistoryDbPath()): HistoryStorage {
 		const existing = HistoryStorage.#instance;
 		if (existing) return existing;
 
-		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+		if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
 		const { result: instance, backupPath } = HistoryStorage.#openRecovering(dbPath, db => {

@@ -48,6 +48,9 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
+	// The mesh is not under test: each runtime would join it and start the daemon of the runner's HOME,
+	// which outlives a quit by 3 to 18 s, past the file's end.
+	await Bun.write(path.join(cwd, "agent", "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 	const args = [
 		path.join(import.meta.dir, "../src/cli.ts"),
 		"--offline",

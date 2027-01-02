@@ -244,8 +244,10 @@ import {
 	visitSessionFile,
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
-// Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
+// Registers the compaction-change, cold-mark and date/cwd reminder record indexes before any manager creates its
+// indexes.
 import "./cold-mark-changes";
+import "./date-cwd-reminder";
 import {
 	type SessionEntryIndexHooks,
 	type SessionEntryIndexKind,
@@ -807,6 +809,13 @@ export function lastModelChangeRole(
 		return role;
 	}
 	return undefined;
+}
+
+/** A session's mode and whether it records a model, as its model context reads them. */
+export interface SessionModeFacts {
+	readonly mode: string;
+	readonly modeData: Record<string, unknown> | undefined;
+	readonly hasModel: boolean;
 }
 
 /** The model changes of one branch view, as far as it was read. */
@@ -3068,7 +3077,7 @@ export class SessionManager {
 		this.#moveWriter.freeze();
 		try {
 			this.#moveRollbackDirs = [this.#sessionDir, this.#cwd].filter(dir => dir && fs.existsSync(dir));
-			await this.flush();
+			await this.flush({ untilIdle: true });
 			if (this.#detachedWriterCloses?.size) await Promise.all(this.#detachedWriterCloses);
 			await this.#drainAndCloseWriter();
 			this.verifyProjectJournal([]);
@@ -3360,7 +3369,7 @@ export class SessionManager {
 			await this.#pendingWholeRewrite;
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#drainOwnWrites("queued");
 			});
 		} catch {}
 	}
@@ -8500,20 +8509,20 @@ export class SessionManager {
 	}
 
 	/**
-	 * {@link flush}, for a caller that leaves the session for another one. flush() only appends to a file it knows. Where
-	 * it knows none (the whole write was refused, or the load owes one) and storage is not proven to hold every entry,
-	 * this writes the session whole.
+	 * {@link flush} until the session file is idle, for a caller that leaves the session for another one. flush() only
+	 * appends to a file it knows. Where it knows none (the whole write was refused, or the load owes one) and storage is
+	 * not proven to hold every entry, this writes the session whole.
 	 */
 	async #flushForLeaving(): Promise<void> {
 		let failure: unknown;
 		try {
-			await this.flush();
+			await this.flush({ untilIdle: true });
 		} catch (error) {
 			failure = error;
 		}
 		if (!this.#exclusiveStop && this.#durable?.generation !== this.#entriesGeneration && this.#lacksEntries()) {
 			await this.#rewriteAtomically();
-			return this.flush();
+			return this.flush({ untilIdle: true });
 		}
 		if (failure !== undefined) throw failure;
 	}
@@ -9504,7 +9513,7 @@ export class SessionManager {
 				await this.#rewriteAtomically();
 				// The rewrite can queue appends for entries recorded while it
 				// published. Confirm those too before reporting the move complete.
-				await this.flush();
+				await this.flush({ untilIdle: true });
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
@@ -9525,7 +9534,7 @@ export class SessionManager {
 				this.#appendToCurrentSessionFile();
 				// Persistence failures are already latched and reported by the
 				// write path. Keep the move error rather than replacing it.
-				await this.flush().catch(() => undefined);
+				await this.flush({ untilIdle: true }).catch(() => undefined);
 			}
 			throw error;
 		} finally {
@@ -9776,13 +9785,21 @@ export class SessionManager {
 		else if (readAgain && this.#unreadFile === this.#sessionFile) this.#appendToCurrentSessionFile();
 	}
 
-	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false, readAgain = false): Promise<void> {
+	/**
+	 * {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. With
+	 * `drain` "queued" (a flush of a session that goes on) it waits for the writes queued when its drain begins; else,
+	 * as a close or switch does, for every write on the file, a later one too ({@link #drainOwnWrites}).
+	 */
+	async #healMissingEntriesAndSettle(
+		afterSeal = false,
+		readAgain = false,
+		drain: "queued" | "all" = "all",
+	): Promise<void> {
 		await this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal, readAgain), {
 			ignoreEpoch: true,
 		}).catch(() => undefined);
 		await this.#scheduleDiskWork(async () => {
-			await this.#drainOwnWrites();
+			await this.#drainOwnWrites(drain);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 	}
@@ -9805,9 +9822,14 @@ export class SessionManager {
 	 * Drain every path of {@link #ownWritePaths}, and any path that becomes one while they drain, each once; then
 	 * reject with the first failure a drain reported. A drain of one path never waits for another path's writes (see
 	 * {@link SessionStorage.drain}), so the session file's drain alone would let a flush during a move return while
-	 * the entries written at the destination are still queued, and miss their failure.
+	 * the entries written at the destination are still queued, and miss their failure. With `drain` "all" each path's
+	 * drain waits for a write queued while it waits too, until none is queued: a close, move, switch or exit, after
+	 * which nothing writes the session again, must not miss it. With "queued" ({@link SessionStorage.drainQueued})
+	 * only for the writes queued when it begins: a session that keeps writing, as a running agent does, would
+	 * otherwise keep its own wait going for as long as it writes.
 	 */
-	async #drainOwnWrites(): Promise<void> {
+	async #drainOwnWrites(drain: "queued" | "all" = "all"): Promise<void> {
+		const storage = this.#storage;
 		const drained = new Set<string>();
 		let failure: { error: unknown } | undefined;
 		let next = this.#ownWritePaths();
@@ -9815,7 +9837,7 @@ export class SessionManager {
 			for (const path of next) {
 				drained.add(path);
 				try {
-					await this.#storage.drain(path);
+					await (drain === "queued" && storage.drainQueued ? storage.drainQueued(path) : storage.drain(path));
 				} catch (error) {
 					failure ??= { error };
 				}
@@ -9826,7 +9848,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * Flush pending writes. Call before switching sessions or on shutdown.
+	 * Flush pending writes: wait until storage holds the entries appended before this call.
 	 * Entries storage is missing (an append that failed, a snapshot restored
 	 * past them) are written first. Rejects with the latched failure only
 	 * while storage is still not proven to hold every entry; content a failed
@@ -9839,9 +9861,21 @@ export class SessionManager {
 	 * move to a sibling and that sibling's artifact copy included. A session
 	 * that moves to a sibling meanwhile is flushed there. Entries a lock of the
 	 * lease row keeps out are waited for until they are stored or their deadline
-	 * passes (see {@link LeaseLockWait}).
+	 * passes (see {@link LeaseLockWait}). Each drain waits for the writes
+	 * queued on the session file when it begins, not for later ones, so a
+	 * session that keeps writing does not keep its flush waiting.
+	 *
+	 * A caller that leaves the session next, stops writing it, or lets another
+	 * reader open its file (a branch, a move, an exit, a fork into another
+	 * terminal, a /tan clone) passes `untilIdle`: each drain then waits for the
+	 * writes queued while it waits too, until none is queued on the file. An
+	 * entry appended during the flush could otherwise be refused after it
+	 * returns, when nothing writes the session to store that entry again, or
+	 * still be queued when the other reader reads the file.
 	 */
-	async flush(): Promise<void> {
+	async flush(options?: { untilIdle?: boolean }): Promise<void> {
+		const [generation, count] = [this.#entriesGeneration, this.#entries.length];
+		const drain = options?.untilIdle ? "all" : "queued";
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -9869,12 +9903,12 @@ export class SessionManager {
 			// flush() see the write durably visible to readers: this manager's own
 			// writes only, never another session's (see #drainOwnWrites).
 			await this.#scheduleDiskWork(async () => {
-				await this.#drainOwnWrites();
+				await this.#drainOwnWrites(drain);
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
 			if (this.#hasUnsavedEntries() && !waited && !this.#lockWait?.sends)
-				await this.#healMissingEntriesAndSettle(false, pass === 0);
+				await this.#healMissingEntriesAndSettle(false, pass === 0, drain);
 			if (
 				file === this.#sessionFile &&
 				!this.#parentMoveFollow &&
@@ -9889,6 +9923,14 @@ export class SessionManager {
 			await this.#scopeSettled();
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		// Another flush's heal may hand the entries appended before this call to the store again after the waits
+		// above: wait until the store takes or refuses them, not for an entry appended since. Nothing is awaited
+		// between this wait and the check below.
+		for (let durable = this.#durable; ; durable = this.#durable) {
+			const unconfirmed = durable?.generation === generation && durable.confirmed < count;
+			if (!unconfirmed || this.#pendingAppendConfirmations.size === 0) break;
+			await Promise.race(this.#pendingAppendConfirmations);
+		}
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
 
@@ -10023,21 +10065,21 @@ export class SessionManager {
 	flushSyncThenConfirm(): Promise<void> | undefined {
 		if (!this.#storage.defersSyncPublish) {
 			this.flushSync();
-			return this.#pendingWholeRewrite ? this.flush() : undefined;
+			return this.#pendingWholeRewrite ? this.flush({ untilIdle: true }) : undefined;
 		}
 		let flushed: Promise<void>;
 		try {
 			this.flushSync();
-			flushed = this.flush();
+			flushed = this.flush({ untilIdle: true });
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
 			// The drain hands back (and clears) the first failure of this manager's
 			// own writes, and the conflict latched first keeps that failure out of the
 			// persistence log: report it in place of the conflict when the flush fails too.
 			flushed = this.#drainOwnWrites().then(
-				() => this.flush(),
+				() => this.flush({ untilIdle: true }),
 				drainError =>
-					this.flush().catch(() => {
+					this.flush({ untilIdle: true }).catch(() => {
 						throw drainError;
 					}),
 			);
@@ -12571,6 +12613,22 @@ export class SessionManager {
 	/** What a build of this session's context passes to keep the prompts beside its archive between builds. */
 	get retainedPrompts(): NonNullable<BuildSessionContextOptions["retainedPrompts"]> {
 		return { slot: this.#retainedPromptsSlot, changeCount: this.changeCount };
+	}
+
+	/**
+	 * The mode, its data and whether a model is recorded, as {@link buildSessionContext} reads them, from the branch's
+	 * entries: the newest mode change, and any model change that names a model or assistant reply with a real model.
+	 */
+	modeFacts(): SessionModeFacts {
+		const branch = this.#index.branchView();
+		const last = branch.findLast((entry): entry is ModeChangeEntry => entry.type === "mode_change");
+		const hasModel = branch.some(
+			entry =>
+				(entry.type === "model_change" && !!entry.model) ||
+				(entry.type === "message" && entry.message.role === "assistant" && entry.message.model !== "<synthetic>"),
+		);
+		// A recorded plan pause already restored the normal tools and model.
+		return { mode: !last || last.mode === "plan_paused" ? "none" : last.mode, modeData: last?.data, hasModel };
 	}
 
 	/**

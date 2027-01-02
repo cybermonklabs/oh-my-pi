@@ -1436,6 +1436,18 @@ class FenceLockRefused extends Error {
 }
 
 /**
+ * A directory delete's lock took rows under leases its fences did not check: sessions another store committed under
+ * the directory after the delete's caller listed its paths, each named by one of its files and its session id. The
+ * delete's transaction is thrown away, having changed nothing, and the delete runs again with those leases' fences too
+ * (see {@link SqlSessionStorageBackend.remove}). Never leaves the store.
+ */
+class UnfencedRows extends Error {
+	constructor(readonly rows: ReadonlyArray<{ readonly file: string; readonly sessionId: string }>) {
+		super("SqlSessionStorage: a directory delete locked rows under leases it had not checked");
+	}
+}
+
+/**
  * A claim statement waited past its lock bound while the lease row still names this store, or the confirmation of a
  * lapsed claim did. Whose lock it was is unknown, so the claim is neither held nor refused. Never leaves the store: a
  * write that meets it fails with {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
@@ -3903,6 +3915,24 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
 		return [...super._openWork(files), ...releases];
 	}
+
+	/**
+	 * {@link IndexedSessionStorage.drainQueued}, then the claim releases that fence `path` and were in flight when this
+	 * was called, as {@link drain} of `path` waits for those; a release begun later is not waited for. Each wait
+	 * says so while it lasts (see {@link waitSaying}).
+	 */
+	override async drainQueued(path: string): Promise<void> {
+		let releases: Promise<void>[] | undefined = this.#backend.releasesInFlightFor(path);
+		try {
+			await super.drainQueued(path);
+		} finally {
+			await this.waitSaying({ path }, "the lease releases that fenced this path when the wait began", () => {
+				const work = releases ?? [];
+				releases = undefined;
+				return work;
+			});
+		}
+	}
 }
 
 /**
@@ -5011,6 +5041,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
 	}
 
+	/**
+	 * Every claim release in flight that fences `path` ({@link releaseInFlight}): the one that named it, and the latest
+	 * of its lease, which a later release of that lease can have begun under other paths.
+	 */
+	releasesInFlightFor(path: string): Promise<void>[] {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		const named = this.#releasesByPath.get(path);
+		const latest = leaseId === undefined ? undefined : this.#releases.get(leaseId);
+		return [...new Set([named, latest])].filter(release => release !== undefined);
+	}
+
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
 	claimLost(leaseId: string): boolean {
 		return this.#leases.get(leaseId)?.state === "lost";
@@ -5513,11 +5554,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
 	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease.
+	 * artifact) is under no lease. `startedAt` is the write's start, which
+	 * bounds the claims' wait ({@link #awaitClaims}).
 	 */
-	#fencesOf(files: readonly string[]): LeaseFence[] {
+	#fencesOf(files: readonly string[], startedAt = performance.now()): LeaseFence[] {
 		const fences: LeaseFence[] = [];
-		const startedAt = performance.now();
 		for (const file of files) {
 			const claim = this.#leasedPaths.get(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
@@ -5531,14 +5572,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Before a write's transaction: wait for each claim's statement, refusing
 	 * a claim another holder has; then, while a claim is lapsed (its last
 	 * answered heartbeat too old to prove it), wait for the next one to be
-	 * answered. Both waits end one expiry after the write's start, or at the
-	 * bound its session set ({@link boundLeaseWait}). A longer wait would hold
-	 * the write for an outage; past it a held claim's write runs, and the lease
-	 * row it checks decides, while a claim still unanswered behind a lock of
-	 * this store's own lease refuses the write as a timed out fence does. On
-	 * PostgreSQL the write of a lapsed claim confirms it first, after either
-	 * end of that wait (see {@link #confirmClaim}), and is refused the same
-	 * way while it cannot.
+	 * answered. The lapse wait ends one expiry after the write's start, or at
+	 * the bound its session set ({@link boundLeaseWait}); a claim statement
+	 * this write starts gets that deadline for its lock waits, bounded as
+	 * {@link #runClaim} bounds them (on MySQL 8 a new lease row's insert can
+	 * wait past it), and one already running when the write comes (started by
+	 * the claim or by an earlier write) is waited for until it answers, within
+	 * its own bounds. A longer wait would hold the write for an outage; past
+	 * it a held claim's write runs, and the lease row it checks decides, while
+	 * a claim still unanswered behind a lock of this store's own lease refuses
+	 * the write as a timed out fence does. On PostgreSQL the write of a lapsed
+	 * claim confirms it first, after either end of that wait (see
+	 * {@link #confirmClaim}), and is refused the same way while it cannot.
 	 */
 	async #awaitClaims(fences: readonly LeaseFence[]): Promise<void> {
 		for (const fence of fences) {
@@ -8664,7 +8709,51 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			dir === undefined
 				? undefined
 				: { dir, len: [...dir].length, stem: dir.slice(0, -1), dir_end: `${dir.slice(0, -1)}0` };
-		const fences = this.#fencesOf(paths);
+		// A store that claims sessions (a lease row on PostgreSQL and MySQL/MariaDB) fences every row the delete takes
+		// before it goes. An attempt checks the leases of `paths` first; its lock also takes each session another store
+		// committed under `dir` after the caller listed `paths`, whose lease can be none of those. Such an attempt
+		// changes nothing and ends (UnfencedRows), and the delete runs again with those leases checked too. Each attempt
+		// takes its fences before any session row, as every other write does (a claim, a heartbeat and the lease sweep
+		// lock lease rows alone), and waits for a claim of this store's before its transaction, never while it holds a
+		// row (#awaitClaims: a claim statement it starts gets the delete's deadline, counted from its start, for its
+		// lock waits, as #runClaim bounds them; one already running keeps its own bounds). A directory that gains a
+		// session under a new lease before every one of WRITE_ATTEMPTS attempts refuses the delete, as a lease check
+		// that could not finish, with a message that says so.
+		const startedAt = performance.now();
+		let fenced: readonly string[] = paths;
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt));
+				return;
+			} catch (err) {
+				if (!(err instanceof UnfencedRows)) throw err;
+				const [row] = err.rows;
+				if (attempt >= WRITE_ATTEMPTS && row && under) {
+					throw new SessionLeaseFenceTimeoutError(
+						row.file,
+						row.sessionId,
+						err,
+						undefined,
+						`The delete of ${under.dir} found a session under a lease it had not checked at each of its ` +
+							`${WRITE_ATTEMPTS} attempts, the last one session ${row.sessionId} at ${row.file}, so it was ` +
+							"refused. Nothing was deleted.",
+					);
+				}
+				fenced = [...fenced, ...err.rows.map(({ file }) => file)];
+			}
+		}
+	}
+
+	/**
+	 * One attempt of {@link remove} behind `fences`. On a store that claims sessions with lease rows it throws
+	 * {@link UnfencedRows}, changing nothing, when its lock takes a row under `under` whose lease none of `fences`
+	 * checks.
+	 */
+	async #removeFenced(
+		paths: string[],
+		under: UnderDirectory | undefined,
+		fences: readonly LeaseFence[],
+	): Promise<void> {
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
 		await this.#fencedTransaction("remove", fences, async transaction => {
@@ -8688,6 +8777,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lockedUnder = under
 				? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
 				: [];
+			// A row under a lease this attempt did not check goes only after an attempt that checks it (see remove).
+			// Elsewhere no fence checks a lease in the transaction (see #fencedTransaction), so none is looked for.
+			if (this.#gate === "row") {
+				const checked = new Set(fences.map(({ sessionId }) => sessionId));
+				const unfenced = this.#fencesOf(lockedUnder).filter(({ sessionId }) => !checked.has(sessionId));
+				if (unfenced.length > 0) throw new UnfencedRows(unfenced);
+			}
 			for (const path of ordered) this.#wrote(path);
 			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
 			// The staging sets the directory delete does not take: those of a path not under `dir`, and on

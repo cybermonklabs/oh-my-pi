@@ -15,6 +15,9 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 
 	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
+		// The mesh is not under test: joining it would start the per-user daemon, which outlives a quit by
+		// 3 to 18 s, past the file's end.
+		await Bun.write(path.join(sessionDir, "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "..", "dist", "cli.js")],
 			cwd: path.join(import.meta.dir, ".."),
@@ -123,6 +126,9 @@ describe.each([
 	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-fast-support-test-${Snowflake.next()}`);
 		await fs.promises.mkdir(sessionDir, { recursive: true });
+		// The mesh is not under test: joining it would start the per-user daemon, which outlives a quit by
+		// 3 to 18 s, past the file's end.
+		await Bun.write(path.join(sessionDir, "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
 			cwd: sessionDir,
@@ -167,7 +173,12 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 
 	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-fast-mode-test-${Snowflake.next()}`);
-		await Bun.write(path.join(sessionDir, "config.yml"), ["providers:", "  fireworksTier: priority", ""].join("\n"));
+		// `task.crossInstance: false`: the mesh is not under test, and joining it would start the per-user
+		// daemon, which outlives a quit by 3 to 18 s, past the file's end.
+		await Bun.write(
+			path.join(sessionDir, "config.yml"),
+			["providers:", "  fireworksTier: priority", "task:", "  crossInstance: false", ""].join("\n"),
+		);
 		// Startup discovery stays inside the temp dir: the developer's home and this repo's
 		// context, plugins, and model caches are not part of the contract and slow the cold start.
 		client = new RpcClient({

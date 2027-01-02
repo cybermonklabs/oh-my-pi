@@ -193,7 +193,7 @@ import {
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
+import { createTodoHudStateData, TODO_HUD_STATE_CUSTOM_TYPE, todoHudVisibility } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
 import { readArtifactText } from "../spotlight/sink";
@@ -267,7 +267,7 @@ import { CleanseCommandController } from "./controllers/cleanse-command-controll
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
-import { InputController } from "./controllers/input-controller";
+import { InputController, shouldSkipHistory } from "./controllers/input-controller";
 import { LiveCommandController } from "./controllers/live-command-controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
@@ -739,14 +739,10 @@ export function shouldEnterPlanModeOnStartup(
 	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntries">,
 	sessionSettings: Settings,
 ): boolean {
-	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
-	const hasExplicitMode = sessionManager.getEntries().some(entry => entry.type === "mode_change");
-	return (
-		!hasConversationContext &&
-		!hasExplicitMode &&
-		cfgPlanDefaultOnStartup.get(sessionSettings) &&
-		cfgPlanEnabled.get(sessionSettings)
-	);
+	// The settings first: with `plan.defaultOnStartup` off, the default, no context is built.
+	if (!cfgPlanDefaultOnStartup.get(sessionSettings) || !cfgPlanEnabled.get(sessionSettings)) return false;
+	if (sessionManager.getEntries().some(entry => entry.type === "mode_change")) return false;
+	return sessionManager.buildSessionContext().messages.length === 0;
 }
 
 /** Options for creating an InteractiveMode instance */
@@ -865,6 +861,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	isInitialized = false;
 	initialChatRendered = false;
 	#coldStoreWarningHolds = 0;
+	/** Warnings that wait for the session transition holding the view to end ({@link showWarningAfterTransition}). */
+	readonly #warningsAfterTransition: string[] = [];
 	readonly #coldStoreWarningBlocks = new WeakMap<ColdStoreNotice, WeakRef<TranscriptBlock>>();
 	isBashMode = false;
 	get toolOutputExpanded(): boolean {
@@ -3864,7 +3862,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
-	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
+	/**
+	 * Hand a prompt the session dropped before dispatch (never persisted) back to an empty editor of
+	 * the main view. The drop arrives asynchronously: a draft typed meanwhile, or a worker's, stays as
+	 * it is, a prompt nobody typed goes into the input history for this session (a typed one is there
+	 * already), and a status line says that it was not sent and, when it is there, where Up brings it back.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
@@ -3873,10 +3876,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
-			const restored = recoveredPrompt(prompt);
+		const restored = recoveredPrompt(prompt);
+		if (!this.focusedAgentId && !this.composer.text().trim()) {
 			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			return;
+		}
+		// Only a prompt typed in the editor comes with its document, and it is in the input history already.
+		// One nobody typed (scheduled, an extension's) goes there for this session only, follow-ups included,
+		// unless one of its texts is a command with a secret.
+		const texts = [prompt, ...(prompt.followUps ?? [])].map(item => (typeof item === "string" ? item : item.text));
+		const recall =
+			prompt.richText !== undefined ||
+			(!texts.some(text => shouldSkipHistory(text)) &&
+				this.composer.keepInHistory(restored.richText, restored.images, restored.links));
+		if (this.focusedAgentId) {
+			this.showStatus(`Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`);
+		} else {
+			this.showStatus(
+				`Prompt not sent.${recall ? " It is in the input history: empty the editor and press Up." : ""}`,
+			);
 		}
 	}
 
@@ -4566,7 +4584,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#syncTodoHudState(owner: AgentViewSession): void {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
-		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		// With no plan the HUD shows nothing, and setting the phases again reads the choice: no branch to read.
+		const persisted = phases.length > 0 ? todoHudVisibility(owner.sessionManager, phases) : undefined;
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
@@ -4920,12 +4939,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
-		const sessionContext = this.sessionManager.buildSessionContext();
+		const { mode, modeData, hasModel } = this.sessionManager.modeFacts();
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
-			sessionContext.mode === "vibe" &&
+			mode === "vibe" &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
 			this.#vibeModeOwnerScope.parentSessionFile === targetVibeScope.parentSessionFile;
@@ -4935,16 +4954,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#clearTransientModeState({
 			preserveVibe,
 			vibeScopeAlreadySuspended,
-			restorePlanModel: Object.keys(sessionContext.models).length === 0,
+			restorePlanModel: !hasModel,
 		});
 		await VibeSessionRegistry.global().rehydrate(vibeSession);
-		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
+		if (mode === "goal" || mode === "goal_paused") {
 			if (!cfgGoalEnabled.get(this.session.settings)) {
 				this.session.goalRuntime.clearAccounting();
 				this.sessionManager.appendModeChange("none");
 				return;
 			}
-			const goal = goalFromModeData(sessionContext.modeData);
+			const goal = goalFromModeData(modeData);
 			if (!goal) {
 				this.sessionManager.appendModeChange("none");
 				return;
@@ -4954,7 +4973,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.goalRuntime.clearAccounting();
 				return;
 			}
-			this.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
+			this.session.setGoalModeState({ enabled: mode === "goal", mode: "active", goal });
 			const restored = await this.session.goalRuntime.onThreadResumed({
 				preserveActiveGoal: options?.preserveActiveGoal,
 			});
@@ -4971,31 +4990,29 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		this.session.goalRuntime.clearAccounting();
-		if (sessionContext.mode === "vibe") {
+		if (mode === "vibe") {
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
 					persistModeChange: false,
-					previousTools: vibeToolsetLostToTeardown
-						? readPersistedToolNames(sessionContext.modeData?.previousTools)
-						: undefined,
+					previousTools: vibeToolsetLostToTeardown ? readPersistedToolNames(modeData?.previousTools) : undefined,
 				});
 			}
 			return;
 		}
-		if (sessionContext.mode === "precise") {
+		if (mode === "precise") {
 			await this.#enterPreciseMode({ persistModeChange: false });
 			return;
 		}
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
-			if (sessionContext.mode === "plan") {
+			if (mode === "plan") {
 				this.sessionManager.appendModeChange("none");
 			}
 			return;
 		}
-		if (sessionContext.mode === "plan") {
-			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			const prePlan = readPrePlanJournalData(sessionContext.modeData);
+		if (mode === "plan") {
+			const planFilePath = modeData?.planFilePath as string | undefined;
+			const prePlan = readPrePlanJournalData(modeData);
 			const previousModel = prePlan
 				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
 				: undefined;
@@ -7801,6 +7818,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
+		if (options?.preserveExistingChat && !options.inRebuild) return this.#focusController.replayStart(options);
 		// A focus switch replays another session's transcript: claim that session's link schemes first.
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
@@ -7814,8 +7832,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			[Symbol.dispose]: () => {
 				this.#coldStoreWarningHolds--;
 				this.#showColdStoreWarnings();
+				if (this.#coldStoreWarningHolds > 0) return;
+				for (const message of this.#warningsAfterTransition.splice(0)) this.showWarning(message);
 			},
 		};
+	}
+
+	showWarningAfterTransition(message: string): void {
+		if (this.#coldStoreWarningHolds > 0) this.#warningsAfterTransition.push(message);
+		else this.showWarning(message);
 	}
 
 	#showColdStoreWarnings(): void {
@@ -7849,6 +7874,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	transcriptMessages(): readonly AgentMessage[] {
 		return this.#uiHelpers.transcriptMessages();
+	}
+
+	replaysSettled(): Promise<void> {
+		return this.#uiHelpers.replaysSettled();
 	}
 
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {

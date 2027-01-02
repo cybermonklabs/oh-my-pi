@@ -2061,6 +2061,8 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		if (!record.session.isStreaming) {
+			// Nothing runs yet, but what already waits (a peer message in its delivery window) must not start a run now.
+			record.session.holdWaitingInput();
 			return;
 		}
 		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn):
@@ -2074,7 +2076,10 @@ export class AcpAgent implements Agent {
 			this.#cancelCleanupTimeoutMs,
 		);
 		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
+			await Promise.race([
+				record.session.abort({ reason: USER_INTERRUPT_LABEL, holdQueuedMessages: true }),
+				timeoutGate.promise,
+			]);
 		} catch (error: unknown) {
 			logger.warn("ACP cancel cleanup timed out; closing session", {
 				acpSessionId: record.protocolSessionId,
@@ -2165,7 +2170,7 @@ export class AcpAgent implements Agent {
 		);
 		try {
 			await Promise.all([
-				Promise.race([record.session.abort({ reason }), timeout]),
+				Promise.race([record.session.abort({ reason, holdQueuedMessages: true }), timeout]),
 				Promise.race([notifyOpenTools, timeout]).catch(() => {}),
 			]);
 		} finally {
@@ -2752,7 +2757,8 @@ export class AcpAgent implements Agent {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
 				throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${sessionId}`);
 			}
-			await loaded.session.sessionManager.flush();
+			// The fork is read from the session file: every write queued on it, a later one too, lands first.
+			await loaded.session.sessionManager.flush({ untilIdle: true });
 			const sessionPath = loaded.session.sessionManager.getSessionFile();
 			if (!sessionPath) {
 				throw new Error(`ACP session cannot be forked before it is persisted: ${sessionId}`);

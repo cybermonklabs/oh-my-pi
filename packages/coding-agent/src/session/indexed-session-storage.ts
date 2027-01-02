@@ -15,6 +15,7 @@ import {
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	SessionReadConflictError,
 	SessionWriteConflictError,
 	sessionTextLines,
 	type SessionLine,
@@ -1114,6 +1115,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
+	/** How many backend operations were queued ({@link #enqueuePaths}): {@link drainQueued} reads it as its cutoff. */
+	#queuedOps = 0;
+	/**
+	 * For each drain-tracked failure, the place in {@link #queuedOps} of the operation it failed on each of its paths
+	 * ({@link #noteFailure}). {@link drainQueued} leaves the failure of an operation queued after it was called for
+	 * the next drain of the path.
+	 */
+	readonly #failurePlaces = new WeakMap<Error, Map<string, number>>();
 	/**
 	 * Live optimistic index frames per path, oldest first. Every synchronous
 	 * index update whose backend op is still queued pushes a frame; settlement
@@ -1666,9 +1675,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
 		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
 		await this._settlePath(path);
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
-		if (own) throw own;
+		this.#throwFailureOf(path);
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
@@ -1755,6 +1762,69 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	protected async _settleQueuedNow(path: string): Promise<void> {
 		await Promise.allSettled([this.#awaitPath(path), this.#asyncWriteTail.get(path)]);
+	}
+
+	/**
+	 * {@link SessionStorage.drainQueued}: {@link drain} of `path` for the operations queued on it when this is called
+	 * ({@link _settleQueuedNow}). A write queued after the call is not waited for, so a session that keeps writing
+	 * cannot keep its own flush waiting; the failure of such a write stays for the next drain of `path`.
+	 * One wait can still reach past the call: an asynchronous write reserved before it waits, when its turn comes,
+	 * for the operations queued on `path` by then ({@link #reserveAsyncWrite}), later ones included. That adds at
+	 * most one such round for each reservation ahead at the call, and none for a write queued after the call.
+	 * The wait says so while it lasts (see {@link waitSaying}).
+	 */
+	async drainQueued(path: string): Promise<void> {
+		const cutoff = this.#queuedOps;
+		const queued = this._settleQueuedNow(path);
+		if (this.#pathPending.has(path) || this.#asyncWriteTail.has(path)) {
+			let once: Promise<void> | undefined = queued;
+			await this.waitSaying({ path }, "the writes queued for this path when the wait began", () => {
+				const work = once ? [once] : [];
+				once = undefined;
+				return work;
+			});
+		}
+		await queued;
+		this.#throwFailureOf(path, cutoff);
+	}
+
+	/**
+	 * Throw the failure a drain of `path` reports ({@link drain}): the first on `path` not reported before. With
+	 * `cutoff`, only the failure of an operation queued at or before that place in {@link #queuedOps}: a later one
+	 * stays for the next drain.
+	 */
+	#throwFailureOf(path: string, cutoff = Number.POSITIVE_INFINITY): void {
+		const own = this.#drainErrors.get(path);
+		if (own && this.#seenBy(own, cutoff, path)) {
+			this.#drainErrors.delete(path);
+			throw own;
+		}
+	}
+
+	/** Whether `error` failed an operation on `path` queued at or before place `cutoff` ({@link #failurePlaces}). */
+	#seenBy(error: Error, cutoff: number, path: string): boolean {
+		const place = this.#failurePlaces.get(error)?.get(path);
+		return place === undefined || place <= cutoff;
+	}
+
+	/**
+	 * Note `error` as seen at `place` on each of `paths` ({@link #failurePlaces}), where it was not seen before or, for
+	 * an operation that ran and failed with it, where it waits for no report. False for a `forwarded` failure, which
+	 * skipped the operation, when it was seen on every one of them: the failed operation ahead was noted with it.
+	 */
+	#noteFailure(error: Error, paths: readonly string[], place: number, forwarded: boolean): boolean {
+		let places = this.#failurePlaces.get(error);
+		if (!places) {
+			places = new Map();
+			this.#failurePlaces.set(error, places);
+		}
+		let fresh = !forwarded;
+		for (const path of paths) {
+			if (places.has(path) && (forwarded || this.#drainErrors.get(path) === error)) continue;
+			places.set(path, place);
+			fresh = true;
+		}
+		return fresh;
 	}
 
 	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
@@ -2406,19 +2476,49 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		// A backend without chunked reads is read whole once, as readText reads it.
-		const chunks = this.#backend.readChunks
-			? this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)
-			: [Buffer.from(await this.readText(path), "utf-8")];
+	async scanLines(path: string, visit: (line: string) => boolean, headBytes?: number): Promise<void> {
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
 		let decoder = new TextDecoder();
 		const lines = new ConcatSink();
-		for await (const chunk of chunks) {
+		const stopsIn = (chunk: Uint8Array): boolean => {
 			for (const line of lines.appendAndFlushLines(chunk)) {
-				if (visit(decoder.decode(line))) return;
+				if (visit(decoder.decode(line))) return true;
 				decoder = rest;
+			}
+			return false;
+		};
+		if (!this.#backend.readChunks) {
+			// A backend without chunked reads is read whole once, as readText reads it.
+			if (stopsIn(Buffer.from(await this.readText(path), "utf-8"))) return;
+		} else if (headBytes === undefined) {
+			for await (const chunk of this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)) if (stopsIn(chunk)) return;
+		} else {
+			// A backend fetches whole stored parts unless a read names its limit: a scan expected to stop within its
+			// first `headBytes` asks for those alone.
+			await this.#prepareChunkRead(path);
+			const limit = byteLimit(headBytes);
+			const head: Uint8Array[] = [];
+			let headBytesRead = 0;
+			for await (const chunk of titledChunks(storedChunksWithin(this.#backendChunks(path, 0, limit), limit), 0)) {
+				head.push(chunk);
+				headBytesRead += chunk.byteLength;
+				if (stopsIn(chunk)) return;
+			}
+			if (headBytesRead >= limit) {
+				// The rest comes from a read of the whole body from its start, whose first bytes must be the head's:
+				// else a full write replaced the file between the two reads, and their lines would mix two bodies.
+				const seen = Buffer.concat(head);
+				let at = 0;
+				for await (const chunk of this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)) {
+					const same = Math.min(chunk.byteLength, Math.max(0, headBytesRead - at));
+					if (same > 0 && !seen.subarray(at, at + same).equals(chunk.subarray(0, same))) {
+						throw new SessionReadConflictError(path);
+					}
+					at += chunk.byteLength;
+					if (same < chunk.byteLength && stopsIn(chunk.subarray(same))) return;
+				}
+				if (at < headBytesRead) throw new SessionReadConflictError(path);
 			}
 		}
 		// The text after the last newline, "" when the file ends with one, as `split("\n")` yields it.
@@ -2962,6 +3062,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const place = ++this.#queuedOps;
 		// A line queued after this operation must not join a batch ahead of it.
 		for (const path of unique) this.#gathering.delete(path);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
@@ -2977,9 +3078,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		const { onAbort } = options;
 		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
 		const settled = Promise.all(previous);
+		// Unset while the operation is skipped, which forwards the failure that skipped it.
+		let ran = false;
 		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
 			.then(
-				task,
+				() => {
+					ran = true;
+					return task();
+				},
 				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
 				onAbort &&
 					(err => {
@@ -2991,6 +3097,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			.then(() => {});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
+			// A skipped operation forwards a failure noted where it was first seen, which a drain may have reported since.
+			if (options.trackDrain && !this.#noteFailure(error, unique, place, !ran)) throw error;
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {

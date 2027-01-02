@@ -427,6 +427,7 @@ export interface RenderSessionContextOptions {
 }
 
 export interface RenderInitialMessagesOptions {
+	/** The start replay: one link of the event dispatch chain, so never awaited from inside it. */
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
@@ -442,6 +443,8 @@ export interface RenderInitialMessagesOptions {
 	 * replay. Both paths restore any current live reply.
 	 */
 	focus?: boolean;
+	/** Set by the start replay's rebuild for its own replay, which the view's events wait behind. */
+	inRebuild?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
@@ -943,7 +946,11 @@ export interface InteractiveModeContext {
 	 * stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
-	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
+	/**
+	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty
+	 * editor of the main view; otherwise say that it was not sent and where Up brings it back from the input history,
+	 * where one nobody typed goes for this session only.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
 	finishPendingSubmission(input: SubmittedUserInput): void;
@@ -1016,6 +1023,8 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	/** Resolves once no replay is queued or building. */
+	replaysSettled(): Promise<void>;
 	/**
 	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
 	 * controller anchors) for the next focus replay to park (see
@@ -1136,8 +1145,10 @@ export interface InteractiveModeContext {
 	showSessionSelector(source?: ForeignSessionSource): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
-	/** Delay cold-store warnings until the session transition and its transcript replays finish. */
+	/** Delay cold-store warnings, and those of {@link showWarningAfterTransition}, until the session transition and its transcript replays finish. */
 	deferColdStoreWarnings?(): Disposable;
+	/** Show a warning once no session transition holds the view ({@link deferColdStoreWarnings}); at once when none does. */
+	showWarningAfterTransition?(message: string): void;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
 	showOAuthSelector(mode: "login" | "logout", providerId?: string): Promise<void>;

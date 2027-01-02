@@ -369,6 +369,8 @@ class FakeAgentSession {
 		this.isStreaming = false;
 	}
 
+	holdWaitingInput(): void {}
+
 	async refreshMCPTools(_tools: unknown[]): Promise<void> {}
 
 	hydratePersistedSubagents(): Promise<void> {

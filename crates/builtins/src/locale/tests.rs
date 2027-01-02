@@ -61,6 +61,609 @@ fn an_unloadable_category_leaves_the_c_locale() {
 	}
 }
 
+/// Sets (`Some`) or removes (`None`) a variable of this process's
+/// environment, for a test that has a process of its own (`own_process`).
+#[cfg(unix)]
+fn set_own_env(key: &str, value: Option<&std::ffi::OsStr>) {
+	assert!(
+		std::env::var_os("PI_BUILTINS_TEST_OWN_PROCESS").is_some(),
+		"only a test in a process of its own changes the process's environment"
+	);
+	// SAFETY: the caller's test has a process of its own (`own_process`,
+	// checked above), and nothing else in it reads the environment while
+	// the test runs.
+	unsafe {
+		match value {
+			Some(value) => std::env::set_var(key, value),
+			None => std::env::remove_var(key),
+		}
+	}
+}
+
+/// A locale that loads from the system's locales is loaded once and kept:
+/// 100 probes of one name and mask make one `newlocale` call, 100 reads of
+/// its codeset make one, and 100 of grep's start-up questions after the
+/// first make none. For an empty name, `newlocale` reads `LC_ALL`, the
+/// category's variable and `LANG`, so a changed value makes a call of its
+/// own, and going back to the earlier value finds the earlier object. With
+/// a locale directory in `LOCPATH`, or a relative entry in a variable libc
+/// reads, nothing is kept and each probe loads. Failure mode: each probe
+/// freed its object, glibc dropped the locale's data with it, and every
+/// probe read the locale's files again on the thread that runs the shell's
+/// commands.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_locale_that_loads_is_loaded_once_for_its_environment() {
+	use super::{
+		Codeset, is_utf8_charset, keep_system_locales, loaded_codeset_here, locale_is_utf8, locale_loadable,
+		newlocale_calls,
+	};
+
+	if !crate::own_process::own_process() {
+		return;
+	}
+	// Only the system's locales are kept (`LoadKey::here`).
+	keep_system_locales();
+	let utf8 = super::utf8_locale();
+	// The `newlocale` calls that 100 runs of `probe` make, each of which
+	// has to answer `true`.
+	let calls = |probe: &dyn Fn() -> bool| {
+		let before = newlocale_calls();
+		for run in 0..100 {
+			assert!(probe(), "run {run}");
+		}
+		newlocale_calls() - before
+	};
+	let ctype_numeric = libc::LC_CTYPE_MASK | libc::LC_NUMERIC_MASK;
+	assert_eq!(calls(&|| locale_loadable(utf8, ctype_numeric)), 1, "{utf8} for LC_CTYPE and LC_NUMERIC");
+	let codeset = || matches!(loaded_codeset_here(utf8), Codeset::Loaded(codeset) if is_utf8_charset(&codeset));
+	assert_eq!(calls(&codeset), 1, "the codeset of {utf8}");
+	let (mut host, _) = crate::host::Host::for_test("grep", "", "/");
+	host.set_test_var("LC_ALL", utf8);
+	assert!(locale_is_utf8(&host), "grep's first question under LC_ALL={utf8}");
+	assert_eq!(calls(&|| locale_is_utf8(&host)), 0, "grep's questions once its locale is kept");
+
+	let empty_name = || locale_loadable("", libc::LC_CTYPE_MASK);
+	set_own_env("LC_ALL", Some(utf8.as_ref()));
+	assert_eq!(calls(&empty_name), 1, "the empty name under LC_ALL={utf8}");
+	set_own_env("LC_ALL", Some("C".as_ref()));
+	assert_eq!(calls(&empty_name), 1, "the empty name under LC_ALL=C");
+	set_own_env("LC_ALL", Some(utf8.as_ref()));
+	assert_eq!(calls(&empty_name), 0, "the empty name under LC_ALL={utf8} again");
+	set_own_env("LC_ALL", None);
+
+	let elsewhere = tempfile::tempdir().unwrap();
+	let c = || locale_loadable("C", libc::LC_CTYPE_MASK);
+	assert_eq!(calls(&c), 1, "C");
+	set_own_env("LOCPATH", Some(elsewhere.path().as_os_str()));
+	assert_eq!(calls(&c), 100, "C with a locale directory in LOCPATH");
+	set_own_env("LOCPATH", None);
+	set_own_env("GCONV_PATH", Some("relative/gconv".as_ref()));
+	assert_eq!(calls(&c), 100, "C with a relative GCONV_PATH");
+	set_own_env("GCONV_PATH", None);
+	assert_eq!(calls(&c), 0, "C as first asked, again");
+}
+
+/// A name that does not load is asked of libc again on every call, for
+/// whether it loads and for its codeset alike: a miss is never kept.
+/// Failure mode: a kept miss, which would stop asking libc, so the answer
+/// could no longer follow what libc finds.
+#[cfg(unix)]
+#[test]
+fn a_locale_that_does_not_load_is_asked_again() {
+	use super::{Codeset, loaded_codeset_here, locale_loadable, newlocale_calls};
+
+	const MISSING: &str = "xx_YY.UTF-8";
+	// Asked of libc directly, so that a wrong answer here fails below
+	// rather than skipping.
+	// SAFETY: a valid NUL-terminated name and a null base; a locale object
+	// returned is freed at once.
+	let loads = unsafe {
+		let made = libc::newlocale(libc::LC_COLLATE_MASK, c"xx_YY.UTF-8".as_ptr(), std::ptr::null_mut());
+		if !made.is_null() {
+			libc::freelocale(made);
+		}
+		!made.is_null()
+	};
+	if loads {
+		eprintln!("skipping: needs a C library that refuses {MISSING}");
+		return;
+	}
+	let before = newlocale_calls();
+	for run in 0..3 {
+		assert!(!locale_loadable(MISSING, libc::LC_COLLATE_MASK), "run {run}");
+	}
+	assert_eq!(newlocale_calls() - before, 3, "whether {MISSING} loads");
+	let before = newlocale_calls();
+	for run in 0..3 {
+		assert!(matches!(loaded_codeset_here(MISSING), Codeset::Unloadable), "run {run}");
+	}
+	assert_eq!(newlocale_calls() - before, 3, "the codeset of {MISSING}");
+}
+
+/// A locale in a directory this process names in `LOCPATH` is read from its
+/// files on every call, as it was before anything was kept: once its
+/// `LC_CTYPE` is removed it no longer loads, and under a relative `LOCPATH`
+/// the working directory decides whether it loads. Failure mode: an object
+/// kept from the first load, which glibc answers from whatever the files
+/// now hold, in whichever directory the process is.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_locale_under_locpath_is_read_from_its_files_each_time() {
+	use super::{Codeset, loaded_codeset_here, locale_loadable};
+
+	if !crate::own_process::own_process() {
+		return;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let inside = dir.path().join("inside");
+	let outside = dir.path().join("outside");
+	fs::create_dir_all(&inside).unwrap();
+	fs::create_dir_all(outside.join("locales")).unwrap();
+	let copied = Command::new("cp").arg("-a").arg(&locales).arg(inside.join("locales")).output().unwrap();
+	assert!(copied.status.success(), "cp -a {} {}: {copied:?}", locales.display(), inside.display());
+	let latin = |answer: Codeset| matches!(answer, Codeset::Loaded(codeset) if codeset == "ISO-8859-1");
+	let ctype_numeric = libc::LC_CTYPE_MASK | libc::LC_NUMERIC_MASK;
+
+	set_own_env("LOCPATH", Some("locales".as_ref()));
+	std::env::set_current_dir(&inside).unwrap();
+	let loaded_inside = locale_loadable(SHELL_ONLY_LOCALE, libc::LC_ALL_MASK);
+	let latin_inside = latin(loaded_codeset_here(SHELL_ONLY_LOCALE));
+	std::env::set_current_dir(&outside).unwrap();
+	let loaded_outside = locale_loadable(SHELL_ONLY_LOCALE, ctype_numeric);
+	let codeset_outside = loaded_codeset_here(SHELL_ONLY_LOCALE);
+
+	set_own_env("LOCPATH", Some(locales.as_os_str()));
+	let loaded = locale_loadable(SHELL_ONLY_LOCALE, libc::LC_ALL_MASK);
+	let latin_before = latin(loaded_codeset_here(SHELL_ONLY_LOCALE));
+	fs::remove_file(locales.join(SHELL_ONLY_LOCALE).join("LC_CTYPE")).unwrap();
+	let loaded_after = locale_loadable(SHELL_ONLY_LOCALE, ctype_numeric);
+	let codeset_after = loaded_codeset_here(SHELL_ONLY_LOCALE);
+	set_own_env("LOCPATH", None);
+	std::env::set_current_dir(dir.path()).unwrap();
+
+	assert!(loaded_inside && latin_inside, "a relative LOCPATH from the directory that has the locale");
+	assert!(!loaded_outside, "a relative LOCPATH from a directory that has none: loadable");
+	assert!(matches!(codeset_outside, Codeset::Unloadable), "and its codeset: {codeset_outside:?}");
+	assert!(loaded && latin_before, "the locale before its LC_CTYPE was removed");
+	assert!(!loaded_after, "the locale after its LC_CTYPE was removed: loadable");
+	assert!(matches!(codeset_after, Codeset::Unloadable), "and its codeset: {codeset_after:?}");
+}
+
+/// The variable that names, in the process [`in_locale_root`] started, the
+/// directory bound over the system's locale directory.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LOCALE_ROOT: &str = "PI_BUILTINS_TEST_LOCALE_ROOT";
+
+/// Whether the calling test is to run its body here: `true` in the process
+/// this started for it, in a user and mount namespace of its own where the
+/// directory `make_root` made is bound over `/usr/lib/locale`, so that glibc
+/// reads the locales the test put there as the system's own. Otherwise this
+/// starts that process, this test binary again for the test alone, fails
+/// unless the test passed there, and returns `false`. It skips the test
+/// (`skipped: <reason>`) when `make_root` gives no directory, or the system
+/// lets no process bind one (`unshare -Urm`, `mount --bind`).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn in_locale_root(make_root: impl FnOnce(&Path) -> Option<PathBuf>) -> bool {
+	const BIND: &str = r#"mount --bind "$1" /usr/lib/locale && shift && exec "$@""#;
+
+	let test = std::thread::current().name().expect("a test's own thread").to_owned();
+	if std::env::var_os(LOCALE_ROOT).is_some() {
+		assert_eq!(std::env::var("PI_BUILTINS_TEST_OWN_PROCESS").as_deref(), Ok(test.as_str()));
+		return true;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let Some(root) = make_root(dir.path()) else { return false };
+	let bound = Command::new("unshare").args(["-Urm", "sh", "-c", BIND, "sh"]).arg(&root).arg("true").output();
+	match bound {
+		Ok(bound) if bound.status.success() => {},
+		Ok(bound) => {
+			eprintln!("skipped: no mount namespace to bind a locale root in: {}", String::from_utf8_lossy(&bound.stderr).trim());
+			return false;
+		},
+		Err(err) => {
+			eprintln!("skipped: unshare could not run: {err}");
+			return false;
+		},
+	}
+	let ran = Command::new("unshare")
+		.args(["-Urm", "sh", "-c", BIND, "sh"])
+		.arg(&root)
+		.arg(std::env::current_exe().unwrap())
+		.args(["--exact", &test, "--test-threads=1", "--nocapture"])
+		.env("PI_BUILTINS_TEST_OWN_PROCESS", &test)
+		.env(LOCALE_ROOT, &root)
+		.output()
+		.unwrap();
+	let out = String::from_utf8_lossy(&ran.stdout);
+	let err = String::from_utf8_lossy(&ran.stderr);
+	assert!(ran.status.success() && out.contains("1 passed"), "{test} failed under a locale root:\n{out}{err}");
+	false
+}
+
+/// A system locale directory for [`in_locale_root`] that holds copies of
+/// the system's `C.utf8` under names of their own, in directories and in
+/// an archive of its own, two of them with their `LC_CTYPE` moved to
+/// `LC_CTYPE/SYS_LC_CTYPE`: `None`, with a skip line, when the system has no
+/// `C.utf8` to copy or `localedef` cannot build the archive.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn system_locale_root(dir: &Path) -> Option<PathBuf> {
+	let source = Path::new("/usr/lib/locale/C.utf8");
+	if !source.join("LC_CTYPE").exists() {
+		eprintln!("skipped: no {} to copy", source.display());
+		return None;
+	}
+	let root = dir.join("root");
+	let archived = dir.join("archived");
+	fs::create_dir_all(&root).unwrap();
+	fs::create_dir_all(&archived).unwrap();
+	fs::write(root.join(".omp-test-root"), b"").unwrap();
+	let copy = |to: PathBuf| {
+		let copied = Command::new("cp").arg("-a").arg(source).arg(&to).output().unwrap();
+		assert!(copied.status.success(), "cp -a {} {}: {copied:?}", source.display(), to.display());
+	};
+	for name in [
+		"omp_dir_old",
+		"omp_dir_new",
+		"omp_dir_fresh",
+		"omp_file_old",
+		"omp_file_new",
+		"omp_mask_old",
+		"omp_mask_new",
+		"omp_sys_old",
+		"omp_sys_new",
+		"omp_held_old",
+		"omp_held_new",
+		"omp_race_new",
+	] {
+		copy(root.join(name));
+	}
+	// glibc reads `LC_CTYPE/SYS_LC_CTYPE` where `LC_CTYPE` is a directory.
+	for name in ["omp_sys_old", "omp_sys_new"] {
+		let ctype = root.join(name).join("LC_CTYPE");
+		let moved = root.join(name).join("LC_CTYPE.moved");
+		fs::rename(&ctype, &moved).unwrap();
+		fs::create_dir(&ctype).unwrap();
+		fs::rename(&moved, ctype.join("SYS_LC_CTYPE")).unwrap();
+	}
+	for name in ["omp_arc_old", "omp_arc_new", "omp_arc_fresh"] {
+		copy(archived.join(name));
+	}
+	let prefix = dir.join("prefix");
+	fs::create_dir_all(prefix.join("usr/lib/locale")).unwrap();
+	let built = Command::new("localedef")
+		.arg(format!("--prefix={}", prefix.display()))
+		.arg("--add-to-archive")
+		.args(["omp_arc_old", "omp_arc_new", "omp_arc_fresh"].map(|name| archived.join(name)))
+		.output();
+	if !localedef_built(built, "an archive of copies of C.utf8") {
+		return None;
+	}
+	fs::rename(prefix.join("usr/lib/locale/locale-archive"), root.join("locale-archive")).unwrap();
+	Some(root)
+}
+
+/// A locale from the system's own directory or archive answers, kept, as a
+/// fresh load answers, before and after its files change. Side by side in
+/// one process, a name asked as every probe asked before objects were kept
+/// (`newlocale`, then `freelocale`) and a copy of it asked through
+/// [`locale_loadable`] and [`loaded_codeset_here`]; a third copy, removed
+/// before it was ever asked for, is the control that the removal took. From
+/// a directory, both load until their directory, or only its `LC_CTYPE`,
+/// is removed, or its `LC_CTYPE/SYS_LC_CTYPE` emptied in place, then
+/// neither does; nor does every category of a name asked first after its
+/// `LC_CTYPE` was removed, when only its `LC_CTYPE` was asked for before.
+/// From the archive, both still load once they are deleted from it: glibc
+/// keeps what it loaded from the archive for the life of the process.
+/// Failure mode: a kept object that answers from a directory whose files
+/// are gone or changed, which a fresh load would not, or that holds data a
+/// fresh load of another key then answers from.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_kept_system_locale_answers_as_a_fresh_load_does() {
+	use super::{Codeset, keep_system_locales, loaded_codeset_here, locale_loadable, newlocale_calls};
+
+	if !in_locale_root(system_locale_root) {
+		return;
+	}
+	keep_system_locales();
+	let system = Path::new("/usr/lib/locale");
+	assert!(system.join(".omp-test-root").exists(), "not the test's own locale root");
+	// As every probe asked before objects were kept.
+	let fresh_for = |name: &str, mask: libc::c_int| {
+		let name = std::ffi::CString::new(name).unwrap();
+		// SAFETY: a valid NUL-terminated name and a null base; a locale object
+		// returned is freed at once.
+		unsafe {
+			let made = libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut());
+			if !made.is_null() {
+				libc::freelocale(made);
+			}
+			!made.is_null()
+		}
+	};
+	let fresh = |name: &str| fresh_for(name, libc::LC_ALL_MASK);
+	let kept = |name: &str| {
+		let loads = locale_loadable(name, libc::LC_ALL_MASK);
+		let codeset = matches!(loaded_codeset_here(name), Codeset::Loaded(codeset) if codeset == "UTF-8");
+		assert_eq!(loads, codeset, "{name}: whether it loads, and whether its codeset reads");
+		loads
+	};
+	let asked = |old: &str, new: &str| (fresh(old), kept(new));
+	let remove = |path: &Path| match path.is_dir() {
+		true => fs::remove_dir_all(path).unwrap(),
+		false => fs::remove_file(path).unwrap(),
+	};
+
+	let directories = asked("omp_dir_old", "omp_dir_new");
+	let files = asked("omp_file_old", "omp_file_new");
+	let ctype_only = (
+		fresh_for("omp_mask_old", libc::LC_CTYPE_MASK),
+		locale_loadable("omp_mask_new", libc::LC_CTYPE_MASK),
+	);
+	let nested = asked("omp_sys_old", "omp_sys_new");
+	let before = newlocale_calls();
+	let again = asked("omp_dir_old", "omp_dir_new").1;
+	let reloads = newlocale_calls() - before;
+	// In place, so that no directory's stamp changes: first, before any
+	// removal changes one, the stamp of `/usr/lib/locale` among them.
+	for name in ["omp_sys_old", "omp_sys_new"] {
+		let inner = system.join(name).join("LC_CTYPE/SYS_LC_CTYPE");
+		fs::OpenOptions::new().write(true).open(&inner).unwrap().set_len(0).unwrap();
+	}
+	let nested_gone = asked("omp_sys_old", "omp_sys_new");
+	for name in ["omp_mask_old", "omp_mask_new"] {
+		remove(&system.join(name).join("LC_CTYPE"));
+	}
+	// First after that removal, before any other call lets go of what
+	// changed.
+	let ctype_only_gone = (fresh("omp_mask_old"), locale_loadable("omp_mask_new", libc::LC_ALL_MASK));
+	for name in ["omp_dir_old", "omp_dir_new", "omp_dir_fresh"] {
+		remove(&system.join(name));
+	}
+	for name in ["omp_file_old", "omp_file_new"] {
+		remove(&system.join(name).join("LC_CTYPE"));
+	}
+	let directories_gone = asked("omp_dir_old", "omp_dir_new");
+	let directory_control = fresh("omp_dir_fresh");
+	let files_gone = asked("omp_file_old", "omp_file_new");
+
+	let archived = asked("omp_arc_old", "omp_arc_new");
+	let deleted = Command::new("localedef")
+		.arg("--delete-from-archive")
+		.args(["omp_arc_old", "omp_arc_new", "omp_arc_fresh"].into_iter().flat_map(|name| [name.to_owned(), format!("{name}.utf8")]))
+		.output()
+		.unwrap();
+	assert!(deleted.status.success(), "localedef --delete-from-archive: {deleted:?}");
+	let archived_gone = asked("omp_arc_old", "omp_arc_new");
+	let archive_control = fresh("omp_arc_fresh");
+
+	assert_eq!(directories, (true, true), "from directories");
+	assert_eq!(files, (true, true), "from directories, with every file");
+	assert!(again && reloads == 0, "asked again, unchanged: loads {again}, with {reloads} newlocale calls");
+	assert!(!directory_control, "the control: a directory removed before it was asked for loads");
+	assert_eq!(directories_gone, (false, false), "once the directories were removed");
+	assert_eq!(files_gone, (false, false), "once LC_CTYPE was removed from the directories");
+	assert_eq!(ctype_only, (true, true), "for LC_CTYPE alone");
+	assert_eq!(ctype_only_gone, (false, false), "for every category, first asked once LC_CTYPE was removed");
+	assert_eq!(nested, (true, true), "with LC_CTYPE/SYS_LC_CTYPE");
+	assert_eq!(nested_gone, (false, false), "once LC_CTYPE/SYS_LC_CTYPE was emptied in place");
+	assert_eq!(archived, (true, true), "from the archive");
+	assert!(!archive_control, "the control: a locale deleted from the archive before it was asked for loads");
+	assert_eq!(archived_gone, (true, true), "once deleted from the archive");
+}
+
+/// A load made while a caller still holds an object of ours outside the
+/// map is not kept: glibc answers it from the data that object holds, which
+/// a fresh load reads again once the caller lets it go. Side by side, a name
+/// held as a caller held an object before objects were kept (`newlocale`,
+/// freed later) and a copy held as a caller holds one from
+/// [`super::locale_object`], each for `LC_CTYPE`. Once their `LC_CTYPE` is
+/// removed, both load for every category while held, and neither does once
+/// let go. The held copy was kept, then let go from the map by the load of
+/// every category, because its files changed. Failure mode: a load answered
+/// from held data and kept, which still answers after the holder let go.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_load_while_a_let_go_object_is_held_is_not_kept() {
+	use super::{keep_system_locales, locale_loadable, locale_object};
+
+	if !in_locale_root(system_locale_root) {
+		return;
+	}
+	keep_system_locales();
+	let system = Path::new("/usr/lib/locale");
+	assert!(system.join(".omp-test-root").exists(), "not the test's own locale root");
+	// As every probe asked before objects were kept.
+	let fresh = |name: &std::ffi::CStr| {
+		// SAFETY: a valid NUL-terminated name and a null base; a locale object
+		// returned is freed at once.
+		unsafe {
+			let made = libc::newlocale(libc::LC_ALL_MASK, name.as_ptr(), std::ptr::null_mut());
+			if !made.is_null() {
+				libc::freelocale(made);
+			}
+			!made.is_null()
+		}
+	};
+	// SAFETY: a valid NUL-terminated name and a null base; freed below.
+	let old = unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"omp_held_old".as_ptr(), std::ptr::null_mut()) };
+	assert!(!old.is_null(), "omp_held_old for LC_CTYPE");
+	let new = locale_object(c"omp_held_new", libc::LC_CTYPE_MASK).expect("omp_held_new for LC_CTYPE");
+	assert!(new.is_kept(), "omp_held_new for LC_CTYPE is kept");
+	for name in ["omp_held_old", "omp_held_new"] {
+		fs::remove_file(system.join(name).join("LC_CTYPE")).unwrap();
+	}
+	let held = (fresh(c"omp_held_old"), locale_loadable("omp_held_new", libc::LC_ALL_MASK));
+	// SAFETY: made by `newlocale` above, and freed once.
+	unsafe { libc::freelocale(old) };
+	drop(new);
+	let let_go = (fresh(c"omp_held_old"), locale_loadable("omp_held_new", libc::LC_ALL_MASK));
+
+	assert_eq!(held, (true, true), "for every category, while each LC_CTYPE object is held");
+	assert_eq!(let_go, (false, false), "for every category, once each was let go");
+}
+
+/// A load whose sweep looked before another thread kept an object is not
+/// kept: that object was not checked against its files by the sweep, and
+/// glibc answers the load from its data. One thread loads a copy for
+/// `LC_CTYPE` and pauses before it keeps it; the copy's `LC_CTYPE` is then
+/// removed; a second thread lets go of what changed, pauses while the first
+/// keeps its object, then loads every category, which glibc answers from
+/// the kept `LC_CTYPE` data (the control that the order took). The next call
+/// lets go of that object, whose file is gone, and then every category no
+/// longer loads, as a load and a free no longer does. Failure mode: the
+/// second load kept under the files as they were after the removal, still
+/// answering from the data the first object held.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_load_whose_sweep_another_keeping_passed_is_not_kept() {
+	use std::{sync::mpsc, time::Duration};
+
+	use super::{Pause, keep_system_locales, locale_loadable, pause_at};
+
+	if !in_locale_root(system_locale_root) {
+		return;
+	}
+	keep_system_locales();
+	let system = Path::new("/usr/lib/locale");
+	assert!(system.join(".omp-test-root").exists(), "not the test's own locale root");
+	let limit = Duration::from_secs(30);
+	let (loaded, first_loaded) = mpsc::channel();
+	let (go_first, first_go) = mpsc::channel();
+	let first = std::thread::spawn(move || {
+		pause_at(Pause::BeforeKeeping, move || {
+			loaded.send(()).unwrap();
+			first_go.recv().unwrap();
+		});
+		locale_loadable("omp_race_new", libc::LC_CTYPE_MASK)
+	});
+	first_loaded.recv_timeout(limit).expect("the first thread loaded and paused before keeping");
+	fs::remove_file(system.join("omp_race_new/LC_CTYPE")).unwrap();
+	let (swept, second_swept) = mpsc::channel();
+	let (go_second, second_go) = mpsc::channel();
+	let second = std::thread::spawn(move || {
+		pause_at(Pause::AfterSweep, move || {
+			swept.send(()).unwrap();
+			second_go.recv().unwrap();
+		});
+		locale_loadable("omp_race_new", libc::LC_ALL_MASK)
+	});
+	second_swept.recv_timeout(limit).expect("the second thread swept and paused");
+	go_first.send(()).unwrap();
+	let first = first.join().unwrap();
+	go_second.send(()).unwrap();
+	let second = second.join().unwrap();
+	let after = locale_loadable("omp_race_new", libc::LC_ALL_MASK);
+	// SAFETY: a valid NUL-terminated name and a null base; a locale object
+	// returned is freed at once.
+	let fresh = unsafe {
+		let made = libc::newlocale(libc::LC_ALL_MASK, c"omp_race_new".as_ptr(), std::ptr::null_mut());
+		if !made.is_null() {
+			libc::freelocale(made);
+		}
+		!made.is_null()
+	};
+
+	assert!(first, "LC_CTYPE, loaded before its removal");
+	assert!(second, "every category, answered from the kept LC_CTYPE data");
+	assert_eq!((after, fresh), (false, false), "every category, once the kept LC_CTYPE object was let go");
+}
+
+/// A kept answer does not wait for a load on another thread. One thread is
+/// asleep in a load that holds glibc's locale lock; a second is asleep in
+/// [`super::locale_object`]'s own `newlocale` for a name not kept, which waits for
+/// that lock (the control that it is held). A probe of a kept name then
+/// answers at once and calls no `newlocale`. Failure mode: a kept answer
+/// that asks libc again, or takes a lock that a load holds (the map's, or
+/// libc's), and waits as long as that load does.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_kept_answer_does_not_wait_for_a_load_on_another_thread() {
+	use std::{
+		sync::mpsc,
+		thread::JoinHandle,
+		time::{Duration, Instant},
+	};
+
+	use super::{keep_system_locales, locale_loadable, newlocale_calls};
+
+	/// Waits until thread `tid` of this process is asleep (`S`), as a
+	/// thread that waits for a lock or in `open` is, while `thread` has not
+	/// returned.
+	fn asleep(tid: libc::pid_t, thread: &JoinHandle<()>, what: &str) {
+		let stat = format!("/proc/self/task/{tid}/stat");
+		let deadline = Instant::now() + Duration::from_secs(30);
+		loop {
+			assert!(!thread.is_finished(), "{what} returned: it never waited");
+			let state = fs::read_to_string(&stat).unwrap();
+			if state.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S')) {
+				return;
+			}
+			assert!(Instant::now() < deadline, "{what} was not asleep in 30 s: {state}");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	if !crate::own_process::own_process() {
+		return;
+	}
+	keep_system_locales();
+	let utf8 = super::utf8_locale();
+	assert!(locale_loadable(utf8, libc::LC_CTYPE_MASK), "{utf8} for LC_CTYPE");
+	// A locale whose `LC_CTYPE` is a FIFO nobody writes to: the thread that
+	// loads it blocks in `open` with glibc's locale lock held.
+	let dir = tempfile::tempdir().unwrap();
+	fs::create_dir_all(dir.path().join("omp_probe_fifo")).unwrap();
+	let fifo = dir.path().join("omp_probe_fifo/LC_CTYPE");
+	nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+	set_own_env("LOCPATH", Some(dir.path().as_os_str()));
+	let (started, holding) = mpsc::channel();
+	let holder = std::thread::spawn(move || {
+		// SAFETY: gettid takes no arguments.
+		started.send(unsafe { libc::gettid() }).unwrap();
+		// SAFETY: a valid NUL-terminated name; the call blocks, and a handle,
+		// if it ever returns one, is leaked with the thread.
+		unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"omp_probe_fifo".as_ptr(), std::ptr::null_mut()) };
+	});
+	// As in `a_locale_lock_another_thread_holds_does_not_reach_the_lookup`:
+	// the holder asleep after it sent its id holds the lock.
+	asleep(holding.recv().unwrap(), &holder, "the holding thread's newlocale");
+	// The holder read `LOCPATH` when it started; the probes below read none.
+	set_own_env("LOCPATH", None);
+	// A probe on a thread of its own: its id, then its answer and the
+	// `newlocale` calls it made.
+	let probe = |mask: libc::c_int| {
+		let (started, id) = mpsc::channel();
+		let (answered, answer) = mpsc::channel();
+		let thread = std::thread::spawn(move || {
+			// SAFETY: gettid takes no arguments.
+			started.send(unsafe { libc::gettid() }).unwrap();
+			let before = newlocale_calls();
+			let loads = locale_loadable(utf8, mask);
+			let _ = answered.send((loads, newlocale_calls() - before));
+		});
+		(id.recv().unwrap(), answer, thread)
+	};
+	// The name not kept is asked first, and sleeps in its `newlocale`, which
+	// waits for libc's lock, before the kept name is asked.
+	let (fresh_id, fresh, fresh_thread) = probe(libc::LC_TIME_MASK);
+	asleep(fresh_id, &fresh_thread, &format!("the probe of {utf8} for LC_TIME"));
+	let (_, kept, _) = probe(libc::LC_CTYPE_MASK);
+	let kept = kept.recv_timeout(Duration::from_secs(10));
+	let waited = fresh.recv_timeout(Duration::from_secs(2));
+	// Let the holding thread out of `open`, and with it the lock.
+	let _ = fs::OpenOptions::new().write(true).open(&fifo);
+	let after = match waited {
+		Ok(answer) => Ok(answer),
+		Err(_) => fresh.recv_timeout(Duration::from_secs(30)),
+	};
+	assert_eq!(kept, Ok((true, 0)), "the kept {utf8} for LC_CTYPE, while a load of it for LC_TIME waited");
+	assert!(waited.is_err(), "the control: {utf8} for LC_TIME answered while the lock was held: {waited:?}");
+	assert_eq!(after, Ok((true, 1)), "{utf8} for LC_TIME once the lock was let go");
+}
+
 /// A locale name no installed locale archive can answer for, so only the
 /// directory the test generates can supply it.
 #[cfg(target_os = "linux")]

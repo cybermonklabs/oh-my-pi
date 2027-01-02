@@ -89,6 +89,9 @@ async function withCli(
 			},
 			compaction: { enabled: false },
 			bash: { allowCompoundCommands: true, direnv: "off" },
+			// The mesh is not under test: joining it would start the per-user daemon, which
+			// outlives a quit by 3 to 18 s, past the file's end.
+			task: { crossInstance: false },
 		}),
 	);
 	const env: Record<string, string> = {

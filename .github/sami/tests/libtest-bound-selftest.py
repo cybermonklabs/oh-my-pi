@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -84,10 +85,32 @@ ODD = b"p) q\xff"  # fake-libtest.py's process name: a space, a ")" and a byte t
 #     Binary.close() begins, "runner gone" once Binary.finish() has the binary's exit status, "runner
 #     end" once the runner's main() has returned. host_marks() and own_time() read it: the runner's
 #     own time between two marks is the time not spent in a host step.
-#   HOOK_CONTROLLED_TABLE: the runner's process table is its own tree (os.listdir("/proc") gives the
-#     runner's pid and its descendants, found through /proc/<pid>/task/<tid>/children), so a read of
-#     it takes milliseconds on any machine while the runner's code reads it as ever; each listing
-#     appends to the file the number of pids it gave.
+#   HOOK_CONTROLLED_TABLE: the runner's process table is a snapshot of its own tree, taken once in the
+#     runner after the guard and the binary have started and before the runner's loop begins, so
+#     before either stop: os.listdir("/proc") in the runner then gives those pids, and the runner's
+#     code reads each one's live /proc/<pid>/stat as ever. A read of the table so does not grow with
+#     the host's process count, and the search for the tree runs before the stop, not in it. The tree
+#     is found through /proc/<pid>/task/<tid>/children where the kernel has that file, else (a kernel
+#     built without CONFIG_PROC_CHILDREN, as our agent pods run) by the parent field of each
+#     /proc/<pid>/stat. The file, made only then (the record written whole beside it and renamed into
+#     place, with "snapshot end" marked just before the rename), gets the line `snapshot <children or stat>
+#     runner=<pid> binary=<pid> group=<pid> guard=<pid> <each pid>` (the names are the hook's own
+#     reading, for the reader: tree_check() takes the pids it wants from elsewhere), or `snapshot
+#     none` where /proc cannot be read (macOS): there a listing fails as listing /proc does, and the
+#     runner reads its table from ps, as ever. A process born after the snapshot is not listed: the
+#     timed cases' binaries start none.
+#   HOOK_CHILDREN_ABSENT: the controlled table acts as if the kernel had no children file: the
+#     /proc/<pid>/stat walk, on any kernel.
+#   HOOK_SNAPSHOT_SECS: the controlled table's snapshot takes that much longer, as a slow search on a
+#     busy host makes it.
+#   HOOK_PROC_ABSENT: the controlled table acts as if /proc could not be read (macOS): the snapshot is
+#     "none", and each listing of /proc by the runner fails as it does there (marked "proc refused"),
+#     so the runner reads its table from ps; each of its reads of the table then marks "table held"
+#     or "table missed", as the table it got holds the binary's pid or not.
+#   HOOK_EXTRA_SNAPSHOT_MARK: the runner marks "snapshot end" once more, at its start (with
+#     HOOK_HOST_FILE): a mark that stands for no snapshot.
+#   HOOK_EXIT_SECS: once "runner end" is marked, the runner's interpreter takes that long to exit (an
+#     atexit callback), as a slow flush or finalizer would.
 #   HOOK_WATCH_PIDS, HOOK_WATCH_FILE: at the entry of the runner's first stop() (not the guard's),
 #     the file gets "alive <pid> <comm in hex>" when the process the fake noted in its pids file as
 #     "odd <pid> <comm in hex>" lives (no zombie) with that comm, else "not-alive <pid> <comm in hex
@@ -343,6 +366,8 @@ if env.get("HOOK_HOST_FILE"):
         return call
 
     mark("runner", "boot")
+    if env.get("HOOK_EXTRA_SNAPSHOT_MARK"):
+        mark("snapshot", "end")
     mod.listed, mod.proc_table = timed("list", mod.listed), timed("table", mod.proc_table)
     # The runner's waits for the binary's output: its select() calls, the module's. Each also marks the
     # timeout it asks for ("waitfor <s>"), which is the runner's own choice, not the binary's pace.
@@ -381,35 +406,128 @@ if env.get("HOOK_HOST_FILE"):
     if real_close_h is not None:
         mod.Binary.close = close_h
 if env.get("HOOK_CONTROLLED_TABLE"):
-    # The process table the runner reads is its own tree: os.listdir("/proc") gives the runner's pid
-    # and its descendants (/proc/<pid>/task/<tid>/children), so reading the table takes milliseconds,
-    # whatever the machine runs, while the runner's own code reads it as ever. Each listing appends the
-    # number of pids it gave to the file. Where /proc cannot be listed (macOS) the listing fails as it
-    # does there, and the runner reads its table from ps, as ever. Every other call goes to os.
+    # The process table the runner reads is a snapshot of its own tree, taken once in the runner as
+    # soon as the binary has started (the guard and its group's leader started before it), before the
+    # runner's loop begins: so before SIGTERM can come (the cases wait for the snapshot) and before a
+    # silence can pass. os.listdir("/proc") in the runner then gives those pids, and the runner's own
+    # code reads each one's live /proc/<pid>/stat as ever. Reading the table so does not grow with what
+    # else the machine runs, and the search, which without the children file reads every
+    # /proc/<pid>/stat on the host, is not part of either stop. Where /proc cannot be read (macOS) the
+    # snapshot is "none", a listing fails as listing /proc does there, and the runner reads its table
+    # from ps, as ever. In another process (the guard) or before the snapshot, and for every other
+    # call, os answers.
     real_os = os
 
+    def children_file():
+        # Whether the kernel has /proc/<pid>/task/<tid>/children (CONFIG_PROC_CHILDREN), read for the
+        # calling process (the runner, or the guard forked from it): our agent pods' kernel has not.
+        q = real_os.getpid()
+        return not env.get("HOOK_CHILDREN_ABSENT") and real_os.path.exists(f"/proc/{q}/task/{q}/children")
+
+    def kids_by_stat():
+        # {ppid: [pid]} from each /proc/<pid>/stat: the parent is the second field after the name's
+        # last ")", as the runner's proc_table() reads it.
+        kids = {}
+        for e in real_os.listdir("/proc"):
+            if e.isdigit():
+                try:
+                    with open(f"/proc/{e}/stat", "rb") as f:
+                        s = f.read()
+                except OSError:
+                    continue
+                rest = s[s.rfind(b")") + 2:].split()
+                if len(rest) > 1 and rest[1].isdigit():
+                    kids.setdefault(int(rest[1]), []).append(int(e))
+        return kids
+
     def tree():
+        how = "children" if children_file() else "stat"
+        kids = kids_by_stat() if how == "stat" else None
         found, todo = [], [real_os.getpid()]
         while todo:
             q = todo.pop()
             found.append(q)
+            if kids is not None:
+                todo += kids.get(q, [])
+                continue
             try:
                 for tid in real_os.listdir(f"/proc/{q}/task"):
                     with open(f"/proc/{q}/task/{tid}/children") as f:
                         todo += [int(c) for c in f.read().split()]
             except OSError:
                 pass
-        return found
+        return found, how
+
+    snapshot = []
+    binaries = []  # the binary's pid, once started
+
+    def publish(path, line):
+        # The record is written whole beside the file, then renamed into place: the file the fixture
+        # waits for (start_after) holds the whole record from the moment it exists, and what the
+        # binary saw there (start_seen) must be that record (silence_run's "ordered"). The snapshot's
+        # end is marked just before the rename, so a report the binary makes after it is later.
+        with open(path + ".part", "w") as f:
+            f.write(line)
+        if env.get("HOOK_HOST_FILE"):
+            mark("snapshot", "end")
+        real_os.replace(path + ".part", path)
+
+    def take_snapshot(binary, group):
+        path = env["HOOK_CONTROLLED_TABLE"]
+        try:
+            # Whether /proc can be read, without listing it (macOS has none).
+            if env.get("HOOK_PROC_ABSENT"):
+                raise OSError("HOOK_PROC_ABSENT")
+            real_os.close(real_os.open("/proc", real_os.O_RDONLY | getattr(real_os, "O_DIRECTORY", 0)))
+        except OSError:
+            # No snapshot to take (macOS: the runner reads ps), but its end is marked all the same.
+            publish(path, "snapshot none\\n")
+            return
+        time.sleep(float(env.get("HOOK_SNAPSHOT_SECS", "0")))
+        pids, how = tree()
+        try:
+            # The guard: the parent of the binary's group's leader.
+            with open(f"/proc/{group}/stat", "rb") as f:
+                s = f.read()
+            guard = int(s[s.rfind(b")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            guard = 0
+        snapshot.append([str(q) for q in pids])
+        publish(path, f"snapshot {how} runner={me} binary={binary} group={group} guard={guard} "
+                      f"{' '.join(snapshot[0])}\\n")
+
+    real_init_c = mod.Binary.__init__
+    taken = []  # the snapshot is tried once, also where it is "none" (snapshot then stays empty)
+
+    def init_c(self, *args, **kwargs):
+        real_init_c(self, *args, **kwargs)
+        if real_os.getpid() == me and not taken:
+            taken.append(1)
+            binaries.append(self.proc.pid)
+            take_snapshot(self.proc.pid, getattr(self, "pgid", 0))
 
     def listdir_c(path="."):
-        if path != "/proc":
+        if path == "/proc" and real_os.getpid() == me and env.get("HOOK_PROC_ABSENT"):
+            # As listing /proc fails on macOS: the runner reads its table from ps (proc_table()).
+            if env.get("HOOK_HOST_FILE"):
+                mark("proc", "refused")
+            raise FileNotFoundError(2, "No such file or directory", "/proc")
+        if path != "/proc" or real_os.getpid() != me or not snapshot:
             return real_os.listdir(path)
-        real_os.listdir("/proc")  # OSError where there is no /proc
-        pids = tree()
-        with open(env["HOOK_CONTROLLED_TABLE"], "a") as f:
-            f.write(f"{len(pids)}\\n")
-        return [str(q) for q in pids]
+        return list(snapshot[0])
 
+    if env.get("HOOK_PROC_ABSENT") and env.get("HOOK_HOST_FILE"):
+        # Each of the runner's reads of the table marks whether the table it got holds the binary.
+        real_table_c = mod.proc_table
+
+        def table_c():
+            table = real_table_c()
+            if real_os.getpid() == me:
+                mark("table", "held" if binaries and binaries[0] in table else "missed")
+            return table
+
+        mod.proc_table = table_c
+    mod.Binary.__init__ = init_c
     controlled = types.ModuleType("os")
     controlled.__getattr__ = lambda name: getattr(real_os, name)
     controlled.listdir = listdir_c
@@ -572,6 +690,9 @@ if env.get("HOOK_WATCH_FILE"):
                         else f"running {pid} {seen[0] if seen else '-'}\\n")
 
     mod.stop = stop
+if env.get("HOOK_EXIT_SECS"):
+    import atexit
+    atexit.register(time.sleep, float(env["HOOK_EXIT_SECS"]))
 code = mod.main(sys.argv[2:])
 if env.get("HOOK_HOST_FILE"):
     mark("runner", "end")
@@ -869,6 +990,58 @@ def clean_up(pids):
     return left
 
 
+def exit_watch(p):
+    """A thread that waits for p's exit and notes when it saw it: returns (seen, the thread); seen gets
+    "at" (time.monotonic() as wait() returns) and "code". The thread does nothing else, so this
+    process's reading and parsing of p's output, before or after the exit, does not move that time.
+    While it waits, p.poll() in another thread returns None (Popen's wait lock) and reaps nothing;
+    once it has reaped p, p.poll() returns the code."""
+    seen = {}
+
+    def wait():
+        code = p.wait()
+        seen["at"] = time.monotonic()
+        seen["code"] = code
+
+    t = threading.Thread(target=wait, daemon=True)
+    t.start()
+    return seen, t
+
+
+def proc_identities(runner, binary):
+    """The runner's tree as this process reads /proc itself, apart from the hook's snapshot: ({"runner",
+    "binary", "group", "guard"}, a text), or (None, why not). runner: the pid this process started;
+    binary: the pid the fake wrote of itself; group: the binary's process group, from
+    /proc/<binary>/stat; guard: the parent of that group's leader, from this process's own walk of
+    each /proc/<pid>/stat. Each must stand where libtest-bound.py's guard() puts it: the binary and
+    the guard children of the runner, the leader a child of the guard leading its own group, four
+    pids. Read while the binary lives."""
+    if not os.path.isdir("/proc/self"):
+        return None, "no /proc"
+    if not binary:
+        return None, "no binary pid from the fake yet"
+    table = {}
+    for e in os.listdir("/proc"):
+        if e.isdigit():
+            try:
+                with open(f"/proc/{e}/stat", "rb") as f:
+                    s = f.read()
+            except OSError:
+                continue
+            rest = s[s.rfind(b")") + 2:].split()
+            if len(rest) > 2 and rest[1].isdigit() and rest[2].isdigit():
+                table[int(e)] = (int(rest[1]), int(rest[2]))
+    if binary not in table:
+        return None, f"the binary {binary} is not among the {len(table)} processes this process read"
+    group = table[binary][1]
+    guard = table.get(group, (0, 0))[0]
+    ids = {"runner": runner, "binary": binary, "group": group, "guard": guard}
+    placed = (table[binary][0] == runner and table.get(group, (0, 0))[1] == group and guard in table
+              and table[guard][0] == runner and len(set(ids.values())) == 4)
+    return (ids if placed else None), (f"this process's own walk of {len(table)} processes: {ids}"
+                                       + ("" if placed else ", not where the runner puts them"))
+
+
 def main():
     good = total = 0
 
@@ -1100,13 +1273,34 @@ def main():
              f"'3s': exit {cx}, binary calls {len(ax)}; 6 under TEST_TIMEOUT 6: exit {c6}, runs {len(runs6)}; "
              f"5: exit {c5}, runs {len(runs5)}")
 
+        def snapshot_of(path):
+            """The controlled table's snapshot, as HOOK_CONTROLLED_TABLE writes it: {"how": "children" or
+            "stat", "runner", "binary", "group", "guard": pids, "pids": [each pid]}; {"how": "none"} where
+            /proc could not be read; None before it is taken."""
+            try:
+                rows = [line.split() for line in open(path)]
+            except OSError:
+                return None
+            for f in reversed(rows):
+                if f[:1] == ["snapshot"] and len(f) > 1:
+                    if f[1] == "none":
+                        return {"how": "none"}
+                    named = dict(x.split("=", 1) for x in f[2:] if "=" in x)
+                    return {"how": f[1], **{k: int(named[k]) if named.get(k, "").isdigit() else 0
+                                            for k in ("runner", "binary", "group", "guard")},
+                            "pids": [int(x) for x in f[2:] if x.isdigit()]}
+            return None
+
         # SIGTERM, the caller's bound for the whole run (Bazel's test timeout): the binary is stopped,
         # the record names the test it was running as stopped from outside, not by its bound, and
         # the tests that had not started are not_run. Bazel kills the runner 15 s after SIGTERM
-        # (--local_termination_grace_seconds), so from SIGTERM to its end the runner must take less
-        # than 10 s of its own time: the time not spent reading the process table, the one host step
-        # its stop takes (own_time()); and it reads the table at most 4 times, stop()'s cap. The time
-        # inside those reads is bounded on the wall clock in stop-wall-time. No test binary runs
+        # (--local_termination_grace_seconds), so from SIGTERM to its exit, as the caller sees it, the
+        # runner must take less than 10 s of its own time: the time not spent reading the process
+        # table, the one host step its stop takes (own_time()); and it reads the table at most 4
+        # times, stop()'s cap. The time inside those reads is bounded on the wall clock in
+        # stop-wall-time. The exit is the one this process sees (its waiter thread's wait() returns,
+        # exit_watch()), not the runner's last mark: an interpreter that is slow to exit after main()
+        # returned is still running when Bazel's grace ends (stop-slow-exit). No test binary runs
         # then: the binary's whole list, for the suite end's filtered_out (m::t7 is skipped here: 1),
         # was taken before the binary started, so the fake's log of its runs is the same at the end as
         # at SIGTERM. The case reads as it goes and gives up once the runner has spent 20 s of its own
@@ -1119,15 +1313,32 @@ def main():
                                   "--package", "pkg", "--", fake, *JSON, "--test-threads", "1", "--skip", "m::t7"],
                                  env=env_for(spec, log, {"HOOK_HOST_FILE": host_file, **(env_more or {})}),
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            seen, waiter = exit_watch(p)
             got = {"binary": None, "code": "not run", "out": b"", "own": None, "wall": None, "reads": None,
-                   "stopped": False, "runs_at_term": "", "runs_at_end": "-"}
+                   "stopped": False, "running": False, "runs_at_term": "", "runs_at_end": "-", "runner": p.pid,
+                   "ids": None, "ids_text": "not controlled"}
+            ctl = (env_more or {}).get("HOOK_CONTROLLED_TABLE")
             try:
                 # The fake's test thread writes "running" after libtest's started event is on stdout.
-                for _ in range(200):
-                    if has_line(pf, "running m::a_run"):
+                # SIGTERM must come after that line: before it no test runs for the record to name, and
+                # before the runner has set its handler SIGTERM ends the runner (exit -15). Where the
+                # case controls the process table, SIGTERM also waits for its snapshot, taken before
+                # the runner's loop: the snapshot is no part of the stop. The host's load sets how long
+                # the runner, its --list and the binary take to start (5 to 7 s at a load average near
+                # 90 on 16 CPUs; 31 to 41 s at 177 to 258, with 32 busy processes added), so the wait
+                # counts no polls: it ends once both are there, once the runner has ended, or after
+                # 120 s. A binary that never wrote the line fails the case by that name.
+                waited, running = time.monotonic(), False
+                while p.poll() is None and time.monotonic() - waited < 120:
+                    if has_line(pf, "running m::a_run") and (not ctl or snapshot_of(ctl) is not None):
+                        running = True
                         break
                     time.sleep(0.05)
+                got["running"], got["start_wait"] = running, time.monotonic() - waited
                 got["binary"] = pid_of(pf, "binary")
+                if ctl:
+                    # The runner's tree as this process reads it, before SIGTERM (tree_check()).
+                    got["ids"], got["ids_text"] = proc_identities(p.pid, got["binary"])
                 got["runs_at_term"] = open(log).read() if os.path.exists(log) else ""
                 t0 = time.monotonic()
                 p.send_signal(signal.SIGTERM)
@@ -1144,30 +1355,38 @@ def main():
                         chunks.append(data)
                 got["out"] = b"".join(chunks)
                 left = max(0.1, min(20.0, 120 - (time.monotonic() - t0)))
-                try:
-                    got["code"] = p.wait(timeout=left) if ended else "past 20 s of its own time or 120 s in all"
-                except subprocess.TimeoutExpired:
-                    got["code"] = f"no exit {left:.0f} s after its output ended"
+                exited = None
+                if ended:
+                    waiter.join(timeout=left)
+                    if "at" in seen:
+                        got["code"], exited = seen["code"], seen["at"]
+                    else:
+                        got["code"] = f"no exit {left:.0f} s after its output ended"
+                else:
+                    got["code"] = "past 20 s of its own time or 120 s in all"
                 marks = host_marks(host_file)
-                end = mark_time(marks, "runner", "end")
-                if end is not None:
-                    got["own"], got["wall"] = own_time(marks, t0, end), end - t0
-                    got["reads"] = table_reads(marks, t0, end)
+                if exited is not None:
+                    # "wall": this process's clock from its SIGTERM to the exit its waiter thread saw,
+                    # nothing else.
+                    got["own"], got["wall"] = own_time(marks, t0, exited), exited - t0
+                    got["reads"] = table_reads(marks, t0, exited)
                 got["runs_at_end"] = open(log).read() if os.path.exists(log) else ""
                 got["stopped"] = bool(got["binary"]) and wait_gone([got["binary"]])
             finally:
                 if p.poll() is None:
                     p.kill()
+                waiter.join(5)
                 clean_up([got["binary"] or pid_of(pf, "binary")])
             evs = events(got["out"].decode(errors="replace"))
             stops.append((name, evs))
             res, (add_up, not_run), ends = results(evs), adds_up(evs), suite_ends(evs)
             named = [e.get("stdout", "") for e in evs if e.get("name") == "m::a_run" and e.get("event") == "failed"]
             filtered = [e.get("filtered_out") for e in ends]
-            got["record"] = (got["code"] == 143 and res.get("m::a_run") == ["failed"] and bool(named)
+            got["record"] = (got["running"] and got["code"] == 143 and res.get("m::a_run") == ["failed"] and bool(named)
                              and named[0].startswith("libtest-bound:") and "SIGTERM" in named[0] and add_up
                              and not_run == 7 and filtered == [1] and got["stopped"])
-            got["detail"] = (f"exit {got['code']}, m::a_run {res.get('m::a_run')}, counts add up {add_up}, not_run "
+            got["detail"] = (f"m::a_run running at SIGTERM {got['running']} (after {got.get('start_wait', 0):.1f} s), "
+                             f"exit {got['code']}, m::a_run {res.get('m::a_run')}, counts add up {add_up}, not_run "
                              f"{not_run}, filtered_out {filtered}, binary stopped {got['stopped']}")
             return got
 
@@ -1178,41 +1397,253 @@ def main():
              f"{g['detail']}, {g['own']} s of the runner's own time after SIGTERM (below 10) with {g['reads']} "
              f"table reads (at most 4), binary runs after SIGTERM {runs_after}")
 
-        # The stop's whole time on the wall clock, with a process table the case controls: the
-        # runner's own tree (HOOK_CONTROLLED_TABLE), so a read of it takes milliseconds on any machine
-        # while the runner's code reads it as ever. Time spent inside a read (a delay in the runner's
-        # own scan) then shows. From SIGTERM to the runner's end, and from a silence stop's decision to
-        # the runner's end, each less than 10 s on the wall clock, the bound since 9ae88b95.
-        controlled = os.path.join(td, "wall-controlled")
-        g = sigterm_run("wall-sigterm", {"HOOK_CONTROLLED_TABLE": controlled})
-        sizes = [int(x) for x in open(controlled).read().split()] if os.path.exists(controlled) else []
-        host_file = os.path.join(td, "wall-silence-host")
-        code, out, err, secs, _ = run(td, {"m::stuck": "hang", "m::ok": "pass"}, [*JSON, "--test-threads", "2"],
-                                      wrap=hooked, env_extra={"HOOK_HOST_FILE": host_file,
-                                                              "HOOK_CONTROLLED_TABLE": controlled})
-        evs = events(out)
-        stops.append(("wall-silence", evs))
-        marks = host_marks(host_file)
-        decide, end = mark_time(marks, "runner", "decide", last=True), mark_time(marks, "runner", "end")
-        silence_wall = end - decide if decide is not None and end is not None else None
-        silence_ok = code == 101 and results(evs).get("m::stuck") == ["failed"] and by_silence(evs, "m::stuck")
-        sizes_all = [int(x) for x in open(controlled).read().split()] if os.path.exists(controlled) else []
-        # Where /proc can be listed, the controlled table must see the runner's tree (the runner, the
-        # guard and the binary at least): a kernel without /proc/<pid>/task/<tid>/children would give
-        # the runner alone. Where it cannot (macOS), the runner reads its table from ps, uncontrolled,
-        # and no listing is controlled; the wall-clock bounds hold the same.
+        SILENCE_BOUND = 2.0  # nextest.toml's bound for each test: m::stuck's in silence_run
+
+        def last_report(path, evs):
+            """When the binary made its last report, by its own stamps (report_stamps): of the reports
+            the runner's record holds (each test's started event; each result libtest wrote, not one of
+            the runner's), the latest by the stamp of its first write; None without one. The runner
+            reads each report after its stamp and restarts its silence on each, so its silence begins
+            no earlier than this, however late a report reaches it or this process."""
+            held = set()
+            for e in evs:
+                if e.get("type") == "test" and e.get("event") == "started":
+                    held.add(("started", e.get("name")))
+                elif e.get("type") == "test" and e.get("event") in ("ok", "failed", "ignored") and "stopped_by" not in e:
+                    held.add(("result", e.get("name")))
+            first = {}
+            try:
+                rows = [line.split() for line in open(path)]
+            except OSError:
+                return None
+            for r in rows:
+                if len(r) == 3 and (r[0], r[1]) in held:
+                    try:
+                        t = float(r[2])
+                    except ValueError:
+                        continue
+                    first[(r[0], r[1])] = min(t, first.get((r[0], r[1]), t))
+            return max(first.values(), default=None)
+
+        def silence_run(name, env_more, timeout=40, ids_delay=0):
+            """A silence stop under the hooked runner (m::stuck never ends, m::ok passes; nextest.toml's
+            bound is 2 s), timed by this process alone: from the bound's end, the binary's own stamp of
+            its last report (last_report()) plus SILENCE_BOUND, to the runner's exit as this process's
+            waiter thread sees it (exit_watch()). Neither end depends on when the runner's output
+            reaches this process or when this process reads or parses it, and no mark the runner
+            process writes enters it. With a controlled table, the binary makes its first report only
+            once the snapshot is taken (start_after: the file the snapshot is written to), so the
+            snapshot, the case's own machinery, comes before the window, as it comes before SIGTERM
+            in sigterm_run; and this process reads the runner's tree itself while the binary lives
+            (proc_identities()); the binary waits for that check too (start_after names both files: the
+            snapshot, and <name>-ids, which this process writes once its check is done), so the check never
+            races the binary's end. IDS_DELAY holds this process that long before its check (a late
+            check, as on a busy host). Returns {"code", "ok": m::stuck reads failed by its silence bound,
+            "wall", "runner": its pid, "binary": the pid the fake wrote, "reads": the runner's reads of
+            the process table, "ids", "ids_text", "ordered": with a controlled table, whether the
+            binary's first report (its own stamp) came after both the snapshot's end (the runner's
+            "snapshot end" mark) and this process's check, and the binary saw the snapshot whole when its
+            wait ended (start_seen: what the snapshot's file held then is the whole record it holds in
+            the end, so the file was not made before its record was whole), "order_text", "refused":
+            the runner's listings of /proc refused (HOOK_PROC_ABSENT), "held": its reads of the table
+            that held the binary (HOOK_PROC_ABSENT)}."""
+            pf, host_file = os.path.join(td, f"{name}-pids"), os.path.join(td, f"{name}-host")
+            extra = {"pids_file": pf, "report_stamps": os.path.join(td, f"{name}-reports")}
+            ids_mark, seen_file = os.path.join(td, f"{name}-ids"), os.path.join(td, f"{name}-seen")
+            ctl = env_more.get("HOOK_CONTROLLED_TABLE")
+            if ctl:
+                extra.update(start_after=[ctl, ids_mark], start_seen=seen_file)
+            spec, log = write_spec(td, {"m::stuck": "hang", "m::ok": "pass"}, extra)
+            p = subprocess.Popen([sys.executable, *hooked, "--nextest-config", os.path.join(td, "nextest.toml"),
+                                  "--package", "pkg", "--", fake, *JSON, "--test-threads", "2"],
+                                 env=env_for(spec, log, {"HOOK_HOST_FILE": host_file, **env_more}),
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            seen, waiter = exit_watch(p)
+            began, chunks, exited, code, ids_at = time.monotonic(), [], None, "timeout", None
+            ids, ids_text = None, ("not controlled" if not env_more.get("HOOK_CONTROLLED_TABLE")
+                                   else "the fake wrote no binary pid")
+            try:
+                fd = p.stdout.fileno()
+                while time.monotonic() - began < timeout:
+                    if ids is None and ids_at is None and env_more.get("HOOK_CONTROLLED_TABLE") and pid_of(pf, "binary"):
+                        time.sleep(ids_delay)
+                        ids, ids_text = proc_identities(p.pid, pid_of(pf, "binary"))
+                        ids_at = time.monotonic()
+                        with open(ids_mark + ".part", "w") as f:
+                            f.write("checked\n")
+                        os.replace(ids_mark + ".part", ids_mark)
+                    if not select.select([fd], [], [], 1.0)[0]:
+                        continue
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                waiter.join(timeout=max(0.1, timeout - (time.monotonic() - began)))
+                if "at" in seen:
+                    code, exited = seen["code"], seen["at"]
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                waiter.join(5)
+                clean_up([pid_of(pf, "binary")])
+            evs = events(b"".join(chunks).decode(errors="replace"))
+            stops.append((name, evs))
+            ok = code == 101 and results(evs).get("m::stuck") == ["failed"] and by_silence(evs, "m::stuck")
+            last = last_report(extra["report_stamps"], evs)
+            wall = exited - (last + SILENCE_BOUND) if exited is not None and last is not None else None
+            marks = host_marks(host_file)
+            reads = sum(1 for k, e, _ in marks if (k, e) == ("table", "start"))
+            refused = sum(1 for k, e, _ in marks if (k, e) == ("proc", "refused"))
+            held = sum(1 for k, e, _ in marks if (k, e) == ("table", "held"))
+            # The snapshot is taken once, so exactly one "snapshot end" mark: a second (an early one
+            # written by anything else) would let the first stand for the real end, so none is read.
+            ends = [t for k, e, t in marks if (k, e) == ("snapshot", "end")]
+            snap_end = ends[0] if len(ends) == 1 else None
+            try:
+                stamps = [float(r[2]) for r in (line.split() for line in open(extra["report_stamps"])) if len(r) == 3]
+            except (OSError, ValueError):
+                stamps = []
+            first = min(stamps, default=None)
+            # What the binary saw in the snapshot's file when its wait ended, against the whole record the
+            # file holds now: a mark alone is the hook's own word for when the snapshot ended, and a file
+            # made before its record was whole (an empty one, then the record) lets the binary start first.
+            try:
+                with open(seen_file) as f:
+                    saw = json.load(f)[0]
+                with open(ctl) as f:
+                    final = f.read()
+            except (OSError, ValueError, IndexError, TypeError, KeyError):
+                saw, final = None, None
+            saw_whole = saw is not None and saw == final and final.startswith("snapshot ") and final.endswith("\n")
+            ordered = (None not in (first, snap_end, ids_at) and first >= snap_end and first >= ids_at) and saw_whole
+            order_text = (f"first report {first}, snapshot end {snap_end} ({len(ends)} mark(s), 1 wanted), "
+                          f"identity check done {ids_at}, the binary saw the snapshot "
+                          f"{'whole' if saw_whole else 'NOT whole: ' + repr(saw)[:80]}: "
+                          f"{'after both' if ordered else 'NOT after both'}")
+            return {"code": code, "ok": ok, "wall": wall, "runner": p.pid, "binary": pid_of(pf, "binary"),
+                    "reads": reads, "ids": ids, "ids_text": ids_text, "ordered": ordered, "order_text": order_text,
+                    "refused": refused, "held": held}
+
+        # The stop's whole time on the wall clock, less than 10 s each, the bound since 9ae88b95: from
+        # this process's SIGTERM, and from a silence bound's end (the binary's own stamp of its last
+        # report plus the bound), to the runner's exit as this process's waiter thread sees it. The
+        # process table the runner reads is controlled (HOOK_CONTROLLED_TABLE): a snapshot of the
+        # runner's own tree, taken before either stop can begin, which the runner's code reads as ever
+        # (each pid's live stat). A read of it so does not grow with the machine's process count, the
+        # search for the tree is no part of the stop, and time spent inside a read in the stop (a delay
+        # in the runner's own scan) shows.
         has_proc = os.path.isdir("/proc/self")
-        if has_proc:
-            table_ok = bool(sizes) and len(sizes_all) > len(sizes) and 3 <= max(sizes_all) < 50
-            table = (f"controlled table read {len(sizes_all)} times, at most "
-                     f"{max(sizes_all) if sizes_all else None} pids (at least 3, below 50)")
-        else:
-            table_ok, table = not sizes_all, f"no /proc: the table is ps's (controlled listings {len(sizes_all)}, 0)"
-        case("stop-wall-time", g["record"] and g["wall"] is not None and g["wall"] < 10 and silence_ok
-             and silence_wall is not None and silence_wall < 10 and table_ok,
-             f"SIGTERM: {g['detail']}, {g['wall']} s on the wall clock to the runner's end (below 10); silence "
-             f"stop: exit {code}, m::stuck by its bound {silence_ok}, {silence_wall} s on the wall clock from the "
-             f"decision to the runner's end (below 10); {table}")
+        me_now = os.getpid()
+        kernel_way = "children" if os.path.exists(f"/proc/{me_now}/task/{me_now}/children") else "stat"
+
+        def tree_check(path, run, way):
+            """(whether RUN's snapshot holds the runner's tree, found by WAY; a text). Where /proc can be
+            read, the snapshot must hold, pid by pid, the four processes this process found itself
+            (run["ids"], proc_identities(): the runner it started, the binary by the pid the fake wrote,
+            the binary's group's leader and the guard, that leader's parent), and nothing the snapshot
+            says of itself chooses them. Where /proc cannot be read (macOS), the snapshot is "none" and
+            the runner reads its table from ps, uncontrolled."""
+            snap = snapshot_of(path)
+            if not has_proc:
+                return snap == {"how": "none"}, f"no /proc: the table is ps's (snapshot {snap})"
+            if not snap or snap["how"] == "none" or not run["ids"]:
+                return False, f"snapshot {snap}; {run['ids_text']}"
+            held = {k: v in snap["pids"] for k, v in run["ids"].items()}
+            ok = snap["how"] == way and all(held.values()) and len(snap["pids"]) < 50
+            return ok, (f"snapshot by {snap['how']} (want {way}) of {len(snap['pids'])} pids (below 50), held of "
+                        f"{run['ids_text']}: {held}")
+
+        wall_ctl = os.path.join(td, "wall-controlled")
+        g = sigterm_run("wall-sigterm", {"HOOK_CONTROLLED_TABLE": wall_ctl + "-sigterm"})
+        s = silence_run("wall-silence", {"HOOK_CONTROLLED_TABLE": wall_ctl + "-silence"})
+        g_tree, g_text = tree_check(wall_ctl + "-sigterm", g, kernel_way)
+        s_tree, s_text = tree_check(wall_ctl + "-silence", s, kernel_way)
+        case("stop-wall-time", g["record"] and g["wall"] is not None and g["wall"] < 10 and bool(g["reads"]) and g_tree
+             and s["ok"] and s["wall"] is not None and s["wall"] < 10 and s["reads"] > 0 and s_tree and s["ordered"],
+             f"SIGTERM: {g['detail']}, {g['wall']} s on the wall clock from SIGTERM to the runner's exit (below 10), "
+             f"{g['reads']} table reads; {g_text}. Silence stop: exit {s['code']}, m::stuck by its bound {s['ok']}, "
+             f"{s['wall']} s on the wall clock from the bound's end to the runner's exit (below 10), {s['reads']} table "
+             f"reads; {s_text}; {s['order_text']}")
+
+        # The snapshot by each /proc/<pid>/stat's parent on any kernel (HOOK_CHILDREN_ABSENT): where the
+        # kernel has the children file, stop-wall-time reads the tree through it, and this case reads it
+        # the way our agent pods' kernel leaves. It must hold the runner's tree all the same, pid by pid.
+        fb_ctl = os.path.join(td, "fallback-controlled")
+        fs = silence_run("table-fallback", {"HOOK_CONTROLLED_TABLE": fb_ctl, "HOOK_CHILDREN_ABSENT": "1"})
+        fb_tree, fb_text = tree_check(fb_ctl, fs, "stat")
+        case("controlled-table-fallback", fs["ok"] and fb_tree and fs["ordered"],
+             f"exit {fs['code']}, m::stuck by its bound {fs['ok']}; {fb_text}; {fs['order_text']}")
+
+        # This process's identity check, held 4 s (as on a busy host), still sees the binary: the binary
+        # makes no report until the check is done (start_after), so it cannot end first. Before (d5e8322e),
+        # the binary waited for the snapshot alone, and a check 4 s late found it gone (its stop took 0.18 s).
+        late_ctl = os.path.join(td, "late-check-controlled")
+        ls = silence_run("late-check", {"HOOK_CONTROLLED_TABLE": late_ctl}, ids_delay=4)
+        ls_tree, ls_text = tree_check(late_ctl, ls, kernel_way)
+        case("controlled-table-late-check", ls["ok"] and ls_tree and ls["ordered"],
+             f"exit {ls['code']}, m::stuck by its bound {ls['ok']}; {ls_text}; {ls['order_text']}")
+
+        # Where /proc cannot be read (macOS; here HOOK_PROC_ABSENT), the snapshot is "none", and the
+        # runner reads its table as it does there: each of its listings of /proc fails, so each read of
+        # the table is ps's, and at least one of them must hold the binary (a broken ps reading, with the
+        # runner still reading /proc on Linux, passed before). The snapshot's end is marked all the same,
+        # so the order reads. Before (2f59c5d1) that branch marked nothing, and every controlled silence
+        # run there failed on the order alone.
+        np_ctl = os.path.join(td, "no-proc-controlled")
+        nps = silence_run("no-proc", {"HOOK_CONTROLLED_TABLE": np_ctl, "HOOK_PROC_ABSENT": "1"})
+        case("controlled-table-no-proc", nps["ok"] and snapshot_of(np_ctl) == {"how": "none"} and nps["ordered"]
+             and nps["reads"] > 0 and nps["refused"] == nps["reads"] and nps["held"] > 0,
+             f"exit {nps['code']}, m::stuck by its bound {nps['ok']}; snapshot {snapshot_of(np_ctl)}; {nps['reads']} table "
+             f"reads, {nps['refused']} listings of /proc refused (each read's), {nps['held']} reads (ps's) that held the "
+             f"binary; {nps['order_text']}")
+
+        # The order is read from exactly one "snapshot end" mark: with a second one, written at the
+        # runner's start (HOOK_EXTRA_SNAPSHOT_MARK), an early mark could stand for the snapshot's end,
+        # so the order must not read. (With the first mark read, a binary that did not wait for the
+        # snapshot passed, its first report 0.88 s before the snapshot's end.)
+        em_ctl = os.path.join(td, "extra-mark-controlled")
+        ems = silence_run("extra-mark", {"HOOK_CONTROLLED_TABLE": em_ctl, "HOOK_EXTRA_SNAPSHOT_MARK": "1"})
+        case("snapshot-end-marked-once", ems["ok"] and ems["ordered"] is False and "(2 mark(s), 1 wanted)" in ems["order_text"],
+             f"exit {ems['code']}, m::stuck by its bound {ems['ok']}; {ems['order_text']} (must not read as ordered)")
+
+        # The bounds above are timed to the exit this process sees, not to the runner's last mark: a
+        # runner whose interpreter takes 11 s to exit after its main() returned and "runner end" was
+        # marked (HOOK_EXIT_SECS) is still running when Bazel's grace ends, so the SIGTERM stop's own
+        # time and wall time, and the silence stop's wall time, must each read 10 s or more here.
+        gs = sigterm_run("slow-exit-sigterm", {"HOOK_EXIT_SECS": "11",
+                                               "HOOK_CONTROLLED_TABLE": os.path.join(td, "slow-controlled-sigterm")})
+        ss = silence_run("slow-exit-silence", {"HOOK_EXIT_SECS": "11",
+                                               "HOOK_CONTROLLED_TABLE": os.path.join(td, "slow-controlled-silence")})
+        case("stop-slow-exit", gs["record"] and gs["own"] is not None and gs["own"] >= 10 and gs["wall"] is not None
+             and gs["wall"] >= 10 and ss["ok"] and ss["wall"] is not None and ss["wall"] >= 10 and ss["ordered"],
+             f"SIGTERM: {gs['detail']}, {gs['own']} s of its own time and {gs['wall']} s on the wall clock to the "
+             f"runner's exit (each at least 10); silence stop: exit {ss['code']}, m::stuck by its bound {ss['ok']}, "
+             f"{ss['wall']} s on the wall clock from the bound's end to the runner's exit (at least 10); {ss['order_text']}")
+
+        # Only the stop is timed. The snapshot is taken before either stop can begin (before SIGTERM,
+        # and before the binary's first report in the silence run), so however long its search takes
+        # (on a busy host), it is outside both stopwatches, while the runner's own reads of the table in
+        # its stop are inside. Here the snapshot takes 11 s longer (HOOK_SNAPSHOT_SECS) and
+        # the runner's first read of the table in its stop is held 11 s (HOOK_TABLE): each stop must read
+        # 10 s or more (the hold counts) and below 21 s (the hold and the 10 s bound; the snapshot inside
+        # the stop would put it past 21 s), and each snapshot must hold the runner's tree. The silence
+        # run must also show the order itself: the binary's first report after the snapshot's end. The
+        # bound below 21 s alone does not: with the binary not waiting for the snapshot, the silence
+        # stop read 20.77 s and passed it.
+        def slow_snap(run_name):
+            return {"HOOK_SNAPSHOT_SECS": "11", "HOOK_TABLE_ENTERED": os.path.join(td, f"snap-slow-{run_name}-held"),
+                    "HOOK_TABLE_SECS": "11", "HOOK_CONTROLLED_TABLE": os.path.join(td, f"snap-slow-{run_name}")}
+
+        gn = sigterm_run("snapshot-slow-sigterm", slow_snap("sigterm"))
+        sn = silence_run("snapshot-slow-silence", slow_snap("silence"), timeout=90)
+        gn_tree, gn_text = tree_check(os.path.join(td, "snap-slow-sigterm"), gn, kernel_way)
+        sn_tree, sn_text = tree_check(os.path.join(td, "snap-slow-silence"), sn, kernel_way)
+        case("stop-wall-time-slow-snapshot-and-read", gn["record"] and gn["wall"] is not None and 10 <= gn["wall"] < 21
+             and gn_tree and sn["ok"] and sn["wall"] is not None and 10 <= sn["wall"] < 21 and sn_tree and sn["ordered"],
+             f"SIGTERM: {gn['detail']}, {gn['wall']} s on the wall clock from SIGTERM to the runner's exit (at least "
+             f"10, below 21); {gn_text}. Silence stop: exit {sn['code']}, m::stuck by its bound {sn['ok']}, "
+             f"{sn['wall']} s from the bound's end to the runner's exit (at least 10, below 21); {sn_text}; "
+             f"{sn['order_text']}")
 
         # The binary's descendants are stopped with it: a child in a session and group of its own
         # (the binary's descendant, found in the process table), and a grandchild whose parent had
@@ -1823,21 +2254,31 @@ def main():
                                  preexec_fn=setup)
             pids, stopped = {}, False
             try:
-                for _ in range(200):
-                    if pid_of(pf, wait_for):
-                        break
+                # As in sigterm_run, the host's load sets how long the start takes, so the wait counts
+                # no polls: it ends once the pid is there, once the runner has ended, or after 120 s. A
+                # pid in `need` that was never written fails the case by its name.
+                waited = time.monotonic()
+                while not pid_of(pf, wait_for) and p.poll() is None and time.monotonic() - waited < 120:
                     time.sleep(0.05)
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait(timeout=10)
-                time.sleep(0.5)  # a descendant the binary started as it was killed has recorded itself
+                # A runner that ended by itself first (it could not start the binary, or exited early)
+                # fails the case by its exit status: poll() has reaped it, so its group may be gone,
+                # and the case sends it no SIGKILL. One that ends between poll() and the SIGKILL is a
+                # zombie in its group still, so the SIGKILL reaches the group; its exit status is not
+                # SIGKILL's, and fails the case the same way.
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(timeout=10)
+                    time.sleep(0.5)  # a descendant the binary started as it was killed has recorded itself
                 pids = {k: pid_of(pf, k) for k in ("binary", "child", "orphan")}
                 started = [v for v in pids.values() if v]
-                stopped = all(pids[k] for k in need) and wait_gone(started, 5.0)
+                stopped = p.returncode == -signal.SIGKILL and all(pids[k] for k in need) and wait_gone(started, 5.0)
             finally:
                 if p.poll() is None:
                     p.kill()
                 left = clean_up([v for v in pids.values() if v] or [pid_of(pf, "binary")])
-            return stopped, f"pids {pids}, left running after SIGKILL to the runner's group {left}"
+            early = "" if p.returncode == -signal.SIGKILL else (f"the runner ended by itself (exit {p.returncode}) before "
+                                                                f"the SIGKILL to its group; ")
+            return stopped, f"{early}pids {pids}, left running after SIGKILL to the runner's group {left}"
 
         # Once as soon as the binary has started; once while a test runs with its descendants, which
         # must all have been there to be stopped.
@@ -2012,7 +2453,8 @@ def main():
                     "runner-events-in-libtest-form", "replay-real-record", "replay-event-after-child-text", "plain-lines",
                     "logfile-message-word-is-a-test", "entry-newline", "entry-prefix", "entry-prefix-ended",
                     "entry-time-begun", "entry-tail-progress", "started-unended", "entry-tail-stuck",
-                    "entry-grows", "grace-kept", "wall-sigterm", "wall-silence"}
+                    "entry-grows", "grace-kept", "wall-sigterm", "wall-silence", "table-fallback", "late-check", "no-proc", "extra-mark",
+                    "slow-exit-sigterm", "slow-exit-silence", "snapshot-slow-sigterm", "snapshot-slow-silence"}
         read = [name for name, _ in stops]
         case("runner-writes-only-failures", sorted(read) == sorted(expected) and failed_by_runner > 0 and not wrong,
              f"stopped runs read {len(read)} of {len(expected)} (missing {sorted(expected - set(read))}), failures "
