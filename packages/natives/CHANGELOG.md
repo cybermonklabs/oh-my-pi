@@ -90,6 +90,7 @@
   | multiline, `(?<=\w)\w+`, one invalid byte at the start | 38.2 ms | 198 ms |
 
   PCRE2 10.50's JIT is slower than 10.46's for some lookbehinds: `(?<=\s)[a-z]+bar` over 64 MiB of short lines takes about 0.33 s where it took about 0.27 s, also without the check. A search without the JIT is as fast or faster. On valid text, `search()` could read the byte before the buffer it was given, so a lookbehind inside a lookbehind with `\b` or `\B` gave a result that depended on that byte.
+- A multi-line search (the grep tool in multiline mode, `rg -U`) over one long line with many matches no longer takes time quadratic in the line's length: with the JIT, the grep tool used 65 s of CPU over one line of 4 MiB with 551,882 matches of `(?<=\w)\w+`, and now uses 40 to 46 ms.
 - On Linux, a pattern with a `{0}` group before many identical atomic groups, such as `^(?>(?:)){0}(?>(?:)){119}`, no longer crashes omp in the grep tool, `rg -P`, `grep -P` or the perl builtin; with 24 such groups the match started at a wrong place.
 - A search that needs PCRE2 (lookaround, backreference, `rg -P`, `grep -P`, the perl builtin) could miss a matching line on Linux: `(?:ab|b)\D{2}(?!z)` did not find the line `baa`, nor `(CHAN|LINE)[ab]{0,2}(?!z)` the line `LINE`. Both are found now.
 - A search with `\X` over several flag emoji in a row now finds each flag on Linux, where it took the whole run as one.

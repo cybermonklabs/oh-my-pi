@@ -2,7 +2,7 @@ use grep_matcher::Matcher;
 
 use crate::{
     line_buffer::{DEFAULT_BUFFER_CAPACITY, LineBufferReader},
-    lines::{self, LineStep},
+    lines::{LineLocator, LineStep},
     searcher::{Config, Range, Searcher, core::Core},
     sink::{Sink, SinkError},
 };
@@ -144,6 +144,9 @@ pub(crate) struct MultiLine<'s, M, S> {
     core: Core<'s, M, S>,
     slice: &'s [u8],
     last_match: Option<Range>,
+    /// The lines of the matches, found without reading a long line again
+    /// for each of its matches.
+    lines: LineLocator,
 }
 
 impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
@@ -160,6 +163,7 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
             core: Core::new(searcher, matcher, write_to, true),
             slice,
             last_match: None,
+            lines: LineLocator::new(),
         }
     }
 
@@ -225,8 +229,11 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
         };
         self.advance(&mat);
 
-        let line =
-            lines::locate(self.slice, self.config.line_term.as_byte(), mat);
+        let line = self.lines.locate(
+            self.slice,
+            self.config.line_term.as_byte(),
+            mat,
+        );
         // We delay sinking the match to make sure we group adjacent matches
         // together in a single sink. Adjacent matches are distinct matches
         // that start and end on the same line, respectively. This guarantees
@@ -274,7 +281,7 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
                 range
             }
             Some(mat) => {
-                let line = lines::locate(
+                let line = self.lines.locate(
                     self.slice,
                     self.config.line_term.as_byte(),
                     mat,

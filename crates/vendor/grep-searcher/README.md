@@ -57,6 +57,14 @@ can be fed bytes as they come.
   invalid UTF-8, which is slower and, for `^` and `\A` at the slice start,
   gives another answer than at a character start. Both steps stay on the
   line of the empty match, so only the slices searched after it differ.
+- `src/lines.rs` (and its export in `src/lib.rs`): `LineLocator` finds the
+  lines that hold each match of one buffer, for matches in order, and reads
+  each byte at most twice. Upstream's `MultiLine` looks back to the line
+  start and on to the line end for every match, so over one line of 4 MiB
+  with many matches a multi-line search took over a minute. `MultiLine` in
+  `src/searcher/glue.rs` now uses a locator, and so does omp's grep scanner.
+  `lines::locate` stays for the line-by-line search, which asks once per
+  line, and is the reference the locator's tests compare with.
 - `Cargo.toml`: `publish = false`. The crates.io `Cargo.toml.orig`, `Cargo.lock`
   and VCS metadata are dropped; `BUILD.bazel` and `rustfmt.toml` are workspace
   wiring.

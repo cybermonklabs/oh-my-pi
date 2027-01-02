@@ -149,6 +149,10 @@ pub(crate) fn without_terminator(
 /// of bytes.
 ///
 /// Line terminators are considered part of the line they terminate.
+///
+/// This reads back to the start of the line and on to its end, so a caller
+/// that asks for many ranges of one long line should use a [`LineLocator`],
+/// which gives the same answer. The line-by-line search asks once per line.
 #[inline(always)]
 pub(crate) fn locate(bytes: &[u8], line_term: u8, range: Match) -> Match {
     let line_start =
@@ -162,6 +166,79 @@ pub(crate) fn locate(bytes: &[u8], line_term: u8, range: Match) -> Match {
                 .map_or(bytes.len(), |i| range.end() + i + 1)
         };
     Match::new(line_start, line_end)
+}
+
+/// Finds the lines of one buffer that contain given ranges of bytes, with
+/// the terminator of the last line in them, for ranges that come in order.
+///
+/// Looking back to the start of the line and on to its end for every range
+/// reads a long line once per range, so over one line of 4 MiB with many
+/// matches a multi-line search took over a minute. A locator keeps where
+/// the line of the last range starts and where the first terminator after
+/// the end of that range is, so over ranges whose starts and ends do not go
+/// back it reads each byte of the buffer at most twice. A range that goes
+/// back gets the right lines too, at the cost of reading again.
+#[derive(Clone, Debug, Default)]
+pub struct LineLocator {
+    /// The bytes before this offset were read for the start of a line.
+    seen: usize,
+    /// The start of the line that contains offset `seen`.
+    start: usize,
+    /// `(from, at)`: the first terminator at or after offset `from` is at
+    /// offset `at`, or there is none and `at` is the buffer's length.
+    next: Option<(usize, usize)>,
+    /// The bytes read so far.
+    read: usize,
+}
+
+impl LineLocator {
+    /// A locator for one buffer: give it that buffer only.
+    pub fn new() -> LineLocator {
+        LineLocator::default()
+    }
+
+    /// The start and end offsets of the lines of `bytes` that contain
+    /// `range`, terminated by `line_term`.
+    pub fn locate(
+        &mut self,
+        bytes: &[u8],
+        line_term: u8,
+        range: Match,
+    ) -> Match {
+        let (start, end) = (range.start(), range.end());
+        if start < self.seen {
+            self.seen = 0;
+            self.start = 0;
+        }
+        self.read += start - self.seen;
+        if let Some(i) = bytes[self.seen..start].rfind_byte(line_term) {
+            self.start = self.seen + i + 1;
+        }
+        self.seen = start;
+        let line_start = self.start;
+        let line_end = if end > line_start && bytes[end - 1] == line_term {
+            end
+        } else {
+            let at = match self.next {
+                Some((from, at)) if from <= end && end <= at => at,
+                _ => {
+                    let at = bytes[end..]
+                        .find_byte(line_term)
+                        .map_or(bytes.len(), |i| end + i);
+                    self.read += (at + 1).min(bytes.len()) - end;
+                    self.next = Some((end, at));
+                    at
+                }
+            };
+            (at + 1).min(bytes.len())
+        };
+        Match::new(line_start, line_end)
+    }
+
+    /// The number of bytes this locator has read to find lines.
+    pub fn bytes_read(&self) -> usize {
+        self.read
+    }
 }
 
 /// Returns the minimal starting offset of the line that occurs `count` lines
@@ -332,6 +409,107 @@ and exhibited clearly, with a label attached.\
         assert_eq!(loc("a\nb\nc", 3, 4), m(2, 4));
         assert_eq!(loc("a\nb\nc", 4, 5), m(4, 5));
         assert_eq!(loc("a\nb\nc", 5, 5), m(4, 5));
+    }
+
+    /// Every text of up to `len` bytes over `a` and `\n`.
+    fn small_texts(len: usize) -> Vec<Vec<u8>> {
+        let mut texts = vec![vec![]];
+        for n in 1..=len {
+            for bits in 0..1u32 << n {
+                texts.push(
+                    (0..n)
+                        .map(|i| if bits >> i & 1 == 1 { b'\n' } else { b'a' })
+                        .collect(),
+                );
+            }
+        }
+        texts
+    }
+
+    /// A locator gives what `locate` gives for every pair of ranges in a
+    /// row, in order or not, and along a long random walk of ranges.
+    #[test]
+    fn line_locator_agrees_with_locate() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for text in small_texts(7) {
+            let mut ranges = vec![];
+            for s in 0..=text.len() {
+                for e in s..=text.len() {
+                    ranges.push(m(s, e));
+                }
+            }
+            for &first in &ranges {
+                for &second in &ranges {
+                    let mut lines = LineLocator::new();
+                    for range in [first, second] {
+                        assert_eq!(
+                            lines.locate(&text, b'\n', range),
+                            locate(&text, b'\n', range),
+                            "{text:?}: {first:?} then {second:?}"
+                        );
+                    }
+                }
+            }
+            let mut lines = LineLocator::new();
+            for _ in 0..200 {
+                let range = ranges[below(ranges.len())];
+                assert_eq!(
+                    lines.locate(&text, b'\n', range),
+                    locate(&text, b'\n', range),
+                    "{text:?}: {range:?} in a walk"
+                );
+            }
+        }
+    }
+
+    /// Failure mode: a multi-line search looked back to the start of the
+    /// line and on to its end for every match, so over one line of 4 MiB
+    /// with 551,882 matches it took over a minute. A locator reads each
+    /// byte at most twice over ranges in order, on one long line and on
+    /// many short ones. Control: a new locator for every 64th range, as
+    /// `locate` works, reads the long line once per range.
+    #[test]
+    fn line_locator_reads_each_byte_at_most_twice() {
+        let long = b"ab ".repeat(1 << 16);
+        let mut short = b"ab ab ab\n".repeat(1 << 15);
+        short.truncate(long.len());
+        for (text, long) in [(&long, true), (&short, false)] {
+            let ranges = (0..text.len() - 2).step_by(3).map(|s| m(s, s + 2));
+            let mut lines = LineLocator::new();
+            let mut count = 0;
+            for range in ranges.clone() {
+                lines.locate(text, b'\n', range);
+                count += 1;
+            }
+            assert!(count > 60_000, "long {long}: {count} ranges");
+            assert!(
+                lines.bytes_read() <= 2 * text.len(),
+                "long {long}: {} bytes read over {}",
+                lines.bytes_read(),
+                text.len()
+            );
+            if long {
+                let fresh: usize = ranges
+                    .step_by(64)
+                    .map(|range| {
+                        let mut lines = LineLocator::new();
+                        lines.locate(text, b'\n', range);
+                        lines.bytes_read()
+                    })
+                    .sum();
+                assert!(
+                    fresh > 100 * text.len(),
+                    "control: {fresh} bytes read over {}",
+                    text.len()
+                );
+            }
+        }
     }
 
     #[test]

@@ -1777,3 +1777,21 @@ async fn a_file_root_regrown_before_its_read_carries_the_reopened_version() {
 		.expect("the streamed match carries a version");
 	assert_eq!((version.size, version.stamp.ino), (meta.len(), meta.ino()));
 }
+
+/// Failure mode: the multiline scan looked back to the start of the line
+/// and on to its end for every match, so one line of 4 MiB with 551,882
+/// matches of `(?<=\w)\w+` took over a minute. The scan now reads each byte
+/// at most twice to find the lines of one long line's matches, and reports
+/// the one block as before.
+#[test]
+fn multiline_scan_of_one_long_line_reads_it_at_most_twice() {
+	let doc = "ab ".repeat(1 << 18);
+	let engine = Engine::compile(r"(?<=\w)\w+", false, true).expect("compile");
+	let opts = SearchOptions { multiline: true, ..SearchOptions::default() };
+	scan::LINES_READ.set(0);
+	let res = search(&engine, doc.as_bytes(), &opts).expect("search");
+	assert_eq!(res.match_count, 1);
+	let read = scan::LINES_READ.get();
+	assert!(read > 0, "the scan found no line through its locator");
+	assert!(read <= 2 * doc.len(), "{read} bytes read over {}", doc.len());
+}
