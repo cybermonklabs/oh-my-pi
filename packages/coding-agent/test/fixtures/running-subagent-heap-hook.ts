@@ -298,7 +298,6 @@ function watchReservation(reserving: unknown): Promise<unknown> {
 				const method: unknown = Reflect.get(reserved, key);
 				if (typeof method !== "function") continue;
 				ending[key] = (...args) => {
-					droppedReservations.unregister(token);
 					let result: unknown;
 					try {
 						result = Reflect.apply(method, reserved, args);
