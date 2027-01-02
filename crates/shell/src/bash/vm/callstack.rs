@@ -660,9 +660,10 @@ fn walk(vp: &Vproc, mut f: impl FnMut(&Call, Option<i64>, bool)) -> (Option<i64>
 			// A trap holds the interrupted line until a function it calls
 			// (a `TRAPNAL` function's call comes at once).
 			CallKind::Trap { line } => {
+				let _ = line;
 				trapped = true;
-				fixed = true;
-				held = Some(line);
+				fixed = false;
+				held = None;
 			},
 			CallKind::Function { .. } if !ineval => {
 				trapped = false;
