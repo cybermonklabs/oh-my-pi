@@ -4393,4 +4393,69 @@ mod tests {
 			assert_eq!(run(&mut session, false, "f", false), want, "{src}");
 		}
 	}
+
+	/// One process of a bash shell on `store` (a new shell when `None`,
+	/// else restored from its records) that runs `src`: the store it leaves.
+	fn shell_process(store: Option<MemStore>, src: &str) -> MemStore {
+		use crate::{
+			bash::{Budget, Cx, Engine, EngineConfig, RestoreOpts, Script, Shell, Step},
+			testkit::{
+				FakeHost,
+				fault::skeleton_init,
+				run::{Stop, advance},
+			},
+		};
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new();
+		let (mut store, mut shell) = match store {
+			Some(mut store) => {
+				let cx = &mut Cx { host: &mut host, store: &mut store };
+				let opts = RestoreOpts { drop_frames: true, ..RestoreOpts::default() };
+				let (shell, _) = Shell::restore(&engine, cx, opts).expect("restore");
+				(store, shell)
+			},
+			None => {
+				let mut store = MemStore::new();
+				let cx = &mut Cx { host: &mut host, store: &mut store };
+				let shell = Shell::create(&engine, cx, skeleton_init(&[])).expect("create");
+				(store, shell)
+			},
+		};
+		let run = shell.submit(Script::command(src.as_bytes().to_vec()));
+		let stop = advance(&mut shell, &mut host, &mut store, run, Budget::default());
+		let err = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+		assert_eq!((stop, err.as_str()), (Stop::Done(0), ""), "{src:?}");
+		shell.control().request_suspend();
+		let cx = &mut Cx { host: &mut host, store: &mut store };
+		let step = shell.step(cx, Budget::default());
+		assert!(matches!(step, Step::SuspendReady), "suspend drains to a safepoint, got {step:?}");
+		shell.externalize(cx).expect("externalize");
+		drop(shell);
+		store
+	}
+
+	/// A fork whose only use of function `f` is a call carries nothing of
+	/// `f` back into its session, though `f`'s stored body is unusable (here
+	/// missing) and the call lowers it again from its text: what the session
+	/// did to `f` after the fork started stays, whether it defined `f` again,
+	/// unset it or traced it.
+	#[test]
+	fn a_fork_that_only_calls_a_function_carries_none_of_it_back() {
+		let mut base = shell_process(None, "f() { echo a; }");
+		let Some(Record::Func { unit, .. }) = base.record(Key::Func("f".into())).cloned() else {
+			panic!("f is not a function");
+		};
+		base.del_blob(BlobSlot::Unit(unit)).unwrap();
+		let fork = shell_process(Some(base.clone()), "f >/dev/null");
+		let image = |store: &MemStore| Image { store: Arc::new(store.clone()), jobs: Vec::new() };
+		for src in ["f() { echo c; }", "unset -f f", "declare -ft f"] {
+			let later = shell_process(Some(base.clone()), src);
+			let latest = LatestImage::new(&later, Vec::new(), Waker::noop().clone());
+			latest.adopt(&image(&base), &image(&fork));
+			let mut store = later.clone();
+			latest.publish(&mut store, Vec::new());
+			let key = Key::Func("f".into());
+			assert_eq!(store.record(key), later.record(key), "the session ran {src:?}");
+		}
+	}
 }
