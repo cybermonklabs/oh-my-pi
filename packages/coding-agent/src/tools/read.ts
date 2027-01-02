@@ -58,9 +58,9 @@ import {
 } from "./streaming-output";
 import {
 	buildLineEntriesWithBlockContext,
+	buildLineEntriesWithBlockContextAsync,
 	lineEntriesToPlainText,
-	spansCoverEveryLine,
-	warmBlockContext,
+	resolveBlockContext,
 } from "../utils/block-context";
 import { isCpuProfilePath, renderCpuProfile } from "../utils/cpuprofile";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
@@ -2496,10 +2496,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		let outputText: string;
 		if (!rawSelector && fullLines && visibleSpans.length > 0) {
-			if (rowPrefixes && buffered && !spansCoverEveryLine(visibleSpans, fullLines.length)) {
-				await warmBlockContext({ path: absolutePath, text: buffered.normalizedText });
-			}
-			const entries = buildLineEntriesWithBlockContext(
+			const entries = await buildLineEntriesWithBlockContextAsync(
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
@@ -3731,17 +3728,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					const wasTruncated = reachedEof && collectedLines.length < selectedWindowLines;
 					// The collector rejects a first line only when neither its source nor its cut display fits.
 					const firstLineExceedsLimit = collectedLines.length === 0 && stoppedByByteLimit;
-					if (
-						bracketContextFullLines &&
-						buffered &&
-						!firstLineExceedsLimit &&
-						!spansCoverEveryLine(
-							[{ startLine: startLineDisplay, endLine: displayedEndLine }],
-							bracketContextFullLines.length,
-						)
-					) {
-						await warmBlockContext({ path: absolutePath, text: buffered.normalizedText });
-					}
+					// The bracket-aware text below is built only when the first line fits.
+					const blockContext =
+						bracketContextFullLines && !firstLineExceedsLimit
+							? await resolveBlockContext(
+									bracketContextFullLines,
+									[{ startLine: startLineDisplay, endLine: displayedEndLine }],
+									{ path: absolutePath, text: buffered?.normalizedText },
+								)
+							: undefined;
 					const omittedSelectedLine = omittedRequestedLine(
 						byteLimitLine,
 						requestedStart,
@@ -3818,7 +3813,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							bracketContextFullLines,
 							[{ startLine: startLineDisplay, endLine: displayedEndLine }],
 							{ path: absolutePath, text: buffered?.normalizedText },
-							{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
+							{
+								lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber),
+								context: blockContext,
+							},
 						);
 						const firstLine = entries.find(entry => entry.kind === "line");
 						capturedDisplayContent = {

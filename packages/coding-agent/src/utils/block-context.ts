@@ -1,4 +1,4 @@
-import { enclosingBlockBoundaries, warmBlockParse } from "@oh-my-pi/pi-natives";
+import { enclosingBlockBoundaries, enclosingBlockBoundariesAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ensureGrammar } from "./grammars";
 
@@ -44,23 +44,6 @@ export interface BlockContextSource {
 	 * array and surface off-by-N context rows.
 	 */
 	text?: string;
-}
-
-/**
- * Parse `source.text` into the native tree cache off the JS thread. The
- * block-context lookup is synchronous and, for a window that hides part of
- * the source, would otherwise run a cold whole-file parse on the event loop;
- * awaiting this first makes it a cache hit. A failure only means the lookup
- * parses on demand.
- */
-export async function warmBlockContext(source: BlockContextSource & { text: string }): Promise<void> {
-	if (!source.path && !source.lang) return;
-	try {
-		await ensureGrammar({ path: source.path, lang: source.lang });
-		await warmBlockParse({ code: source.text, path: source.path, lang: source.lang });
-	} catch (error) {
-		logger.debug("warmBlockParse failed; block context parses on demand", { error });
-	}
 }
 
 export type LineEntry = { kind: "line"; lineNumber: number; text: string; context: boolean } | { kind: "ellipsis" };
@@ -111,11 +94,6 @@ function hasEveryLineVisible(visible: ReadonlySet<number>, totalLines: number): 
 	return totalLines > 0 && visible.size >= totalLines;
 }
 
-/** Whether `spans` show all of a `totalLines`-line source, so block context has nothing to add. */
-export function spansCoverEveryLine(spans: readonly LineSpan[], totalLines: number): boolean {
-	return hasEveryLineVisible(visibleLineNumbers(normalizeLineSpans(spans, totalLines)), totalLines);
-}
-
 /** Collapse a set of visible line numbers into sorted, merged inclusive spans. */
 function visibleSetToSpans(visible: ReadonlySet<number>): LineSpan[] {
 	const sorted = [...visible].sort((left, right) => left - right);
@@ -143,21 +121,63 @@ function nativeBlockContext(
 	visible: ReadonlySet<number>,
 	source: BlockContextSource,
 ): Map<number, string> | null {
-	if (!source.path && !source.lang) return null;
-	const ranges = visibleSetToSpans(visible);
+	const ranges = boundaryRanges(visible, source);
+	if (!ranges) return null;
 	if (ranges.length === 0) return new Map();
 	let boundaries: number[] | null;
 	try {
-		boundaries = enclosingBlockBoundaries({
-			code: source.text ?? fullLines.join("\n"),
-			path: source.path,
-			lang: source.lang,
-			ranges,
-		});
+		boundaries = enclosingBlockBoundaries(boundaryQuery(fullLines, source, ranges));
 	} catch (error) {
 		logger.debug("enclosingBlockBoundaries failed; using lexical bracket fallback", { error });
 		return null;
 	}
+	return boundaryContext(fullLines, visible, boundaries);
+}
+
+/**
+ * {@link nativeBlockContext} with the parse and the lookup on the native
+ * blocking pool. A source the tree cache does not hold (over 2 MiB, a tree past
+ * the cache's memory budget, or an evicted one) is parsed there, not on the JS
+ * thread.
+ */
+async function nativeBlockContextAsync(
+	fullLines: readonly string[],
+	visible: ReadonlySet<number>,
+	source: BlockContextSource,
+): Promise<Map<number, string> | null> {
+	const ranges = boundaryRanges(visible, source);
+	if (!ranges) return null;
+	if (ranges.length === 0) return new Map();
+	try {
+		await ensureGrammar({ path: source.path, lang: source.lang });
+	} catch (error) {
+		logger.debug("ensureGrammar failed; block context looks up without it", { error });
+	}
+	let boundaries: number[] | null;
+	try {
+		boundaries = await enclosingBlockBoundariesAsync(boundaryQuery(fullLines, source, ranges));
+	} catch (error) {
+		logger.debug("enclosingBlockBoundariesAsync failed; using lexical bracket fallback", { error });
+		return null;
+	}
+	return boundaryContext(fullLines, visible, boundaries);
+}
+
+/** The visible line ranges to look up, or `null` when no grammar can be chosen for `source`. */
+function boundaryRanges(visible: ReadonlySet<number>, source: BlockContextSource): LineSpan[] | null {
+	if (!source.path && !source.lang) return null;
+	return visibleSetToSpans(visible);
+}
+
+function boundaryQuery(fullLines: readonly string[], source: BlockContextSource, ranges: LineSpan[]) {
+	return { code: source.text ?? fullLines.join("\n"), path: source.path, lang: source.lang, ranges };
+}
+
+function boundaryContext(
+	fullLines: readonly string[],
+	visible: ReadonlySet<number>,
+	boundaries: readonly number[] | null,
+): Map<number, string> | null {
 	if (boundaries === null) return null;
 	const context = new Map<number, string>();
 	for (const lineNumber of boundaries) {
@@ -321,26 +341,49 @@ export function findBlockContextLines(
 }
 
 /**
+ * {@link findBlockContextLines} for the window `visibleSpans`, with the
+ * tree-sitter parse and lookup on the native blocking pool: a read awaits this,
+ * so a source the tree cache does not hold is not parsed on the JS thread. The
+ * lexical fallback still runs here.
+ */
+export async function resolveBlockContext(
+	fullLines: readonly string[],
+	visibleSpans: readonly LineSpan[],
+	source: BlockContextSource = {},
+): Promise<Map<number, string>> {
+	const visible = visibleLineNumbers(normalizeLineSpans(visibleSpans, fullLines.length));
+	if (visible.size === 0 || hasEveryLineVisible(visible, fullLines.length)) return new Map();
+	return (await nativeBlockContextAsync(fullLines, visible, source)) ?? lexicalBracketContext(fullLines, visible);
+}
+
+export interface LineEntryOptions {
+	lineText?: (lineNumber: number, sourceText: string, context: boolean) => string;
+	blockContext?: boolean;
+	/** The boundary lines {@link resolveBlockContext} found for the same lines, window and source. */
+	context?: ReadonlyMap<number, string>;
+}
+
+/**
  * Build display entries for `visibleSpans` plus any off-window block-boundary
  * lines, in source order, with `{ kind: "ellipsis" }` markers inserted across
  * non-contiguous gaps. `options.lineText` lets callers substitute display text
  * (e.g. column-truncated lines) for a given line number; `options.blockContext:
  * false` leaves the boundary lines out, for rows without line numbers that could
- * not tell them from the selection.
+ * not tell them from the selection. Without `options.context` the boundary lines
+ * are looked up here, on the JS thread.
  */
 export function buildLineEntriesWithBlockContext(
 	fullLines: readonly string[],
 	visibleSpans: readonly LineSpan[],
 	source: BlockContextSource = {},
-	options: {
-		lineText?: (lineNumber: number, sourceText: string, context: boolean) => string;
-		blockContext?: boolean;
-	} = {},
+	options: LineEntryOptions = {},
 ): LineEntry[] {
 	const spans = normalizeLineSpans(visibleSpans, fullLines.length);
 	const visible = visibleLineNumbers(spans);
 	const context =
-		options.blockContext === false ? new Map<number, string>() : findBlockContextLines(fullLines, visible, source);
+		options.blockContext === false
+			? new Map<number, string>()
+			: (options.context ?? findBlockContextLines(fullLines, visible, source));
 	const allLines = new Set<number>(visible);
 	for (const lineNumber of context.keys()) allLines.add(lineNumber);
 
@@ -363,6 +406,18 @@ export function buildLineEntriesWithBlockContext(
 	}
 
 	return entries;
+}
+
+/** {@link buildLineEntriesWithBlockContext} with the boundary lines from {@link resolveBlockContext}. */
+export async function buildLineEntriesWithBlockContextAsync(
+	fullLines: readonly string[],
+	visibleSpans: readonly LineSpan[],
+	source: BlockContextSource = {},
+	options: LineEntryOptions = {},
+): Promise<LineEntry[]> {
+	const context =
+		options.blockContext === false ? undefined : await resolveBlockContext(fullLines, visibleSpans, source);
+	return buildLineEntriesWithBlockContext(fullLines, visibleSpans, source, { ...options, context });
 }
 
 export function lineEntriesToPlainText(entries: readonly LineEntry[], ellipsis = "…"): string {

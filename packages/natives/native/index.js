@@ -108,6 +108,7 @@ export const editGrammar = nativeBindings.editGrammar ?? missingNativeExport("ed
 export const editInspect = nativeBindings.editInspect ?? missingNativeExport("editInspect");
 export const enableConsoleVtInput = nativeBindings.enableConsoleVtInput ?? missingNativeExport("enableConsoleVtInput");
 export const enclosingBlockBoundaries = nativeBindings.enclosingBlockBoundaries ?? missingNativeExport("enclosingBlockBoundaries");
+export const enclosingBlockBoundariesAsync = nativeBindings.enclosingBlockBoundariesAsync ?? missingNativeExport("enclosingBlockBoundariesAsync");
 export const encodeSixel = nativeBindings.encodeSixel ?? missingNativeExport("encodeSixel");
 export const encodeSixelAsync = nativeBindings.encodeSixelAsync ?? missingNativeExport("encodeSixelAsync");
 export const execReplace = nativeBindings.execReplace ?? missingNativeExport("execReplace");

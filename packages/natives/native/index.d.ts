@@ -3354,6 +3354,15 @@ export declare function enableConsoleVtInput(): number | null
  */
 export declare function enclosingBlockBoundaries(options: EnclosingBoundaryOptions): Array<number> | null
 
+/**
+ * [`enclosing_block_boundaries`] on the native blocking pool.
+ *
+ * The parse of a source the tree cache does not hold (over 2 MiB, past the
+ * cache's memory budget, or evicted) then runs off the JS thread; a cached
+ * tree is read the same way.
+ */
+export declare function enclosingBlockBoundariesAsync(options: EnclosingBoundaryOptions): Promise<Array<number> | null>
+
 export interface EnclosingBoundaryOptions {
   /** Source code to inspect. */
   code: string

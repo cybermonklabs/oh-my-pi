@@ -183,6 +183,7 @@ export const editGrammar = (...args) => callWasmExport("editGrammar", args);
 export const editInspect = (...args) => callWasmExport("editInspect", args);
 export const enableConsoleVtInput = (...args) => callWasmExport("enableConsoleVtInput", args);
 export const enclosingBlockBoundaries = (...args) => callWasmExport("enclosingBlockBoundaries", args);
+export const enclosingBlockBoundariesAsync = (...args) => callWasmExport("enclosingBlockBoundariesAsync", args);
 export const encodeSixel = (...args) => callWasmExport("encodeSixel", args);
 export const encodeSixelAsync = (...args) => callWasmExport("encodeSixelAsync", args);
 export const execReplace = (...args) => callWasmExport("execReplace", args);
