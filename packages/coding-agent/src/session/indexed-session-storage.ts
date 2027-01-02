@@ -147,6 +147,13 @@ export type SessionStorageChunk = SessionStorageChunksStart | Uint8Array;
 export interface SessionStorageBackend {
 	init(): Promise<void>;
 	/**
+	 * Throw when the store refuses a write that names `paths`: called first by every write of
+	 * {@link IndexedSessionStorage} (a full, streamed or atomic write, a writer's open, a title update, a
+	 * rename's two paths, a delete), before it reads, opens or sends anything. The SQL backend refuses a key with
+	 * white space at an edge. A backend without it refuses none here.
+	 */
+	refuseWrite?(paths: readonly string[]): void;
+	/**
 	 * Every session the store holds, with its size and time; no title. With
 	 * `scope`, only the sessions it names: each directory prefix of `dirs` (a
 	 * directory followed by a path separator) and every path under it, at any
@@ -2015,6 +2022,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#backend.refuseWrite?.([path]);
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
 		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
@@ -2030,6 +2038,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * routed through it, unless it also intercepts the line writer.
 	 */
 	writeLinesSync(path: string, lines: Iterable<SessionLine>, options?: SessionStorageWriteOptions): void {
+		this.#backend.refuseWrite?.([path]);
 		this.#requireLoaded(path);
 		if (
 			this.writeTextSync !== IndexedSessionStorage.prototype.writeTextSync &&
@@ -2058,6 +2067,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * update's time: readers read the title with the bytes, from the backend.
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+		this.#backend.refuseWrite?.([path]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -2668,6 +2678,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
+		this.#backend.refuseWrite?.([path]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -2712,6 +2723,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		options: WriteTextAtomicOptions | undefined,
 		prepare: () => FullBody | Promise<FullBody>,
 	): Promise<void> {
+		this.#backend.refuseWrite?.([path]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
@@ -2789,6 +2801,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
+		this.#backend.refuseWrite?.([src, dst]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
@@ -2823,6 +2836,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async unlink(path: string): Promise<void> {
+		this.#backend.refuseWrite?.([path]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		const reservation = this.#reserveAsyncWrite([path]);
 		try {
@@ -2848,6 +2862,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
+		this.#backend.refuseWrite?.([sessionPath]);
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
@@ -2941,6 +2956,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+		this.#backend.refuseWrite?.([path]);
 		this.#requireLoaded(path);
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);

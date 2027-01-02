@@ -495,6 +495,45 @@ export class SessionLeaseLostError extends Error {
 	}
 }
 
+/**
+ * The code points JavaScript's `\s` matches: the white space and line
+ * terminators of ECMAScript, U+FEFF among them. {@link hasEdgeWhitespace}
+ * reads `\s`; a statement that applies the rule on the server (PostgreSQL's
+ * append statement, for the id row) names these.
+ */
+export const WHITESPACE_CODE_POINTS: readonly number[] = [
+	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+	0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+];
+
+/** Whether `key`, a session id or a path, starts or ends with white space (`\s`). */
+export function hasEdgeWhitespace(key: string): boolean {
+	return /^\s|\s$/.test(key);
+}
+
+/**
+ * A claim or a write was refused because a key it names, a session id or a
+ * path (`kind`), starts or ends with white space ({@link hasEdgeWhitespace}).
+ * MySQL and MariaDB compare the store's keys in `utf8mb4_bin`, a PAD SPACE
+ * collation, under which `PAD` and `PAD ` are one key: such an id would name
+ * another session's lease row and id rows, and such a path another file's
+ * row, with no error. The SQL session store refuses these keys on every
+ * engine. Nothing was claimed or written.
+ */
+export class SessionKeyWhitespaceError extends Error {
+	readonly key: string;
+	readonly kind: "session id" | "path";
+
+	constructor(kind: "session id" | "path", key: string) {
+		super(
+			`The ${kind} ${JSON.stringify(key)} starts or ends with white space, which the session store refuses as a key. Nothing was claimed or written.`,
+		);
+		this.name = "SessionKeyWhitespaceError";
+		this.key = key;
+		this.kind = kind;
+	}
+}
+
 /** The {@link SessionLeaseFenceTimeoutError} code, which {@link isSessionStoreOutage} counts as an outage. */
 const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
 
@@ -1962,13 +2001,22 @@ export function sessionIdTableKey(id: string): string {
 /**
  * The key of `id`'s rows ({@link sessionIdTableKey}), or `undefined` for an id
  * that gets no row: an empty one, one longer than
- * {@link MAX_STORED_SESSION_ID_CHARS}, and one that some store cannot hold
+ * {@link MAX_STORED_SESSION_ID_CHARS}, one that some store cannot hold
  * as it is, with a U+0000 (PostgreSQL's `text` refuses it) or a lone
- * surrogate (UTF-8 has no form for it). A file whose header names such an id
- * is stored as it is with no id table.
+ * surrogate (UTF-8 has no form for it), and one that starts or ends with
+ * white space ({@link hasEdgeWhitespace}), which MySQL's PAD SPACE
+ * `utf8mb4_bin` finds equal to the id without its trailing spaces. A file
+ * whose header names such an id is stored as it is with no id table, and a
+ * lookup of such an id finds no row on any engine.
  */
 export function sessionIdRowKey(id: string): string | undefined {
-	if (id === "" || id.length > MAX_STORED_SESSION_ID_CHARS || id.includes("\0") || !id.isWellFormed()) {
+	if (
+		id === "" ||
+		id.length > MAX_STORED_SESSION_ID_CHARS ||
+		id.includes("\0") ||
+		!id.isWellFormed() ||
+		hasEdgeWhitespace(id)
+	) {
 		return undefined;
 	}
 	return sessionIdTableKey(id);
