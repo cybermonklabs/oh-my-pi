@@ -490,3 +490,221 @@ async fn lookups_find_exe_files_and_git_root_paths() {
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output.trim_end(), "via-env");
 }
+
+/// The session's env without its search variables, plus `PATH` = `dir`
+/// and `PATHEXT` = `pathext`.
+#[cfg(windows)]
+fn search_vars(dir: &std::path::Path, pathext: &str) -> HashMap<String, String> {
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), pathext.into());
+	vars
+}
+
+/// pi's extras find a program as the shell's own search finds it, with the
+/// session's `PATHEXT`, not the host process's. Each leg records its
+/// status; a leg by name is the shell's own search (the control) for the
+/// `env` leg after it. The probes are copies of cmd.exe, mostly `.com`
+/// ones, because a missing name is found as `name.exe` whatever `PATHEXT`
+/// says, as in Git for Windows' bash (`omp_vfs::msys::with_exe`). A probe
+/// that is text runs nothing, so a leg that picks it fails.
+///
+/// With `.EXE` (the process's list has `.COM`) `pathext-probe.com` is not
+/// found. `env` finds it with `.COM` given to it, for one command, or set in
+/// the shell, and with the default list (which has `.COM`) when `env -u`,
+/// `env -i` or an empty value takes `.EXE` away. With `.COM`: a path runs as
+/// written (`./pathext-probe` is not spelled); a directory `pick` is passed
+/// over for `pick.com`, not taken for `pick.exe` (text); a missing `order`
+/// is `order.exe` before `order.com` (text); `twice.com` is not spelled
+/// again as `twice.com.com`; `exe-probe` is `exe-probe.exe`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_extras_search_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	for probe in ["pathext-probe.com", "exe-probe.exe", "pick.com", "order.exe", "twice.com.com"] {
+		fs::copy(system.join("System32").join("cmd.exe"), dir.path().join(probe))
+			.expect("copy cmd.exe");
+	}
+	for text in ["pick.exe", "order.com"] {
+		fs::write(dir.path().join(text), "not a program\r\n").expect("text probe");
+	}
+	fs::create_dir(dir.path().join("pick")).expect("directory probe");
+	let out = dir.path().join("codes");
+	let legs = [
+		("pathext-probe /c exit 7", "127"),
+		("env pathext-probe /c exit 7", "127"),
+		("env PATHEXT=.COM pathext-probe /c exit 7", "7"),
+		("PATHEXT=.COM env pathext-probe /c exit 7", "7"),
+		("env -u PATHEXT pathext-probe /c exit 7", "7"),
+		("env -i \"PATH=$PATH\" pathext-probe /c exit 7", "7"),
+		("env PATHEXT= pathext-probe /c exit 7", "7"),
+		("PATHEXT=.COM; hash -r; pathext-probe /c exit 7", "7"),
+		("env pathext-probe /c exit 7", "7"),
+		("./pathext-probe /c exit 7", "127"),
+		("env ./pathext-probe /c exit 7", "127"),
+		("pick /c exit 7", "7"),
+		("env pick /c exit 7", "7"),
+		("order /c exit 7", "7"),
+		("env order /c exit 7", "7"),
+		("twice.com /c exit 7", "127"),
+		("env twice.com /c exit 7", "127"),
+		("exe-probe /c exit 7", "7"),
+		("env exe-probe /c exit 7", "7"),
+	];
+	let out_arg = quote_arg(out.to_str().expect("utf8 probe path"));
+	let command = legs
+		.iter()
+		.map(|(leg, _)| format!("{leg}; printf '%s ' \"$?\" >> {out_arg}"))
+		.collect::<Vec<_>>()
+		.join("; ");
+	let mut session = session_with(search_vars(dir.path(), ".EXE"), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	let codes = fs::read_to_string(&out).expect("probe output");
+	let got: Vec<&str> = codes.split_whitespace().collect();
+	let rows: Vec<String> = legs
+		.iter()
+		.zip(got.iter().copied().chain(std::iter::repeat("none")))
+		.map(|((leg, want), got)| format!("{leg}: {got} (want {want})"))
+		.collect();
+	assert!(
+		got.len() == legs.len() && legs.iter().zip(&got).all(|((_, want), got)| want == got),
+		"{}",
+		rows.join("\n")
+	);
+}
+
+/// The git tool finds the git binary as the shell's own search does, with
+/// the session's `PATHEXT` (the control, the tool off; `hash -r` empties the
+/// table each search filled): `git.com` (a copy of cmd.exe) is not found
+/// with `.EXE` and runs with `.COM`; then, with `PATH` at a directory that
+/// holds `git.exe` and `PATHEXT` still `.COM`, the shell runs `git.exe` (a
+/// missing name is found as `name.exe`, `omp_vfs::msys::with_exe`), and so
+/// does the tool; then, in a directory with `git.exe` and a `git.com` that
+/// is text, both take `git.exe`, the `.exe` lookup before the `PATHEXT`
+/// spellings.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_tool_searches_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let exe_dir = dir.path().join("exe");
+	let both_dir = dir.path().join("both");
+	fs::create_dir(&exe_dir).expect("exe directory");
+	fs::create_dir(&both_dir).expect("both directory");
+	for git in [dir.path().join("git.com"), exe_dir.join("git.exe"), both_dir.join("git.exe")] {
+		fs::copy(system.join("System32").join("cmd.exe"), git).expect("copy cmd.exe");
+	}
+	fs::write(both_dir.join("git.com"), "not a program\r\n").expect("text git.com");
+	let out = dir.path().join("codes");
+	let command = format!(
+		"git /c exit 7; a=$?; PATHEXT=.COM; hash -r; git /c exit 7; b=$?; PATH={}; hash -r; git /c \
+		 exit 7; c=$?; PATH={}; hash -r; git /c exit 7; printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \
+		 \"$?\" > {}",
+		quote_arg(exe_dir.to_str().expect("utf8 probe path")),
+		quote_arg(both_dir.to_str().expect("utf8 probe path")),
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	for guard in ["0", "1"] {
+		let mut vars = search_vars(dir.path(), ".EXE");
+		vars.insert("PI_GIT_GUARD".into(), guard.into());
+		vars.insert("PI_SMART_GIT".into(), "0".into());
+		let mut session = session_with(vars, dir.path());
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		assert_eq!(
+			fs::read_to_string(&out).expect("probe output"),
+			"127 7 7 7",
+			"PI_GIT_GUARD={guard}: `git.com` with `.EXE`, then `.COM`, then `git.exe` with `.COM`, \
+			 then `git.exe` beside a text `git.com`"
+		);
+	}
+}
+
+/// On Windows a drive-relative name (`C:drive-probe.exe`) names a path, that
+/// drive's current directory: by name, through `exec` and through `env` it
+/// runs the file in the shell's working directory, as the absolute spelling
+/// does (the control), and no `PATH` search runs for it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_drive_relative_name_runs_the_file_at_that_drive() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let probe = dir.path().join("drive-probe.exe");
+	fs::copy(system.join("System32").join("cmd.exe"), &probe).expect("copy cmd.exe");
+	let absolute = probe.to_str().expect("utf8 probe path");
+	let drive = absolute.as_bytes()[0];
+	assert!(
+		drive.is_ascii_alphabetic() && absolute.as_bytes()[1] == b':',
+		"the probe {absolute:?} is on no drive"
+	);
+	let relative = format!("{}:drive-probe.exe", char::from(drive));
+	let out = dir.path().join("codes");
+	let command = format!(
+		"{a} /c exit 7; a=$?; {r} /c exit 7; b=$?; (exec {r} /c exit 7); c=$?; env {r} /c exit 7; \
+		 printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		a = quote_arg(absolute),
+		r = quote_arg(&relative),
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 7 7",
+		"the absolute spelling, then {relative} by name, through `exec` and through `env`"
+	);
+}
+
+/// On Windows a drive-relative `PATH` entry (`C:bin`) is the shell's working
+/// directory on that drive for every lookup: the shell's own search (the
+/// control) and `env`'s. `command -v` and `type` of a drive-relative name
+/// check the file at that drive, as running it does, with no `PATH` search
+/// (`PATH` holds no such file).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_drive_relative_path_entry_is_at_the_shell_directory() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let cmd = system.join("System32").join("cmd.exe");
+	fs::create_dir(dir.path().join("bin")).expect("probe PATH directory");
+	fs::copy(&cmd, dir.path().join("bin").join("entry-probe.exe")).expect("copy cmd.exe");
+	fs::copy(&cmd, dir.path().join("name-probe.exe")).expect("copy cmd.exe");
+	let at = dir.path().to_str().expect("utf8 probe path");
+	let drive = at.as_bytes()[0];
+	assert!(
+		drive.is_ascii_alphabetic() && at.as_bytes()[1] == b':',
+		"the probe {at:?} is on no drive"
+	);
+	let entry = format!("{}:bin", char::from(drive));
+	let name = format!("{}:name-probe.exe", char::from(drive));
+	let out = dir.path().join("codes");
+	let command = format!(
+		"PATH={e}; entry-probe /c exit 7; a=$?; env entry-probe /c exit 7; b=$?; v=$(command -v \
+		 {n}); c=$?; v=$(type {n}); d=$?; printf '%s %s %s %s' \"$a\" \"$b\" \"$c\" \"$d\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path")),
+		e = quote_arg(&entry),
+		n = quote_arg(&name),
+	);
+	let mut session = session_with(std::env::vars().collect(), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 0 0",
+		"with PATH={entry}: the shell's search, `env`'s, then `command -v` and `type` of {name}"
+	);
+}
