@@ -1319,7 +1319,7 @@ describe("the usage check of a run", () => {
 		expect(run.requested).toEqual([GPT4O]);
 	});
 
-	it.each(starts)("$name is refused when the handler moved it to a model at its reserve", async ({ start }) => {
+	it.each(starts)("$name is refused when the handler moved it to a model at its reserve", async ({ name, start }) => {
 		stubUsage(provider => (provider === "openai" ? "reserve" : "healthy"));
 		const box: { session?: AgentSession } = {};
 		const run = h.fallback({
@@ -1327,8 +1327,23 @@ describe("the usage check of a run", () => {
 			session: { extensionRunner: runner(() => box.session!.setModelTemporary(bundled(GPT4O)).then(() => {})) },
 		});
 		box.session = run.session;
-		await expect(start(run.session)).rejects.toThrow("Usage preflight blocked");
+		// The turn's run ends with the usage check's `no_route` stop before any request, and the model-router notice
+		// gives its reason (the deployed release's prompt-run-admission rows, 0f5a4af0). A prompt resolves; a send that
+		// asked for the turn rejects with that stop (0f5a4af0 prompt-run-admission.test.ts:443, from ff99dfd905).
+		const settled = await start(run.session).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await run.session.waitForIdle();
 		expect(run.requested).toEqual([]);
+		const stop = run.events("agent_end").at(-1)?.stop;
+		expect(stop).toMatchObject({ code: "no_route", retryable: false, route: selected(run.session) });
+		expect(stop?.reason).toContain(`Usage preflight blocked: reserve reached for ${GPT4O}`);
+		if (name === "a prompt") expect(settled).toBeUndefined();
+		else expect(settled).toMatchObject({ stop });
+		expect(run.events("notice").filter(notice => notice.source === "model-router")).toEqual([
+			expect.objectContaining({ level: "error", message: stop?.reason }),
+		]);
 	});
 
 	it("a prompt whose model is spent runs its start handlers once, on that model, and goes to the fallback", async () => {
@@ -1446,10 +1461,10 @@ describe("the usage check of a run", () => {
 		expect(lastAssistant(session).stopReason).toBe(policy === "auto" ? "stop" : "error");
 	});
 
-	it("a refused prompt gives back the context it took for its turn", async () => {
+	it("a refused prompt's run records the context it took for its turn once, and the next request carries it once", async () => {
 		let state: ModelUsageHealth["state"] = "reserve";
 		stubUsage(() => state);
-		const { session, contexts } = h.fallback({
+		const { session, contexts, sessionManager } = h.fallback({
 			settings: FAIL_CLOSED,
 			agent: { convertToLlm },
 			session: { extensionRunner: runner(async () => {}) },
@@ -1458,9 +1473,15 @@ describe("the usage check of a run", () => {
 			{ customType: "note", content: "parked note", display: false },
 			{ deliverAs: "nextTurn" },
 		);
-		await expect(session.prompt("Continue")).rejects.toThrow("Usage preflight blocked");
+		// The refused prompt's run starts and its route hook ends it: the run records the prompt with the parked note.
+		expect(await session.prompt("Continue")).toBe(true);
+		await session.waitForIdle();
+		const notes = () =>
+			sessionManager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "note");
+		expect(notes()).toHaveLength(1);
 		state = "healthy";
 		await turn(session, "Again");
-		expect(JSON.stringify(contexts[0]!.messages)).toContain("parked note");
+		expect(notes()).toHaveLength(1);
+		expect(JSON.stringify(contexts[0]!.messages).split("parked note")).toHaveLength(2);
 	});
 });

@@ -71,7 +71,7 @@ import {
 import { createExtensionAgentActions } from "../../extensibility/extensions/agents-handler";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
-import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
+import { dispatchSessionMessage, sendExtensionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -4293,7 +4293,7 @@ export class AcpAgent implements Agent {
 						extensionRunner.sends,
 						message,
 						options,
-						sessionOptions => record.session.sendCustomMessage(message, sessionOptions),
+						sessionOptions => sendExtensionMessage(record.session, message, sessionOptions),
 					);
 					task.catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });
