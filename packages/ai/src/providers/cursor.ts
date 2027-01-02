@@ -1135,6 +1135,9 @@ function streamCursorWithWireMode(
 			// Each run asks again: a retry or a fallback to another transport is a request of its own.
 			const held = options?.beforeDispatch?.();
 			if (held) await stream.trackLocalWork(held);
+			// A hold ends when the request's signal aborts too (a pause its owner left): then nothing is sent. The HTTP/2
+			// request takes no signal, and the transport's abort listener is added only once it is connected.
+			options?.signal?.throwIfAborted();
 			if (transportMode === "http2") {
 				const proxyUrl = getProxyForUrl(model.provider, new URL(baseUrl));
 				let client: http2.ClientHttp2Session;

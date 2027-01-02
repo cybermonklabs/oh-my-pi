@@ -600,7 +600,9 @@ interface CutAttempt {
  * turn continues: `dispatch` runs again with the same options on
  * {@link continuationContext}, which only appends to `context`, and its events
  * stream on behind a restart `start`. A loop in the continuation ends the stream with the empty stall
- * error.
+ * error. A caller that goes away ends the turn with the cut attempt's error, whether it went away before the
+ * continuation was dispatched or while the continuation waited (for a provider slot, a pause or the provider
+ * itself): the spend the cut attempt reported is the caller's to account for, and a failed stream carries none.
  */
 export function withThinkingLoopGuard<
 	O extends { signal?: AbortSignal; loopGuard?: StreamOptions["loopGuard"] } | undefined,
@@ -627,10 +629,11 @@ export function withThinkingLoopGuard<
 	// Dispatched synchronously: a request that fails to build still throws to the caller.
 	const first = launch(context, options);
 	void (async () => {
+		let prior: CutAttempt | undefined;
 		try {
 			const cut = await pumpAttempt(first.events, outer, config);
 			if (!cut) return;
-			const prior = abandon(first.controller, model, cut);
+			prior = abandon(first.controller, model, cut);
 			if (caller?.aborted) {
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
@@ -654,7 +657,10 @@ export function withThinkingLoopGuard<
 				error: foldCut(abandon(next.controller, model, again).failed, prior),
 			});
 		} catch (err) {
-			if (!outer.done) outer.fail(err);
+			if (outer.done) return;
+			// The caller went away while its continuation ran: report the cut attempt's spend rather than fail.
+			if (prior && caller?.aborted) outer.push({ type: "error", reason: "error", error: prior.failed });
+			else outer.fail(err);
 		}
 	})();
 	return outer;

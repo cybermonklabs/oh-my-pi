@@ -128,7 +128,10 @@ export async function runSharpshooterConsolidation(options: {
 	force?: boolean;
 	/** Session journal the pass's model usage is billed to; unjournaled when omitted. */
 	usageLedger?: CostLedger;
-	/** Ends the wait of a pass held for `/pause`, whose request is then never sent. */
+	/**
+	 * The lifetime of the session the pass works for: the pass ends when it aborts, a `/pause` wait and a wait for the
+	 * provider slot included, and what it already spent is charged.
+	 */
 	signal?: AbortSignal;
 	/**
 	 * The cost gate of the session the pass works for: read as each attempt is admitted and before it sends, and
@@ -281,10 +284,14 @@ async function consolidateLocked(
 		// (`options.signal`) goes away while it waits. When a wait ends, the pass's own model-call check reads what it
 		// changed: pi-ai asks that check after the last wait of a dispatch, the provider slot's included, as the last
 		// step before it calls the provider, whatever the transport. The check admits an attempt not admitted yet,
-		// and refuses the send when the owner went away. The wait of an admitted attempt ends with its owner too, so a
-		// continuation that `/pause` holds ends then with an error that carries the spend of the request the loop
-		// guard cut, charged and journaled while the owning session closes. An admission older than a pause wait is
-		// read again, with the owner and the timer, as the last step before the attempt's first HTTP send.
+		// and refuses the send when the owner went away. An admission older than a pause wait is read again, with the
+		// owner and the timer, as the last step before the attempt's first HTTP send.
+		//
+		// The owner is the request's own signal too, so the whole pass lives as long as the session it works for. When
+		// the owner goes away the request ends, whether it streams, waits out `/pause` or waits for its provider slot,
+		// and no further one is sent. The attempt still ends with a message that carries what it already spent, the
+		// spend of a request the loop guard cut included: it is charged and journaled, and the owning session waits
+		// for that before it seals its journal.
 		const ledger = options.usageLedger;
 		const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
 		let charge: SideCallCharge | undefined;
@@ -387,6 +394,7 @@ async function consolidateLocked(
 								toolChoice: "required",
 								oneOff: true,
 								preferWebsockets: false,
+								signal: options.signal,
 								beforeDispatch: holdDispatch,
 								beforeHttpAttempt: readCapBeforeSend,
 								onPayload: () => {
@@ -399,13 +407,13 @@ async function consolidateLocked(
 							},
 						);
 					},
-					{ provider: model.provider, onAttempt: chargeAttempt },
+					{ provider: model.provider, signal: options.signal, onAttempt: chargeAttempt },
 				),
 			);
 		} finally {
 			removeCheck();
 		}
-		if (response.stopReason === "error") {
+		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			throw new Error(response.errorMessage || "sharpshooter consolidation model error");
 		}
 		if (response.stopReason === "length") {
