@@ -144,7 +144,7 @@ const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_
 /** A full write's upsert, which names its target `target` (a session table may be named `excluded`). */
 const UPSERT =
 	/^INSERT INTO "public"\.omp_session_files AS target \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
-const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR UPDATE$/;
+const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR NO KEY UPDATE$/;
 const DELETE_PARTS = /^DELETE FROM "public"\.omp_session_files_parts WHERE path = \$1$/;
 const SELECT_SIZES = /^SELECT sha256, byte_len FROM "public"\.omp_session_files_blobs /;
 const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR SHARE$/;
