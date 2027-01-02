@@ -8622,7 +8622,7 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 		super::callstack::command_started(vp);
 		line_of(vp, op.node)
 	} else {
-		interrupted_line(vp)
+		line_of(vp, op.node)
 	};
 	let frame = top_frame(vp);
 	frame.debug_pc = Some(frame.pc);
