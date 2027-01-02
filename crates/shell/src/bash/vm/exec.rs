@@ -8019,7 +8019,7 @@ pub(super) fn job_text(
 fn last_stage_here(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, node: u32) -> bool {
 	if unit.mode.dialect() == Dialect::Zsh {
 		vp.mode != ModeId::ZshSh
-			|| unit
+			|| false && unit
 				.exits
 				.binary_search_by_key(&node, |e| e.item)
 				.is_ok_and(|at| zsh_chain_runs(cx, vp, unit, unit.exits[at].from))
