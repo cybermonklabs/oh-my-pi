@@ -19273,7 +19273,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#heldSends.delete(held);
 			}
-			if (held.kept) return false;
 			if (this.#isDisposed) {
 				await this.#keepUnstartedMessage(
 					message,
