@@ -709,12 +709,13 @@ export function displayWindowStart(path: readonly SessionEntry[], historyMessage
 /**
  * What a bounded transcript starting at `from` draws before it for each `task` call it skips whose
  * background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}), by path index:
- * at the reply that made the call, that reply with only the call; at the call's stored result, the
- * result. The window does not move back for a job, so a job whose call lies far back costs its call
- * and result, not every message since. A stowed result keeps its call id and tool name in memory but
- * not its details, so the walk reads the details, a record read back from the store, only of a call
- * whose job runs, and the content only of the reply before such a result. Nothing is walked while no
- * job runs.
+ * at the reply that made the call, that reply with only the call and no usage; at the call's stored
+ * result, the result. The drawn call is no request of its own: the reply's usage stays with its turn,
+ * out of the totals of the run the window opens in. The window does not move back for a job, so a job
+ * whose call lies far back costs its call and result, not every message since. A stowed result keeps
+ * its call id and tool name in memory but not its details, so the walk reads the details, a record
+ * read back from the store, only of a call whose job runs, and the content only of the reply before
+ * such a result. Nothing is walked while no job runs.
  */
 function runningJobHeads(
 	path: readonly SessionEntry[],
@@ -740,7 +741,15 @@ function runningJobHeads(
 				heads ??= new Map();
 				const drawn = heads.get(back);
 				const calls = drawn?.role === "assistant" ? [...drawn.content, call] : [call];
-				heads.set(back, { ...reply, content: calls });
+				const usage = {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				};
+				heads.set(back, { ...reply, content: calls, usage });
 				heads.set(index, result);
 			}
 			break;
