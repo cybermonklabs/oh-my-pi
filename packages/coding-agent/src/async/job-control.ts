@@ -852,10 +852,10 @@ function tellOwnerOfRunsEndedFirst(
 	for (const { id, generation, agentId, agentSession, killing } of jobs) {
 		const job = manager.getJob(id);
 		// The row of the job this kill cancelled: once it is gone, a later job under the id is not the kill's to tell of.
-		if (!job || job.generation !== generation) continue;
+		if (!job) continue;
 		const runEnded = (): boolean => !agentSession || runningToolCalls(agentSession).length === 0;
 		if (job.endTime !== undefined) {
-			if (runEnded()) manager.tellOwnerOfCancel(id, generation);
+			if (runEnded()) manager.tellOwnerOfCancel(id);
 			continue;
 		}
 		const closed = lifecycle ? lifecycle.whenReleased(agentId) : killing;
