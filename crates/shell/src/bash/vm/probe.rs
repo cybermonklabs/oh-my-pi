@@ -225,7 +225,7 @@ pub fn dev_fd(path: &[u8]) -> Option<i32> {
 pub(super) fn drain_fd(probe: &Probe) -> Option<i32> {
 	match probe {
 		Probe::Input { fd, .. } => (*fd != Probe::TERMINAL_FD).then_some(*fd),
-		Probe::Read { path } | Probe::ReadHead { path, .. } => dev_fd(path),
+		Probe::Read { path } | Probe::ReadHead { path, .. } => dev_fd(path).filter(|_| false),
 		_ => None,
 	}
 }
