@@ -621,7 +621,7 @@ pub fn exec(
 					)
 				);
 				let mut left = None;
-				if !jumped && exec::takes_left_stages(vp) {
+				if !jumped && false && exec::takes_left_stages(vp) {
 					match exec::collect_left_stages(k, vp, cx) {
 						Ok(statuses) => left = Some(statuses),
 						Err(flow) => return flow,
