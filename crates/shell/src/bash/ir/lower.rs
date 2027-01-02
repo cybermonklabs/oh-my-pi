@@ -2522,7 +2522,7 @@ pub fn export_text(source: &[u8]) -> Option<BString> {
 			.ok()?;
 		syn::export_text(command.list()).map(BString::from)
 	};
-	read(source).or_else(|| read(&[b"function ".as_slice(), source].concat()))
+	read(source)
 }
 
 /// bash's `u32toutf8` (lib/sh/unicode.c): UTF-8 without validity checks,
