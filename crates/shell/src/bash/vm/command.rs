@@ -4332,7 +4332,7 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	let zero = if zsh_call {
 		let opt = crate::bash::zshopt::ZshOpt::Functionargzero;
 		match state::zsh_option(&mut k.root, cx.store, vp, opt) {
-			Ok(on) => on.then(|| argzero.clone().unwrap_or_else(|| name.clone())),
+			Ok(on) => (on && argzero.is_some()).then(|| name.clone()),
 			Err(err) => {
 				k.fail(err);
 				None
