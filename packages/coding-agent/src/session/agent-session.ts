@@ -490,7 +490,7 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { EphemeralTurnError, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { pendingArtifactCopyInto } from "./artifact-copies";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
@@ -1670,6 +1670,11 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+/** The provider session of the side turns that `sessionId`'s session runs under `conversationKey`. */
+function sideConversationSessionId(sessionId: string, conversationKey: string): string {
+	return `${sessionId}:side:conversation:${conversationKey}`;
+}
+
 /** A side-turn tool call answered with `text` as an error, without running anything. */
 function sideToolResult(call: ToolCall, text: string): ToolResultMessage {
 	return {
@@ -2592,6 +2597,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** The row of each saved input that carries a caller's tag ({@link savedInputEntryId}). */
+	#taggedInputEntryIds = new WeakMap<AgentMessage, string>();
 	/** The reply whose request capture settles before the reply is stored; its tool results wait behind it. */
 	#settlingJournalCapture?: AgentMessage;
 	/**
@@ -8353,6 +8360,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#pendingMessageEndPersistence.get(key);
 	}
 
+	/**
+	 * The row that holds an input with a caller's `tag`, once the write its `message_end` queued is done. Undefined when
+	 * the input was not saved: its turn was dropped, or another conversation replaced this one first.
+	 */
+	async savedInputEntryId(message: AgentMessage): Promise<string | undefined> {
+		await this.#messageEndPersistenceTail;
+		return this.#taggedInputEntryIds.get(message);
+	}
+
 	#ensurePersistedMessageKeys(): TurnPersistenceIndex {
 		this.#persistedMessageKeys.sync(this.sessionManager);
 		return this.#persistedMessageKeys;
@@ -8397,6 +8413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
+		if (message.role === "user" && message.tag !== undefined) this.#taggedInputEntryIds.set(message, entryId);
 		return entryId;
 	}
 
@@ -8716,7 +8733,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
-				this.sessionManager.appendCustomMessageEntry(
+				const entryId = this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
 					message.display,
@@ -8731,6 +8748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "custom" ? message.tag : undefined,
 					message.role === "custom" ? message.startedTurn : undefined,
 				);
+				if (message.role === "custom" && message.tag !== undefined) this.#taggedInputEntryIds.set(message, entryId);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -21345,6 +21363,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return manager.getRunningJobs({ ownerId }).length > 0 || manager.hasPendingDeliveries({ ownerId });
 	}
 
+	/** Whether a background job of this agent runs, or one of its subagents: a result is still to come into the conversation. */
+	hasBackgroundWork(): boolean {
+		const ownerId = this.#agentId;
+		if (!ownerId) return false;
+		if (this.#asyncJobManager && this.#asyncJobManager.getRunningJobs({ ownerId }).length > 0) return true;
+		const registry = this.#agentRegistry;
+		return (
+			registry?.list().some(ref => ref.parentId === ownerId && ref.kind === "sub" && registry.isRunning(ref)) ??
+			false
+		);
+	}
+
 	#hasBackgroundCompletions(): boolean {
 		return (
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
@@ -24390,6 +24420,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Drop the provider state that side turns under `conversationKey` kept, after the last of them. */
+	releaseSideConversation(conversationKey: string): void {
+		this.releaseSideSession(sideConversationSessionId(this.sessionId, conversationKey));
+	}
+
 	/**
 	 * Reasoning switches every request replaying this conversation on `model` sends. Requests built
 	 * outside {@link prepareConversationRequest} (native compaction re-issuing the turn) read them here.
@@ -24614,7 +24649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
 		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			? sideConversationSessionId(cacheSessionId, args.conversationKey)
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
@@ -24712,7 +24747,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					if (event.type === "error") {
 						reportUsage(event.error);
-						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+						throw new EphemeralTurnError(event.error);
 					}
 				}
 				assistantMessage = roundMessage;
@@ -24746,7 +24781,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} catch (error) {
 			streamAbort.abort();
-			throw obfuscateProviderError(this.#obfuscator, error);
+			// The stream's projection has masked an error reply already.
+			throw error instanceof EphemeralTurnError ? error : obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
@@ -26160,6 +26196,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 			/** Asked after the hooks and the summary, before any tree change: true cancels the move. */
 			keepIf?: () => boolean;
+			/**
+			 * Runs once the leaf is at its new place, before anything can start a run there. `leftLeafId` ends the
+			 * conversation as it was just before.
+			 */
+			onMoved?: (leftLeafId: string | null) => void;
 		} = {},
 	): Promise<NavigateTreeResult> {
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
@@ -26426,6 +26467,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		const bashTransition = this.#bash.beginSessionTransition();
+		const leftLeafId = this.sessionManager.getLeafId();
 		let summaryEntry: BranchSummaryEntry | undefined;
 		try {
 			if (summaryText) {
@@ -26451,6 +26493,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		options.onMoved?.(leftLeafId);
 		// The live preset and model choice stay across the move: record them where the branch now continues, so a resume
 		// restores them.
 		this.#recordModelPreset();

@@ -1,8 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -86,7 +85,7 @@ import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/jour
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { closeSession, runProcessExitTeardown } from "../../registry/session-close";
-import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import { type AgentSession, type AgentSessionEvent, cutsTurnOff, SessionBusyError } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -94,6 +93,7 @@ import { routeStopError } from "../rpc/rpc-prompt-results";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
+import { queuedInputTag } from "../../session/queued-messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
 	findSessionByIdTable,
@@ -143,8 +143,20 @@ import {
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
+import { transcriptEntryMessage } from "../../session/transcript/transcript-entry";
+import { AcpAsides, asksForAside } from "./acp-asides";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { formatPersistenceNotice } from "../persistence-failure";
+import {
+	cursorEntry,
+	cursorUpdate,
+	REWIND_ENTRY_TYPE,
+	replayedCursorRows,
+	SESSION_REWIND_METHOD,
+	type SessionRewindResult,
+	startsUserTurn,
+	unreadRows,
+} from "./acp-cursors";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
 	buildUserMessageChunks,
@@ -153,6 +165,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { replyOutcome } from "./acp-reply-outcome";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -322,6 +335,8 @@ type PromptTurnState = {
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
 	reject: (reason?: unknown) => void;
+	/** Tag of the client's message this turn is for, until its saved row has given the client the turn's rewind cursor. */
+	cursorTag: string | undefined;
 	promise: Promise<PromptResponse>;
 };
 
@@ -565,6 +580,11 @@ type ManagedSessionRecord = {
 	persistenceDelivery: Promise<void> | undefined;
 	closedError: RequestError | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
+	/**
+	 * Messages the client steered into a run that no run has taken yet, by tag, each with the tags of the prompts sent
+	 * after it. They leave with the turn they were sent to: a rewind to one of those prompts leaves them waiting.
+	 */
+	waitingSteers: Map<string, Set<string>>;
 };
 
 type ReplayableMessage = {
@@ -1199,6 +1219,8 @@ export class AcpAgent implements Agent {
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
+	/** Side questions beside these sessions (`session/fork` with `_meta.omp.aside`), by the ID the client got. */
+	readonly #asides: AcpAsides;
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
@@ -1222,6 +1244,8 @@ export class AcpAgent implements Agent {
 	 * messages another agent, without its text. Without it such a call stays off the stream.
 	 */
 	#agentMessageCalls = false;
+	/** The client asked in `initialize` (`clientCapabilities.session.cursors`) for the cursors `_session/rewind` takes. */
+	#sessionCursors = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 	readonly #persistSessions: boolean;
@@ -1234,6 +1258,7 @@ export class AcpAgent implements Agent {
 		options: AcpAgentOptions = {},
 	) {
 		this.#connection = connection;
+		this.#asides = new AcpAsides(notification => connection.sessionUpdate(notification));
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
 		this.#persistSessions = options.persistSessions ?? true;
@@ -1258,6 +1283,8 @@ export class AcpAgent implements Agent {
 			requestedOmp !== null &&
 			"agentMessageCalls" in requestedOmp &&
 			requestedOmp.agentMessageCalls === true;
+		const requestedCursors: unknown = params.clientCapabilities?.session?.cursors;
+		this.#sessionCursors = typeof requestedCursors === "object" && requestedCursors !== null;
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1292,7 +1319,9 @@ export class AcpAgent implements Agent {
 					embeddedContext: true,
 					image: true,
 				},
-				sessionCapabilities: this.#persistSessions ? { list: {}, fork: {}, resume: {}, close: {} } : { close: {} },
+				sessionCapabilities: this.#persistSessions
+					? { list: {}, fork: { _meta: { omp: { aside: true } } }, resume: {}, close: {} }
+					: { close: {} },
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
 			// claude-agent-acp and codex-acp advertise steering; clients such as
@@ -1391,6 +1420,10 @@ export class AcpAgent implements Agent {
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
 		this.#assertPersistedSessions("session/fork");
 		this.#assertAbsoluteCwd(params.cwd);
+		if (asksForAside(params._meta)) {
+			const sessionId = this.#asides.open(this.#getSessionRecord(params.sessionId));
+			return { sessionId, _meta: { omp: { aside: true } } };
+		}
 		const record = await this.#forkManagedSession(params);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ForkSessionResponse = {
@@ -1403,6 +1436,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+		if (this.#asides.end(params.sessionId)) return {};
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) {
 			return {};
@@ -1467,6 +1501,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		if (this.#asides.has(params.sessionId)) {
+			const { text, images } = this.#convertPromptBlocks(params.prompt);
+			return await this.#asides.prompt(params.sessionId, text, images);
+		}
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
 		const activeTurn = record.promptTurn;
@@ -1566,24 +1604,25 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images, messageIdOf(params._meta)).catch(
-					(error: unknown) => {
-						if (!this.#ownsSettlement(record, owningTurn)) {
-							logger.debug("ACP prompt run rejected after cancel/supersede", { error });
-							return;
-						}
-						this.#finishPrompt(
-							record,
-							undefined,
-							error instanceof AgentBusyError
-								? RequestError.sessionBusy(error.message, {
-										reason: "session_busy",
-										hint: "steer|followUp|wait",
-									})
-								: error,
-						);
-					},
-				);
+				const tag = this.#messageTag(params._meta);
+				if (this.#sessionCursors) promptTurn.cursorTag = tag;
+				if (tag !== undefined) for (const later of record.waitingSteers.values()) later.add(tag);
+				this.#runPromptOrCommand(record, converted.text, converted.images, tag).catch((error: unknown) => {
+					if (!this.#ownsSettlement(record, owningTurn)) {
+						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
+						return;
+					}
+					this.#finishPrompt(
+						record,
+						undefined,
+						error instanceof AgentBusyError
+							? RequestError.sessionBusy(error.message, {
+									reason: "session_busy",
+									hint: "steer|followUp|wait",
+								})
+							: error,
+					);
+				});
 
 				return await promptTurn.promise;
 			});
@@ -1595,7 +1634,12 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #queuePrompt(record: ManagedSessionRecord, run: () => Promise<PromptResponse>): Promise<PromptResponse> {
+	/** The client's ID of a message, or one of ours when a rewind has to find the message again. */
+	#messageTag(meta: unknown): string | undefined {
+		return messageIdOf(meta) ?? (this.#sessionCursors ? crypto.randomUUID() : undefined);
+	}
+
+	async #queuePrompt<T>(record: ManagedSessionRecord, run: () => Promise<T>): Promise<T> {
 		const nextQueue = Promise.withResolvers<void>();
 		const releaseQueue = nextQueue.resolve;
 		const previousQueue = record.promptQueue;
@@ -1672,6 +1716,7 @@ export class AcpAgent implements Agent {
 			resolve: settlement.resolve,
 			reject: settlement.reject,
 			promise: settlement.promise,
+			cursorTag: undefined,
 		};
 	}
 
@@ -2083,6 +2128,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
+		if (this.#asides.cancel(params.sessionId)) return;
 		const record = this.#getSessionRecord(params.sessionId);
 		// Stop means stop everything accepted on this session: prompts still
 		// inside the dispatch window or queued behind the running turn must not
@@ -2189,14 +2235,22 @@ export class AcpAgent implements Agent {
 		return cleanup;
 	}
 
-	/** Wait only for updates already accepted before unsubscribe, with the cancel cleanup bound. */
+	/**
+	 * Wait only for updates already accepted before unsubscribe, with the cancel cleanup bound. A turn stopped before its
+	 * request opened saves its message as the run unwinds: its cursor then goes out before the answer too.
+	 */
 	async #finishCancelledAfterHandlers(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
-		const acceptedHandlers = [...promptTurn.promptEventHandlers];
+		const { promptEventHandlers, cleanup } = promptTurn;
+		const handled = Promise.allSettled([...promptEventHandlers]).then(async () => {
+			if (promptTurn.cursorTag === undefined) return;
+			await Promise.allSettled([cleanup]);
+			await Promise.allSettled([...promptEventHandlers]);
+		});
 		const deadline = Promise.withResolvers<void>();
 		const timer = setTimeout(deadline.resolve, this.#cancelCleanupTimeoutMs);
 		try {
 			// Past the deadline, `#finishPrompt` settles the turn and `#canDeliver` stops its stale handlers.
-			await Promise.race([Promise.allSettled(acceptedHandlers), deadline.promise]);
+			await Promise.race([handled, deadline.promise]);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -2299,6 +2353,8 @@ export class AcpAgent implements Agent {
 			}
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
+			case SESSION_REWIND_METHOD:
+				return await this.#handleSessionRewind(params);
 			default:
 				throw new Error(`Unknown ACP ext method: ${method}`);
 		}
@@ -2358,12 +2414,15 @@ export class AcpAgent implements Agent {
 		}
 		const queue = steeringQueueFromMeta(params._meta);
 
+		const tag = this.#messageTag(params._meta);
+		if (tag !== undefined) record.waitingSteers.set(tag, new Set());
+		let admitted = false;
 		try {
 			// A client that takes agent turns sees every run, so its steer can join one it did not prompt.
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+			admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
 				queue,
 				agentRuns: this.#agentTurns,
-				tag: messageIdOf(params._meta),
+				tag,
 			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
@@ -2383,8 +2442,86 @@ export class AcpAgent implements Agent {
 				outcome: "failed",
 				reason: error instanceof Error ? error.message : String(error),
 			};
+		} finally {
+			if (!admitted && tag !== undefined) record.waitingSteers.delete(tag);
 		}
 		return { outcome: "injected", queue };
+	}
+
+	/**
+	 * `_session/rewind`: takes the client's message before which the cursor stands, and all after it, out of the
+	 * conversation. It answers `rewound: true` once the shorter conversation is saved. Files on disk stay as they are.
+	 */
+	async #handleSessionRewind(params: { [key: string]: unknown }): Promise<SessionRewindResult> {
+		const invalid = (message: string) => RequestError.invalidParams({ method: SESSION_REWIND_METHOD }, message);
+		if (typeof params !== "object" || params === null) throw invalid("params must be an object");
+		const { sessionId, cursorId } = params;
+		if (typeof sessionId !== "string" || sessionId.length === 0) throw invalid("sessionId required");
+		if (typeof cursorId !== "string" || cursorId.length === 0) throw invalid("cursorId required");
+		const record = this.#sessions.get(sessionId);
+		if (!record) throw invalid(`unknown session: ${sessionId}`);
+		this.#throwIfRecordClosed(record);
+		if ((record.promptTurn && !record.promptTurn.settled) || record.pendingPromptDispatches.length > 0) {
+			return { rewound: false, reason: "busy" };
+		}
+		// A prompt that comes during the move waits for it, and runs on the shorter conversation.
+		return await this.#queuePrompt<SessionRewindResult>(record, async () => {
+			// The client has the answer to a cancelled prompt while its run still unwinds.
+			await record.promptTurn?.cleanup;
+			const { session } = record;
+			if (session.isBusyForSnapshot) return { rewound: false, reason: "busy" };
+			if (session.hasBackgroundWork()) return { rewound: false, reason: "backgroundWork" };
+			const entry = cursorEntry(session.sessionManager.getBranch(), cursorId);
+			if (!entry) throw invalid(`unknown cursor: ${cursorId}`);
+			const entryId = entry.id;
+			const message = transcriptEntryMessage(entry);
+			const tag = message && queuedInputTag(message);
+			try {
+				const { cancelled } = await session.navigateTree(entryId, {
+					origin: "outside",
+					requireIdle: true,
+					onMoved: leftLeafId => {
+						// A steer that a stop left waiting was sent to a turn that goes, unless this message came after it.
+						const going = [...record.waitingSteers].flatMap(([steer, later]) =>
+							tag !== undefined && later.has(tag) ? [] : [steer],
+						);
+						session.withdrawQueued(going);
+						for (const steer of going) record.waitingSteers.delete(steer);
+						const left = leftLeafId ? session.sessionManager.getBranch(leftLeafId) : [];
+						session.sessionManager.appendEntryCopies(unreadRows(left, entry));
+						session.sessionManager.appendCustomEntry(REWIND_ENTRY_TYPE, { entryId });
+					},
+				});
+				if (cancelled) throw RequestError.internalError({ cursorId }, "an extension refused the rewind");
+			} catch (error) {
+				// A run that started during the move's awaits; nothing has moved.
+				if (error instanceof SessionBusyError) return { rewound: false, reason: "busy" };
+				throw error;
+			}
+			await session.sessionManager.flush();
+			return { rewound: true };
+		});
+	}
+
+	/** A client's message reached the conversation: as a steer it waits no longer, and a turn's own message gets its cursor. */
+	#trackClientMessage(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		if (event.type !== "message_end") return;
+		const tag = queuedInputTag(event.message);
+		if (tag === undefined) return;
+		record.waitingSteers.delete(tag);
+		const turn = record.promptTurn;
+		if (turn?.cursorTag !== tag) return;
+		turn.cursorTag = undefined;
+		this.#trackLifetimeDelivery(record, "cursor_update", this.#sendTurnCursor(record, turn, event.message));
+	}
+
+	/** The cursor goes out within its turn or not at all: without an anchor, the client takes it for the running turn's message. */
+	async #sendTurnCursor(record: ManagedSessionRecord, turn: PromptTurnState, message: AgentMessage): Promise<void> {
+		const entryId = await record.session.savedInputEntryId(message);
+		if (entryId === undefined || !this.#canDeliver(record, turn)) return;
+		const entry = record.session.sessionManager.getEntry(entryId);
+		if (!entry || !startsUserTurn(entry)) return;
+		await this.#connection.sessionUpdate(cursorUpdate(record.protocolSessionId, entryId));
 	}
 
 	async extNotification(_method: string, _params: { [key: string]: unknown }): Promise<void> {}
@@ -2583,6 +2720,7 @@ export class AcpAgent implements Agent {
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
+				this.#trackClientMessage(record, event);
 				this.#routeAgentTurnEvent(record, event);
 			});
 			const unsubscribeJobs = agentTurns
@@ -2631,6 +2769,7 @@ export class AcpAgent implements Agent {
 			closedError: undefined,
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
+			waitingSteers: new Map(),
 			lifetimeUnsubscribe: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
@@ -3163,41 +3302,7 @@ export class AcpAgent implements Agent {
 			return "cancelled";
 		}
 		if (event.stop) return RequestError.internalError(routeStopError(event.stop), event.stop.reason);
-		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
-		switch (lastAssistant?.stopReason) {
-			case "aborted":
-				return "cancelled";
-			case "length":
-				return "max_tokens";
-			case "error": {
-				const { errorMessage = "", stopDetails, heldByModelCallGuard } = lastAssistant;
-				// A refused connection is a transport failure, not a model refusal, and a held call reached no model.
-				if (
-					!heldByModelCallGuard &&
-					(stopDetails?.type === "refusal" ||
-						stopDetails?.type === "sensitive" ||
-						/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
-						(/\brefused\b/i.test(errorMessage) &&
-							!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient)))
-				) {
-					return "refusal";
-				}
-				if (lastAssistant.errorFromAgentLoop) {
-					return "end_turn";
-				}
-				const failure = lastAssistant.errorInternal ? "Agent run failed" : "Provider request failed";
-				return RequestError.internalError(
-					{
-						provider: lastAssistant.provider,
-						model: lastAssistant.model,
-						httpStatus: lastAssistant.errorStatus,
-					},
-					errorMessage ? `${failure}: ${stripRawHttpRequestDiagnostics(errorMessage)}` : failure,
-				);
-			}
-			default:
-				return "end_turn";
-		}
+		return replyOutcome(event.messages.findLast(message => message.role === "assistant"));
 	}
 
 	/** Track command deliveries already in flight when cancellation begins. */
@@ -3937,16 +4042,22 @@ export class AcpAgent implements Agent {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
-			for (const notification of this.#messageToReplayNotifications(
+		const { sessionManager } = record.session;
+		const cursorRows = this.#sessionCursors ? replayedCursorRows(sessionManager.getBranch()) : undefined;
+		for (const message of sessionManager.buildSessionContext().messages) {
+			const notifications = this.#messageToReplayNotifications(
 				record.protocolSessionId,
-				message,
+				message as ReplayableMessage,
 				cwd,
 				replayedToolCallIds,
 				replayedToolCallArgs,
-			)) {
-				await this.#connection.sessionUpdate(notification);
+			);
+			const row = cursorRows?.(message);
+			const shown = row === undefined ? undefined : notifications.at(-1)?.update;
+			if (row !== undefined && shown?.sessionUpdate === "user_message_chunk" && shown.messageId !== undefined) {
+				notifications.push(cursorUpdate(record.protocolSessionId, row, shown.messageId));
 			}
+			for (const notification of notifications) await this.#connection.sessionUpdate(notification);
 		}
 	}
 
@@ -4434,6 +4545,7 @@ export class AcpAgent implements Agent {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
 		this.#openPersistence(record);
+		this.#asides.endAllOf(record);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
 		// The close's answer follows what the store did during the close: a client that reads it as the end knows
@@ -4522,6 +4634,7 @@ export class AcpAgent implements Agent {
 				records.map(async ([sessionId, record]) => {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
+						this.#asides.endAllOf(record);
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, { reason });
 					} catch (error) {

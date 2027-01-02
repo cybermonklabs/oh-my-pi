@@ -265,7 +265,7 @@ describe("omp --mode acp under session.storage: sql", () => {
 
 		expect(capabilities).toMatchObject({
 			loadSession: true,
-			sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} },
+			sessionCapabilities: { list: {}, fork: { _meta: { omp: { aside: true } } }, resume: {}, close: {} },
 		});
 	}, 30_000);
 });
