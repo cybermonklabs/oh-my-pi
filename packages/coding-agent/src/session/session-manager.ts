@@ -2861,6 +2861,11 @@ export class SessionManager {
 	#diskFailureTold = false;
 	/** When the first write of the current failure episode was refused, in Unix milliseconds. */
 	#diskFailureSince: number | undefined;
+	/**
+	 * The session left a file an observer was told had failed, before the store held every entry of it: no write of
+	 * another file stores those entries, so no end of a failure is told again.
+	 */
+	#diskFailureLeftUnstored = false;
 	/** Lease check timeouts already latched, which the store's drain can hand out again. */
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3183,16 +3188,25 @@ export class SessionManager {
 		});
 	}
 
-	#clearDiskError(): void {
+	/**
+	 * End the latched failure. `stored`: the store holds every entry of the session again, and an observer told of
+	 * the failure hears its end. `left`: the session leaves the file (a new session, a load, a switch, a fork, a
+	 * delete) with the entries the store refused, so the end of that failure is never told. `retry`: the same
+	 * entries go to the store again (a move, a rollback): the episode stays open until a write holds them all.
+	 */
+	#clearDiskError(end: "stored" | "left" | "retry" = "stored"): void {
 		const told = this.#diskFailureTold;
-		this.#diskFailureTold = false;
+		if (end !== "retry") {
+			this.#diskFailureTold = false;
+			this.#diskFailureSince = undefined;
+		}
+		if (end === "left" && told) this.#diskFailureLeftUnstored = true;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
-		this.#diskFailureSince = undefined;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
-		if (!told) return;
+		if (end !== "stored" || !told || this.#diskFailureLeftUnstored) return;
 		for (const observer of this.#persistenceRecoveredCallbacks) this.#invokePersistenceObserver(observer);
 	}
 
@@ -6418,7 +6432,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#parentLeaseRefusedFile = undefined;
 		this.#expectFile(null);
 		this.#unansweredFirstPublishes = undefined;
@@ -7052,7 +7066,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
-		this.#clearDiskError();
+		this.#clearDiskError("retry");
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
@@ -7882,7 +7896,7 @@ export class SessionManager {
 		}
 		options?.switched?.onLeave?.();
 		// Only a target that loaded with a valid header clears the outgoing session's latched failure.
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#draftOnlySessionCleanupArmed = false;
 		const archiveNotice: SessionArchiveRestoreNotice | undefined =
 			restored && restored.notRestored.length > 0
@@ -8760,7 +8774,7 @@ export class SessionManager {
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
 		this.#refusedSessionSwitch = undefined;
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#expectFile(null);
 		this.#oversizedLines = new Set();
 		this.#fileIsCurrent = false;
@@ -9003,7 +9017,7 @@ export class SessionManager {
 			throw new SessionForkSourceChangedError();
 		}
 		if (oldSessionFile && options?.beforeCommit) subagentTree = options.beforeCommit();
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#reconcileSessionDirForFallback();
 		if (!oldSessionFile) return undefined;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
@@ -9334,7 +9348,7 @@ export class SessionManager {
 				// A move off to a sibling copies the left session's artifact tree (its unsent draft among it) into the
 				// sibling's in the background: the tree moved below is the sibling's once that copy has landed.
 				await this.#pendingArtifactCopy?.done;
-				this.#clearDiskError();
+				this.#clearDiskError("retry");
 				this.#moveUnderWay = true;
 
 				const oldSessionFile = this.#sessionFile;
@@ -11501,8 +11515,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Subscribe to the end of a failure that {@link onPersistenceError} reported: the store holds every entry
-	 * again, or the session left that file for another one.
+	 * Subscribe to the end of a failure that {@link onPersistenceError} reported: the store holds every entry of the
+	 * session again. A session that leaves the failed file first (a new session, a load, a switch, a fork, a delete)
+	 * never stored those entries, so this manager reports no end after that.
 	 */
 	onPersistenceRecovered(cb: () => void): () => void {
 		this.#persistenceRecoveredCallbacks.add(cb);
