@@ -1107,7 +1107,7 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 	let renderCallIndex = 0;
 	let renderResultIndex = 0;
 	for (const msg of messages) {
-		if (msg.role === "user" || msg.role === "developer") {
+		if (msg.role === "user" || (msg.role === "developer" && msg.promptChange !== true)) {
 			const content =
 				typeof msg.content === "string"
 					? msg.content
@@ -1115,7 +1115,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 							.filter((content): content is { type: "text"; text: string } => content.type === "text")
 							.map(content => content.text)
 							.join("");
-			// A developer message (an extension's or another agent's notice) is not the user's words.
+			// A developer message (an extension's or hook's notice) is not the user's words. A system
+			// prompt change notice is skipped: a whole prompt, out of date once the history is compacted.
 			if (content) pushPart(msg.role === "user" ? "¶user:" : "¶dev:", stripDimMarkers(content));
 		} else if (msg.role === "assistant") {
 			// Stream blocks in content order: buffer thinking/text, then flush a

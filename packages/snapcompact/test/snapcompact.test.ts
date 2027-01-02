@@ -731,7 +731,7 @@ describe("serializeConversation", () => {
 	});
 
 	it("archives developer messages under their own label, in order", () => {
-		// Custom messages (an extension's notice, another agent's report) reach the archive as developer messages.
+		// Custom and hook messages (an extension's or hook's notice) reach the archive as developer messages.
 		const history: Message[] = [
 			user("start"),
 			{ role: "developer", content: "notice one", timestamp: 0 },
@@ -749,6 +749,16 @@ describe("serializeConversation", () => {
 			"¶user:start\n\n¶dev:notice one\nnotice two\n\n¶ai:ok\n\n¶dev:late notice\n\n¶user:end",
 		);
 		expect(textWithoutThinking("¶think:plan\n\n¶dev:kept")).toBe("¶dev:kept");
+	});
+
+	it("leaves a system prompt change notice out of the archive", () => {
+		// The notice holds a whole system prompt, out of date once the history is compacted.
+		const history: Message[] = [
+			user("start"),
+			{ role: "developer", content: "WHOLE SYSTEM PROMPT", promptChange: true, timestamp: 0 },
+			{ role: "developer", content: "hook notice", timestamp: 0 },
+		];
+		expect(serializeConversation(history)).toBe("¶user:start\n\n¶dev:hook notice");
 	});
 
 	it("keeps a history without developer messages byte for byte", () => {
