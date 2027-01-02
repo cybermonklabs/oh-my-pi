@@ -603,6 +603,27 @@ describe("the next open of the session appends an exit record's tail", () => {
 		await manager.close();
 	});
 
+	it("after the tail an earlier record of the same open stored, where both followed one transcript, as two exits in one outage keep them", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using _warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "chain");
+		fs.writeFileSync(session.file, session.first);
+		keepTail(records, session, session.first, session.second, "size");
+		// The second exit's session opened the first state again: its answer follows the first answer, not the second.
+		const [firstAnswer] = linesOf(pastHead(session.first)).map(line => JSON.parse(line));
+		const third = JSON.parse(linesOf(session.third).at(-1) ?? "");
+		const branch = `${JSON.stringify({ ...third, parentId: firstAnswer.id })}\n`;
+		keepTail(records, session, session.first, session.first + branch, "size");
+		const manager = await reopen(records, session);
+		expect({ stored: fs.readFileSync(session.file, "utf8"), records: fs.readdirSync(records) }).toEqual({
+			stored: session.second + branch,
+			records: [],
+		});
+		expect(manager.getLeafId()).toBe(third.id);
+		await manager.close();
+	});
+
 	it("with a head, never over a stored title renamed after the exit: the stored title stays, the rest of the head and the entries are stored", async () => {
 		const dir = tempDir();
 		const records = dir.join("records");

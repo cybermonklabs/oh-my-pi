@@ -27,8 +27,10 @@
  * session's claim where the store has claims. It writes a whole record over the stored transcript only when the store
  * holds a byte prefix of that body (the writes that landed were this session's own), or exactly the transcript the
  * session last knew (nothing else wrote since): the same rule a held transcript's send follows. It appends a tail only
- * when the store holds exactly the transcript the tail follows and, after it, a byte prefix of the tail (the appends
- * that landed were the session's own): the rest of the tail is appended. It then reads the stored transcript back, and
+ * when the store holds exactly the transcript the tail follows, or that transcript and the tails this open stored from
+ * earlier records that followed it too (two exits in one outage each keep a tail after the transcript the session
+ * loaded), and after it a byte prefix of the tail (the appends that landed were the session's own): the rest of the
+ * tail is appended. It then reads the stored transcript back, and
  * deletes the record once the store holds it exactly. A tail with a head gives its head to the session that open
  * loads ({@link KeptHead}), which holds it in memory from its load on, as the session held it when it exited, and owes
  * the whole write that stores it; the record goes once the session holds the head. An open that only reads leaves the
@@ -532,13 +534,25 @@ async function storeWhole(record: UnsentRecord, sessionFile: string, storage: Se
 		: "Kept an exit record of unsaved session entries: the store does not hold it after its write";
 }
 
+/** A stored transcript by its length and digest: the one a tail this open stored left. */
+interface StoredState {
+	readonly size: number;
+	readonly sha256: string;
+}
+
 /**
- * How many bytes of the tail `record` (past its head) the store holds after the transcript the tail follows, or
- * `undefined` when the stored transcript does not begin with that one (by its digest, or by its length and header), or
- * goes on past it with bytes that do not begin the tail.
+ * How many bytes of the tail `record` (past its head) the store holds after `basis`, the transcript the tail follows
+ * (the record's own, or the one an earlier tail of this open left), with the stored transcript as read; or `undefined`
+ * when the stored transcript does not begin with that one (by its digest, or by its length and header), or goes on
+ * past it with bytes that do not begin the tail.
  */
-async function tailLanded(record: UnsentRecord, sessionFile: string, storage: SessionStorage) {
-	const { basis, sessionId, headBytes } = record.trailer;
+async function tailLanded(
+	record: UnsentRecord,
+	sessionFile: string,
+	storage: SessionStorage,
+	basis: UnsentRecordBasis = record.trailer.basis,
+): Promise<{ landed: number; stored: StoredState } | undefined> {
+	const { sessionId, headBytes } = record.trailer;
 	if (basis.kind !== "held" && basis.kind !== "size") return undefined;
 	const stored = await readStoredAgainst(sessionFile, storage, record, basis.size, headBytes);
 	if (stored.kind === "absent" || stored.size < basis.size || !stored.prefix) return undefined;
@@ -546,21 +560,34 @@ async function tailLanded(record: UnsentRecord, sessionFile: string, storage: Se
 		basis.kind === "held"
 			? stored.baseSha256 === basis.storedSha256
 			: (await readSessionHeaderId(sessionFile, storage)) === sessionId;
-	return follows ? stored.size - basis.size : undefined;
+	return follows
+		? { landed: stored.size - basis.size, stored: { size: stored.size, sha256: stored.sha256 } }
+		: undefined;
 }
 
 /**
  * Append the part of the tail `record` the store does not hold yet to the stored transcript at `sessionFile` (see the
- * module's comment); its head is not appended. Returns why the record is kept, or `undefined` once the store holds the
- * tail after the transcript it follows.
+ * module's comment): after the transcript the tail follows, or after `after`, the one an earlier tail of this open
+ * that followed the same transcript left. Its head is not appended. Returns why the record is kept, or the stored
+ * transcript once the store holds the tail.
  */
-async function storeTail(record: UnsentRecord, sessionFile: string, storage: SessionStorage) {
+async function storeTail(
+	record: UnsentRecord,
+	sessionFile: string,
+	storage: SessionStorage,
+	after: StoredState | undefined,
+): Promise<string | StoredState> {
 	const { headBytes, bodyBytes } = record.trailer;
 	const tailBytes = bodyBytes - headBytes;
-	const landed = await tailLanded(record, sessionFile, storage);
-	if (landed === undefined) return ANOTHER_WRITERS;
-	if (landed === tailBytes) return undefined;
-	const from = headBytes + landed;
+	let basis: UnsentRecordBasis = record.trailer.basis;
+	let found = await tailLanded(record, sessionFile, storage, basis);
+	if (found === undefined && after !== undefined) {
+		basis = { kind: "held", size: after.size, storedSha256: after.sha256 };
+		found = await tailLanded(record, sessionFile, storage, basis);
+	}
+	if (found === undefined) return ANOTHER_WRITERS;
+	if (found.landed === tailBytes) return found.stored;
+	const from = headBytes + found.landed;
 	if (!record.startsCharAt(from))
 		return "Kept an exit record of unsaved session entries: the stored transcript ends inside a character of it";
 	const writer = storage.openWriter(sessionFile, {
@@ -589,8 +616,9 @@ async function storeTail(record: UnsentRecord, sessionFile: string, storage: Ses
 		await writer.close();
 	}
 	await storage.drain(sessionFile);
-	return (await tailLanded(record, sessionFile, storage)) === tailBytes
-		? undefined
+	const stored = await tailLanded(record, sessionFile, storage, basis);
+	return stored?.landed === tailBytes
+		? stored.stored
 		: "Kept an exit record of unsaved session entries: the store does not hold it after its append";
 }
 
@@ -659,12 +687,17 @@ interface RecordOutcome {
 	readonly left?: boolean;
 }
 
-/** Store one record of `sessionFile` (see the module's comment). A record without a head goes once the store holds it. */
+/**
+ * Store one record of `sessionFile` (see the module's comment). A record without a head goes once the store holds it.
+ * `followed` maps the stored transcript each tail this open stored followed to the one it left, so that a later tail
+ * that followed the same one follows that instead.
+ */
 async function storeUnsentRecord(
 	file: string,
 	sessionFile: string,
 	storage: SessionStorage,
 	readOnly: boolean,
+	followed: Map<string, StoredState>,
 ): Promise<RecordOutcome> {
 	const record = await readUnsentRecord(file);
 	if (typeof record === "string") {
@@ -693,14 +726,16 @@ async function storeUnsentRecord(
 		}
 		try {
 			await storage.refresh?.({ paths: [sessionFile] });
+			const key = JSON.stringify([trailer.sessionId, trailer.basis]);
 			const kept =
 				trailer.form === "tail"
-					? await storeTail(record, sessionFile, storage)
+					? await storeTail(record, sessionFile, storage, followed.get(key))
 					: await storeWhole(record, sessionFile, storage);
-			if (kept !== undefined) {
+			if (typeof kept === "string") {
 				logger.warn(kept, { sessionFile, record: file });
 				return { record, stored: false };
 			}
+			if (kept !== undefined) followed.set(key, kept);
 		} finally {
 			release();
 		}
@@ -754,6 +789,7 @@ export async function storeUnsentRecords(
 		logger.warn("Could not list the exit records of unsaved session entries", { dir, error: toError(error).message });
 		return {};
 	}
+	const followed = new Map<string, StoredState>();
 	let newest: { record: UnsentRecord; head: RecordHead } | undefined;
 	let stop: KeptHeads["stop"];
 	const noteStop = (record: UnsentRecord, head: RecordHead | undefined): void => {
@@ -763,7 +799,7 @@ export async function storeUnsentRecords(
 	for (const file of files) {
 		let outcome: RecordOutcome;
 		try {
-			outcome = await storeUnsentRecord(file, sessionFile, storage, readOnly);
+			outcome = await storeUnsentRecord(file, sessionFile, storage, readOnly, followed);
 		} catch (error) {
 			logger.warn("Kept an exit record of unsaved session entries: reading it failed", {
 				sessionFile,
