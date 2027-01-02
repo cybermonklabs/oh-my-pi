@@ -2324,7 +2324,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 					} else if func_trap && returned && trap_status != 0 {
 						(trap_status, true)
 					} else if list_exit {
-						(-2, false)
+						(status, false)
 					} else {
 						(status, false)
 					};
