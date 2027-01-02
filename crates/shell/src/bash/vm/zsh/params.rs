@@ -2228,6 +2228,10 @@ impl Value {
 				// zsh/mapfile's `setpmmapfile` writes the file.
 				return crate::bash::vm::builtins::zsh_mod_mapfile::set(ex, &e.key, &new);
 			}
+			if self.pm.special == Some(Special::Functions) {
+				// zsh/parameter's `setpmfunction` defines the one function.
+				return specials::set_function(ex, &e.key, &new);
+			}
 			// All early-returning special setters are handled above. The
 			// ordinary assignment consumes this snapshot and stores it back.
 			self.pm.materialize(ex)?;

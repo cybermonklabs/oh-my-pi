@@ -355,10 +355,16 @@ pub fn emulate(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	apply_listed(ctx, &on, &off, &bash_opts)?;
 	ctx.vp
 		.set_sticky(Some(Sticky { mode: target, full: reset, on, off }));
-	// The command runs as `eval` text in the new mode (zsh's `eval`:
-	// `(eval)` diagnostics, lines from 1).
+	// The command runs as `eval` text in the new mode with its options
+	// (zsh `bin_emulate` calls `eval`): `(eval)` diagnostics and lines from
+	// 1 only if they set `EVALLINENO`, which sh and ksh emulation clear.
 	ctx.vp.status = 0;
-	push_script(ctx.vp, &cmd, 1, ScriptKind::Eval);
+	if target.dialect() == Dialect::Zsh {
+		let numbered = ctx.zsh_option(ZshOpt::Evallineno)?;
+		super::flow::push_zsh_eval(ctx, &cmd, numbered);
+	} else {
+		push_script(ctx.vp, &cmd, 1, ScriptKind::Eval);
+	}
 	ctx.vp.push_restore(*saved);
 	ctx.k.emit_op(ctx.cx, ctx.vp, 0, EventData::EvalEnter);
 	Ok(Outcome { status: 0, control: Control::Frame })
