@@ -141,6 +141,21 @@ const ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL ?? STORE_URL;
 const serverSocket = STORE_URL ? await localSocketOf(ADMIN_URL) : undefined;
 const serverSettings = STORE_URL ? await serverSettingsOf(ADMIN_URL) : undefined;
 
+/**
+ * `STORE_URL`'s login and database on the server's unix socket `path`, with the server's own `port` as the URL's only
+ * port and PostgreSQL's plain negotiation with no TLS, whatever address, port or TLS parameters `STORE_URL` carries.
+ */
+function socketUrl(path: string, port: string): string {
+	const store = new URL(STORE_URL as string);
+	const url = new URL(`postgres://localhost:${port}${store.pathname}`);
+	url.username = store.username;
+	url.password = store.password;
+	url.searchParams.set("path", path);
+	url.searchParams.set("sslmode", "disable");
+	url.searchParams.set("sslnegotiation", "postgres");
+	return url.href;
+}
+
 describe("the SQL session store's PostgreSQL client and the URL's client parameters", () => {
 	const cleanup: Array<() => Promise<void> | void> = [];
 	afterEach(async () => {
@@ -285,11 +300,7 @@ describe("the SQL session store's PostgreSQL client and the URL's client paramet
 				["directory", dir],
 				["socket file", `${dir}/.s.PGSQL.${port}`],
 			] as const) {
-				const url = new URL(STORE_URL as string);
-				url.port = port;
-				url.searchParams.set("path", path);
-				url.searchParams.set("sslmode", "disable");
-				const client = new PostgresStoreClient(url.href, { max: 1, idleTimeoutSeconds: 1 });
+				const client = new PostgresStoreClient(socketUrl(path, port), { max: 1, idleTimeoutSeconds: 1 });
 				try {
 					const [row] = (await client.unsafe(
 						"SELECT inet_server_addr() IS NULL AS unix, current_setting('port') AS port",
