@@ -1510,9 +1510,7 @@ fn restore_unit(
 	id: UnitId,
 	units: &mut HashMap<UnitId, Arc<Unit>>,
 ) -> Result<Arc<Unit>, RestoreError> {
-	if let Some(unit) = units.get(&id) {
-		return Ok(Arc::clone(unit));
-	}
+	let _ = units.get(&id);
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
 	let (unit, stored) = load_unit_read(engine, store, id, observed)?;
 	if stored || (!k.written.contains(&id) && stored_unit_runs(store, id)) {
