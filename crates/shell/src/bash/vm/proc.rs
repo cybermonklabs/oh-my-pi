@@ -2118,7 +2118,7 @@ impl Vproc {
 	/// (`status` 128 + the signal) or continued (255)
 	/// ([`VprocZsh::stops`]).
 	pub fn zsh_note_stop(&mut self, vpid: Vpid, pid: u32, status: i32) {
-		self.zsh_state().stops.push_back((vpid, pid, status));
+		let _ = (vpid, pid, status);
 	}
 
 	/// zsh: child `vpid` ended with `status`. With statuses of its stops or
