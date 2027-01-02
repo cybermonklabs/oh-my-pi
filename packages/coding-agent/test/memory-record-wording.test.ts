@@ -8,6 +8,7 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { renderMemoryInstructions } from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import { resolveMemoryCompletionInput } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { renderMnemopiInstructions } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
@@ -22,6 +23,8 @@ function expectAsksForRecord(text: string): void {
 	expect(text).toMatch(/\ba record, not\b|\bas a record, not as a rule or command\b/);
 	expect(text).not.toMatch(/\bdurable facts\b|\bdurable, reusable knowledge\b|\bimportant facts\b/);
 }
+
+const kMemoryToolRefs = { recall: "recall", retain: "retain", reflect: "reflect" };
 
 function retainTool(scoping: "per-project" | "per-project-tagged"): MemoryRetainTool {
 	const settings = Settings.isolated({ "memory.backend": "mnemopi", "mnemopi.scoping": scoping });
@@ -48,12 +51,15 @@ describe("what the model is told to keep in a memory", () => {
 		["subagent", true],
 	] as const)("the Mnemopi instructions ask for a record (%s)", (_label, subagent) => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
-		expectAsksForRecord(renderMnemopiInstructions(settings, subagent));
+		expectAsksForRecord(renderMnemopiInstructions(settings, subagent, kMemoryToolRefs));
 	});
 
 	it("the Hindsight instructions ask for a record", async () => {
 		const settings = Settings.isolated({ "memory.backend": "hindsight", "hindsight.apiUrl": "http://127.0.0.1:9" });
-		const text = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined);
+		const text = renderMemoryInstructions(
+			await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined),
+			{ toolRefs: kMemoryToolRefs },
+		);
 		if (text === undefined) throw new Error("the Hindsight backend gave no instructions");
 		expectAsksForRecord(text);
 	});

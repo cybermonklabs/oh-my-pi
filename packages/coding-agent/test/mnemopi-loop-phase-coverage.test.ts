@@ -130,6 +130,7 @@ function registerMnemopiState(entries: () => unknown[]): MnemopiSessionState {
 				getCwd: () => "/work/project-alpha",
 			} as never,
 			getToolCommandEntries: () => [],
+			getToolByName: () => undefined,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},

@@ -204,6 +204,7 @@ function hostSession(options: HostSessionOptions = {}): never {
 		emitNotice: () => {},
 		getHindsightSessionState: () => undefined,
 		getMnemopiSessionState: () => getMnemopiSessionState(session as never),
+		getToolByName: () => undefined,
 		subscribe: (listener: AgentSessionEventListener) => {
 			options.listeners?.add(listener);
 			return () => options.listeners?.delete(listener);

@@ -18,6 +18,7 @@ import type {
 	MemoryBackendSearchItem,
 	MemoryBackendStartOptions,
 	MemoryBackendStatus,
+	MemoryInstructions,
 	MemoryPromptPreparation,
 } from "../memory-backend/types";
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
@@ -165,17 +166,28 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, taskDepth): Promise<string | undefined> {
-		return withLoopPhase("mnemopi.recall", () => {
+	async buildDeveloperInstructions(
+		_agentDir,
+		_cwd,
+		settings,
+		session,
+		taskDepth,
+	): Promise<MemoryInstructions | undefined> {
+		const read = withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
 			const primary = state?.aliasOf ?? state;
-			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
-			const parts = [renderMnemopiInstructions(settings, subagent)];
-			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
+			return {
+				subagent: (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined,
+				recallSnippet: primary?.lastRecallSnippet,
+			};
+		});
+		return ({ toolRefs }) => {
+			const parts = [renderMnemopiInstructions(settings, read.subagent, toolRefs)];
+			if (read.recallSnippet) parts.push(read.recallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
 			return truncateApproxTokens(rendered, cfgMnemopiInjectionTokenLimit.get(settings));
-		});
+		};
 	},
 
 	async beforeAgentStartPrompt(session, promptText, signal): Promise<MemoryPromptPreparation | undefined> {

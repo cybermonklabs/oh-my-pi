@@ -112,6 +112,23 @@ export interface MemoryPromptPreparation {
 	rollback?(): void;
 }
 
+/** Who a render of the memory instructions is for. */
+export interface MemoryInstructionsAudience {
+	/**
+	 * The tools the audience can call, each by the name a prompt refers to it by (`promptToolRefs`): its top-level
+	 * tools and its tools mounted as commands. Instructions tell the model to use only these tools; an advisor's block
+	 * names none (`{}`).
+	 */
+	toolRefs: Readonly<Record<string, string>>;
+}
+
+/**
+ * The memory instructions as one read of a backend's memory found them: text that reads the same for every audience,
+ * or a render of that one read for each audience. A prompt build reads once and renders its session's instructions
+ * and its advisors' block from that read, so both carry the same memory.
+ */
+export type MemoryInstructions = string | ((audience: MemoryInstructionsAudience) => string | undefined);
+
 export interface MemoryBackend {
 	readonly id: MemoryBackendId;
 
@@ -125,7 +142,8 @@ export interface MemoryBackend {
 	start(options: MemoryBackendStartOptions): void | Promise<void>;
 
 	/**
-	 * Markdown injected as the system-prompt append section.
+	 * Markdown injected as the system-prompt append section: one read of the backend's memory, which the caller
+	 * renders for each audience (`renderMemoryInstructions`). A render reads nothing more: it holds what this read found.
 	 * Returned on every prompt rebuild via `proposeHeadRefresh()`.
 	 * `cwd` is the session's project directory and selects project-scoped memory.
 	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
@@ -141,7 +159,7 @@ export interface MemoryBackend {
 		session?: AgentSession,
 		taskDepth?: number,
 		sessionManager?: SessionManager,
-	): Promise<string | undefined>;
+	): Promise<MemoryInstructions | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;

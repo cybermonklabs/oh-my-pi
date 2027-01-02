@@ -16,7 +16,11 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import type { ResponseInput, ResponseOutputItem } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
+import {
+	type AutoLearnCaptureContent,
+	AutoLearnController,
+	buildAutoLearnInstructions,
+} from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	type AutoLearnCaptureRunnerOptions,
@@ -25,13 +29,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { namedBuiltinTools } from "./helpers/prompt-tool-names";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
 class FakeSession {
 	readonly listeners: Array<(event: AgentSessionEvent) => void> = [];
-	readonly captures: string[] = [];
+	readonly captures: AutoLearnCaptureContent[] = [];
 	planEnabled = false;
 	goalEnabled = false;
 	captureGate: Promise<void> | undefined;
@@ -42,7 +47,7 @@ class FakeSession {
 		return () => {};
 	}
 
-	async capture(content: string): Promise<void> {
+	async capture(content: AutoLearnCaptureContent): Promise<void> {
 		this.captures.push(content);
 		const gate = this.captureGate;
 		const error = this.captureError;
@@ -357,6 +362,105 @@ describe("isolated auto-learn capture", () => {
 		const [primary, capture] = mock.calls;
 		expect(wireView(capture?.context.tools)).toBe(wireView(primary?.context.tools));
 		expect(capture?.context.tools?.find(t => t.name === "read")?.description).toBe("Read files");
+	});
+
+	it.each([{ offered: ["manage_skill"] }, { offered: ["learn"] }, { offered: ["manage_skill", "learn"] }])(
+		"names in the controller's capture prompt only the capture tools the request offers ($offered)",
+		async ({ offered }) => {
+			const mock = createMockModel({
+				responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
+			});
+			const sourceAgent = source(mock, [readTool], { streamFn: mock.stream });
+			await sourceAgent.prompt("Earlier task");
+			const runCapture = captureRunner(
+				mock.stream,
+				sourceAgent,
+				offered.map(name => tool(name, `The ${name} tool`)),
+			);
+			const session = new FakeSession();
+			const captured = Promise.withResolvers<void>();
+			new AutoLearnController({
+				session: session as unknown as AgentSession,
+				settings: Settings.isolated({ "autolearn.enabled": true, "autolearn.autoContinue": true }),
+				capture: content => runCapture(content).finally(captured.resolve),
+			});
+			session.turn(5);
+			await captured.promise;
+
+			const capture = mock.calls[1];
+			expect(capture?.context.tools?.map(t => t.name)).toEqual(["read", ...offered]);
+			const prompt = JSON.stringify(capture?.context.messages.at(-1)?.content);
+			expect(prompt).toContain("Automated capture turn");
+			expect([...new Set(namedBuiltinTools(prompt))]).toEqual([...offered]);
+		},
+	);
+
+	it("names each capture tool in the capture prompt by the name the provider offers it by", async () => {
+		const model = buildModel({
+			id: "gpt-5-mini",
+			name: "Capture test",
+			api: "openai-responses",
+			provider: "capture-test",
+			baseUrl: "https://example.invalid/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+			applyPatchToolType: "freeform",
+		});
+		const learnTool = tool("learn", "Record a lesson", {
+			customFormat: { syntax: "regex", definition: ".+" },
+			customWireName: "learn_project",
+		});
+		const sourceAgent = source(model, [readTool, learnTool, manageSkillTool], undefined, [
+			{ role: "user", content: "Earlier task", timestamp: 1 },
+		]);
+		const requests: Array<{ input: ResponseInput; tools: unknown[] }> = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			const item: ResponseOutputItem = {
+				type: "message",
+				id: "msg_capture",
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: "Nothing to keep.", annotations: [] }],
+			};
+			return sse([
+				{ type: "response.created", response: { id: "response_capture" } },
+				{ type: "response.output_item.added", output_index: 0, item },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { id: "response_capture", status: "completed", output: [item] } },
+			]);
+		};
+		Object.assign(fetchMock, { preconnect: fetch.preconnect });
+		const runCapture = captureRunner(
+			(_model, context, options) =>
+				streamOpenAIResponses(model as Model<"openai-responses">, context, {
+					...options,
+					apiKey: "test-key",
+					fetch: fetchMock,
+					statefulResponses: false,
+				}),
+			sourceAgent,
+			[learnTool, manageSkillTool],
+		);
+		const session = new FakeSession();
+		const captured = Promise.withResolvers<void>();
+		new AutoLearnController({
+			session: session as unknown as AgentSession,
+			settings: Settings.isolated({ "autolearn.enabled": true, "autolearn.autoContinue": true }),
+			capture: content => runCapture(content).finally(captured.resolve),
+		});
+		session.turn(5);
+		await captured.promise;
+
+		expect(requests).toHaveLength(1);
+		const [request] = requests;
+		expect(request.tools).toContainEqual(expect.objectContaining({ type: "custom", name: "learn_project" }));
+		const prompt = JSON.stringify(request.input.at(-1));
+		expect(prompt).toContain("Automated capture turn");
+		expect([...new Set(namedBuiltinTools(prompt, ["learn_project"]))]).toEqual(["manage_skill", "learn_project"]);
 	});
 
 	it("refuses a call to a non-capture tool without running any of its code", async () => {
@@ -763,12 +867,19 @@ describe("isolated auto-learn capture", () => {
 });
 
 describe("buildAutoLearnInstructions", () => {
-	it.each([true, false])("requires manage_skill (learn=%s)", learn => {
-		expect(buildAutoLearnInstructions({ manageSkill: false, learn })).toBeNull();
+	it("is null when neither tool is offered", () => {
+		expect(buildAutoLearnInstructions({})).toBeNull();
 	});
 
-	it("adds the long-term memory guidance only when learn is available", () => {
-		expect(buildAutoLearnInstructions({ manageSkill: true, learn: true })).toContain("long-term memory");
-		expect(buildAutoLearnInstructions({ manageSkill: true, learn: false })).not.toContain("long-term memory");
+	it.each([
+		{ manageSkill: true, learn: true, named: ["manage_skill", "learn"] },
+		{ manageSkill: true, learn: false, named: ["manage_skill"] },
+		{ manageSkill: false, learn: true, named: ["learn"] },
+	])("names only the offered tools (manage_skill=$manageSkill, learn=$learn)", ({ named, manageSkill, learn }) => {
+		const toolRefs = Object.fromEntries(named.map(name => [name, name]));
+		const guidance = buildAutoLearnInstructions(toolRefs) ?? "";
+		expect([...new Set(namedBuiltinTools(guidance))]).toEqual([...named]);
+		expect(guidance.includes("managed-skill library")).toBe(manageSkill);
+		expect(guidance.includes("long-term memory")).toBe(learn);
 	});
 });

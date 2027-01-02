@@ -7,6 +7,7 @@ import {
 	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
+import { renderMemoryInstructions } from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -89,13 +90,9 @@ describe("resumed session memory block (issue #15704)", () => {
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson added by another session" });
 
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
-			const initialBuild = await localBackend.buildDeveloperInstructions(
-				agentDir,
-				cwd,
-				settings,
-				undefined,
-				0,
-				resumed,
+			const initialBuild = renderMemoryInstructions(
+				await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, resumed),
+				{ toolRefs: {} },
 			);
 
 			expect(initialBuild).toBe(beforeResume);
@@ -293,7 +290,10 @@ describe("resumed session memory block (issue #15704)", () => {
 			const sessionFile = session.getSessionFile();
 			if (!sessionFile) throw new Error("session has no file");
 
-			const initial = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, session);
+			const initial = renderMemoryInstructions(
+				await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, session),
+				{ toolRefs: {} },
+			);
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
 			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 				{ sessionManager: resumed },

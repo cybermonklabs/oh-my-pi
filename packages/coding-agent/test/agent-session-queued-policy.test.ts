@@ -251,7 +251,10 @@ describe("queued user delivery policy", () => {
 				systemPrompt: [
 					...BASE,
 					`tools:${toolNames.join(",")}`,
-					(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session)) ?? "",
+					memoryBackend.renderMemoryInstructions(
+						await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session),
+						{ toolRefs: {} },
+					) ?? "",
 				],
 			}),
 			{ settings, tools: makeTools(), policy },

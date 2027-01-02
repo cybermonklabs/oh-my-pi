@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	hindsightBackend,
@@ -21,9 +22,18 @@ import {
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
 import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	renderMemoryInstructions,
+	viewMemoryInstructions,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession, AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { answer, gatewayModelsYml, gatewaySessionOptions, mockGatewayFetch, textOf } from "./helpers/anthropic-gateway";
+import { memoryBlock, namedBuiltinTools } from "./helpers/prompt-tool-names";
 
 interface FakeSessionDeps {
 	sessionId: string;
@@ -309,7 +319,13 @@ describe("hindsightBackend first-turn injection", () => {
 		state(session).mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
 		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
-		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
+		const prompt = renderMemoryInstructions(
+			await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never),
+			{ toolRefs: { recall: "recall", retain: "retain" } },
+		);
+		expect(prompt).toContain("Use `recall` proactively");
+		expect(prompt).toContain("Use `retain` to record");
+		expect(prompt).not.toContain("Use `reflect`");
 		// The static instructions mention the tags too; match the injected block opener (tag + newline).
 		const mmIdx = prompt!.indexOf("<mental_models>\n");
 		expect(mmIdx).toBeGreaterThanOrEqual(0);
@@ -650,3 +666,55 @@ it("delivers a queued retain even when the session pointer clears before the flu
 	expect(items[0].content).toBe("durable fact");
 	expect(items[0].timestamp).toBeInstanceOf(Date);
 });
+
+it("tells the model to use only the memory tools the request offers", async () => {
+	using dir = TempDir.createSync("@hindsight-instruction-tools-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
+	const gateway = mockGatewayFetch(turn => answer(turn));
+	const authStorage = createInMemoryAuthStorage();
+	const sessions: AgentSession[] = [];
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's prefix-bound model");
+		const rosters = [["read"], ["read", "recall"], ["read", "recall", "retain", "reflect"]];
+		const viewed: string[][] = [];
+		for (const [index, toolNames] of rosters.entries()) {
+			const settings = hsSettings({
+				"compaction.enabled": false,
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.autoRetain": false,
+			});
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager: SessionManager.create(dir.path(), dir.join(`sessions-${index}`)),
+				authStorage,
+				modelRegistry,
+				model,
+				settings,
+				toolNames,
+				contextFiles: [],
+				skills: [],
+			});
+			sessions.push(session);
+			await session.prompt("Say ok.");
+			const view = await viewMemoryInstructions(hindsightBackend, dir.path(), dir.path(), settings, session);
+			viewed.push(namedBuiltinTools(memoryBlock(view ?? "")));
+		}
+		const memoryTools = ["recall", "reflect", "retain"];
+		const offered = gateway.requests.map(request => (request.tools ?? []).map(tool => tool.name));
+		expect(offered.map(names => names.filter(name => memoryTools.includes(name)).sort())).toEqual([
+			[],
+			["recall"],
+			["recall", "reflect", "retain"],
+		]);
+		const expected = [[], ["recall"], ["recall", "retain", "reflect"]];
+		expect(gateway.requests.map(request => namedBuiltinTools(memoryBlock(textOf(request.system))))).toEqual(expected);
+		expect(viewed).toEqual(expected);
+	} finally {
+		for (const session of sessions) await session.dispose();
+		authStorage.close();
+		gateway.restore();
+	}
+}, 30_000);

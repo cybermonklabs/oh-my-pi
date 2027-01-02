@@ -39,6 +39,7 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 			sessionManager: { getEntries: () => [], getCwd: () => dir.path() } as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
+			getToolByName: () => undefined,
 			subscribe: () => () => {},
 		} as never,
 	});

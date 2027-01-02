@@ -1461,11 +1461,15 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(selected)).toContain("security://");
 	});
 
-	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
+	it("rebuilds auto-learn prompt guidance when autolearn.enabled removes the built-in tools", async () => {
 		const settings = Settings.isolated({ "tools.commands": false, "autolearn.enabled": true });
 		const session = await open({ settings });
 		await session.setActiveToolsByName(["read"]);
-		expect(promptText(session)).toContain("manage_skill");
+		expect(promptText(session)).not.toContain("manage_skill");
+		await session.setActiveToolsByName(["read", "manage_skill"]);
+		const guidance =
+			/^## Auto-Learn \(experimental\)\n[\s\S]*?(?=\n#|$(?![\s\S]))/m.exec(promptText(session))?.[0] ?? "";
+		expect(guidance).toContain("`manage_skill`");
 
 		cfgAutolearnEnabled.override(settings, false);
 		await session.reconcileBuiltinTools();

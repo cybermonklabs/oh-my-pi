@@ -5,7 +5,13 @@ import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	callableToolsDescription,
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -21,8 +27,11 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	readonly approval = "read" as const;
 	readonly label = "Reflect";
 	get description(): string {
-		return prompt.render(reflectDescription);
+		return this.#describe(this.session);
 	}
+	readonly #describe = callableToolsDescription(["reflect", "recall"], toolRefs =>
+		prompt.render(reflectDescription, { toolRefs }),
+	);
 	readonly parameters = memoryReflectSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";

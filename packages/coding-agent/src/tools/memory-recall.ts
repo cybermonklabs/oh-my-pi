@@ -5,7 +5,13 @@ import { formatCurrentTime, formatMemories, recallIncludeOptions, withRecallRefe
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	callableToolsDescription,
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -18,8 +24,11 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly approval = "read" as const;
 	readonly label = "Recall";
 	get description(): string {
-		return prompt.render(recallDescription);
+		return this.#describe(this.session);
 	}
+	readonly #describe = callableToolsDescription(["recall", "reflect", "memory_edit", "read"], toolRefs =>
+		prompt.render(recallDescription, { toolRefs }),
+	);
 	readonly parameters = memoryRecallSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";

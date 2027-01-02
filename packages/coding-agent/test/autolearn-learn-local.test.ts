@@ -8,6 +8,7 @@ import {
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import { renderMemoryInstructions } from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
@@ -138,6 +139,15 @@ describe("learned-lesson read-back", () => {
 		const out = await prompt();
 		expect(out).toContain("Learned lessons");
 		expect(out).toContain("- File-backed lesson");
+	});
+
+	it("names the `learn` tool beside the lessons only when the prompt's session can call it", async () => {
+		await save("File-backed lesson");
+		const build = async (toolRefs: Record<string, string>) =>
+			renderMemoryInstructions(await localBackend.buildDeveloperInstructions(agentDir, cwd, settings), { toolRefs });
+		const [without, offered] = [await build({ read: "read" }), await build({ read: "read", learn: "learn" })];
+		expect([without?.includes("`learn`"), offered?.includes("`learn`")]).toEqual([false, true]);
+		expect([without, offered].map(block => block?.includes("- File-backed lesson"))).toEqual([true, true]);
 	});
 
 	it("keeps a session's memory prompt stable after a learned lesson is written", async () => {
