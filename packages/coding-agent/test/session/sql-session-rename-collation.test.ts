@@ -23,6 +23,9 @@ import { type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixtu
 const SERVER_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "case-rename-kept";
 const OTHER_ID = "case-rename-replaced";
+/** The in-memory cases' session and the path they rename it to. */
+const FILE = "/sessions/-project-/current.jsonl";
+const MOVED = "/sessions/-project-/moved.jsonl";
 const DATABASE = `omp_ndr_${process.pid}_${Date.now().toString(36)}`;
 const COLLATION = "path_ci";
 /** Nondeterministic too, but it tells letter case apart: under it `current.jsonl` and `CURRENT.jsonl` differ. */
@@ -394,6 +397,81 @@ describe("a rename keeps its place ahead of a later write to its source", () => 
 				removing: reason instanceof Error && "code" in reason ? reason.code : removing.status,
 			}).toEqual({ moving: "fulfilled", removing: "ENOENT" });
 			expect([...backend.sessions.keys()]).toEqual([moved]);
+		});
+	}
+});
+
+describe("a rename keeps its place ahead of a later synchronous write while its backend compares the two paths", () => {
+	/** A store over a backend whose comparison waits for `answer`; `compared` resolves once the comparison starts. */
+	async function heldComparison() {
+		const backend = new MemoryBackend();
+		const compared = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		Object.assign(backend, {
+			refuseRename: () => {
+				compared.resolve();
+				return answer.promise;
+			},
+		});
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		await storage.writeText(FILE, transcript(ID, "kept"));
+		await storage.drain();
+		return { backend, storage, compared, answer };
+	}
+
+	for (const form of ["renameNoReplace", "rename"] as const) {
+		it(`${form} runs before a write of its destination called while the comparison runs`, async () => {
+			// If this regresses, the rename changes the store's view only once its backend's comparison answers, and a
+			// synchronous write of the destination called meanwhile goes first: rename overwrites it with the source,
+			// and renameNoReplace fails with EEXIST.
+			const { backend, storage, compared, answer } = await heldComparison();
+			const moving = settled(storage[form](FILE, MOVED));
+			await compared.promise;
+			storage.writeTextSync(MOVED, transcript(OTHER_ID, "later"));
+			answer.resolve();
+
+			expect(await moving).toBe("renamed");
+			await storage.drain();
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [MOVED]: transcript(OTHER_ID, "later") });
+			expect([storage.existsSync(FILE), await storage.readText(MOVED)]).toEqual([false, transcript(OTHER_ID, "later")]);
+		});
+
+		it(`a refused ${form} keeps writes of both paths called while the comparison ran`, async () => {
+			// If this regresses, taking back a refused rename's change to the store's view drops the writes that came
+			// after it, or the rename moves the source before its backend answers.
+			const { backend, storage, compared, answer } = await heldComparison();
+			const refusal = new Error("refused by the comparison");
+			const moving = settled(storage[form](FILE, MOVED));
+			await compared.promise;
+			storage.writeTextSync(FILE, transcript(ID, "later source"));
+			storage.writeTextSync(MOVED, transcript(OTHER_ID, "later destination"));
+			answer.reject(refusal);
+
+			expect(await moving).toMatchObject({ message: refusal.message });
+			await storage.drain();
+			expect(Object.fromEntries(backend.sessions)).toEqual({
+				[FILE]: transcript(ID, "later source"),
+				[MOVED]: transcript(OTHER_ID, "later destination"),
+			});
+			expect([await storage.readText(FILE), await storage.readText(MOVED)]).toEqual([
+				transcript(ID, "later source"),
+				transcript(OTHER_ID, "later destination"),
+			]);
+		});
+
+		it(`a refused ${form} leaves the store's view as it was, the source confirmed`, async () => {
+			// If this regresses, a refusal takes back the rename's change as a failed move that may have run, and the
+			// source stays unconfirmed, or the destination stays in the view.
+			const { backend, storage, compared, answer } = await heldComparison();
+			const moving = settled(storage[form](FILE, MOVED));
+			await compared.promise;
+			answer.reject(new Error("refused by the comparison"));
+
+			expect(await moving).toMatchObject({ message: "refused by the comparison" });
+			await storage.drain();
+			expect([...backend.sessions.keys()]).toEqual([FILE]);
+			expect([storage.existsConfirmedSync(FILE), storage.existsSync(MOVED)]).toEqual([true, false]);
 		});
 	}
 });
