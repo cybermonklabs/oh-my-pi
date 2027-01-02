@@ -6,6 +6,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { listUserInputBuiltinCommands } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -13,7 +14,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 // Real RPC mode; only the model response is scripted. A bridge extension: `/bridge <text>` forwards
-// `<text>` through `pi.sendUserInput` and reports the result as a `notify` UI request.
+// `<text>` through `pi.sendUserInput` and reports the result as a `notify` UI request; `/bridge-builtins`
+// reports each built-in's `terminalOnly` mark from `listUserInputBuiltinCommands()` the same way.
 const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "models.yml"));
@@ -25,6 +27,12 @@ const extension = await loadExtensionFromFactory(
 			handler: async (args, ctx) => {
 				const result = await pi.sendUserInput(args);
 				ctx.ui.notify(JSON.stringify(result));
+			},
+		});
+		pi.registerCommand("bridge-builtins", {
+			handler: async (_args, ctx) => {
+				const marks = listUserInputBuiltinCommands().map(command => [command.name, command.terminalOnly]);
+				ctx.ui.notify(JSON.stringify(Object.fromEntries(marks)));
 			},
 		});
 	},

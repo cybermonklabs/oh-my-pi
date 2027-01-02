@@ -73,7 +73,7 @@ import { createExtensionAgentActions } from "../../extensibility/extensions/agen
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
-import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
+import { sendSessionUserInput, setProcessUserInputHost } from "../../extensibility/extensions/send-user-input-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
@@ -4070,6 +4070,7 @@ export class AcpAgent implements Agent {
 			record.extensionsConfigured = true;
 			return;
 		}
+		setProcessUserInputHost(this.#slashCommandHost(record));
 
 		// A `session_start` or `resources_discover` handler can call these sends: the runner holds them until
 		// the startup round below has given the session its skills.

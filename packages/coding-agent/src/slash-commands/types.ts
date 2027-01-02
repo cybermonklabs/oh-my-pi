@@ -207,8 +207,9 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
 	/**
-	 * Host feature `handle` needs. A host without it does not advertise the command; a direct
-	 * invocation still reaches `handle`, which reports the command unavailable.
+	 * Host feature `handle` needs. A host without it does not advertise the command, and input an
+	 * extension relays through `sendUserInput` to it answers `terminal-only`; a typed invocation still
+	 * reaches `handle`, which reports the command unavailable.
 	 */
 	hostFeature?: SlashCommandHostFeature;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */

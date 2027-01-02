@@ -19,11 +19,16 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import {
+	headlessSlashCommandHost,
+	listUserInputBuiltinCommands,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
 	InputEvent,
 	InputEventResult,
+	SendUserInputResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -112,10 +117,11 @@ describe("pi.sendUserInput", () => {
 		skills?: Skill[];
 		promptTemplates?: PromptTemplate[];
 		/**
-		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
-		 * the interactive TUI's controller, a host that leaves `sendUserInput` out, or a session without extensions.
+		 * Which host wires the actions: `initializeExtensions` as subagent sessions use it (default) or as print mode
+		 * does, with its headless host, the interactive TUI's controller, a host that leaves `sendUserInput` out, or a
+		 * session without extensions.
 		 */
-		host?: "runtime-init" | "interactive" | "unwired" | "no-runner";
+		host?: "runtime-init" | "print" | "interactive" | "unwired" | "no-runner";
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined;
 		/** Sees the context of each `before_agent_start` event, `/read-extension-context` and `/read-context` run. */
@@ -249,6 +255,7 @@ describe("pi.sendUserInput", () => {
 				trackAgentInvokingMessage: task => {
 					invoking.push(task);
 				},
+				...(options?.host === "print" ? { slashCommandHost: headlessSlashCommandHost(created) } : {}),
 			});
 		}
 		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking, mock };
@@ -483,6 +490,32 @@ describe("pi.sendUserInput", () => {
 		expect(session.sessionId).toBe(sessionId);
 	});
 
+	it.each(["interactive", "print"] as const)(
+		"lists /goal, /guided-goal, /loop, /plan and /live terminal-only in the %s host, whose relay cannot run them, and answers terminal-only for each",
+		async host => {
+			const { api, session, started, statuses } = await start({ host });
+			const inputs = {
+				goal: "/goal show",
+				"guided-goal": "/guided-goal ship the release",
+				loop: "/loop 3 check the build",
+				plan: "/plan",
+				live: "/live status",
+			};
+			const listed = new Map(listUserInputBuiltinCommands().map(command => [command.name, command.terminalOnly]));
+
+			expect(Object.keys(inputs).map(name => [name, listed.get(name)])).toEqual(
+				Object.keys(inputs).map(name => [name, true]),
+			);
+			expect(listed.get("rename")).toBe(false);
+			for (const text of Object.values(inputs)) {
+				expect([text, await api.sendUserInput(text)]).toEqual([text, { handled: "terminal-only" }]);
+			}
+			await session.waitForIdle();
+			expect(userTurns(started)).toHaveLength(0);
+			expect(statuses).toEqual([]);
+		},
+	);
+
 	it("sends slash text that names no command to the model, as typed input does", async () => {
 		const { api, session, started } = await start();
 		// Both shapes: a bare `/name` word, and prose that starts with an absolute path.
@@ -706,5 +739,39 @@ describe("pi.sendUserInput in RPC mode", () => {
 			{ type: "session_info_update", title: "Bridge title", sessionId: durableId },
 		]);
 		expect(titleUpdates.map(frame => frame.sessionId)).not.toContain(providerIds[1]);
+	}, 30_000);
+
+	it("lists a host-feature built-in terminal-only exactly where the RPC relay cannot run it", async () => {
+		const { results } = await runRpcBridge([
+			{ type: "prompt", message: "/bridge-builtins" },
+			{ type: "prompt", message: "/bridge /plan off" },
+			{ type: "prompt", message: "/bridge /live status" },
+			{ type: "prompt", message: "/bridge /loop 3 check the build" },
+			{ type: "prompt", message: "/bridge /goal show" },
+			// A bridge result can follow its own prompt's answer; one more command lets the last one arrive.
+			{ type: "get_state" },
+		]);
+
+		expect(results).toHaveLength(5);
+		const [listed, plan, live, loop, goal] = results as [
+			Record<string, boolean>,
+			SendUserInputResult,
+			SendUserInputResult,
+			SendUserInputResult,
+			SendUserInputResult,
+		];
+		// RPC gives relayed input its plan mode and its live call, and no loop controller.
+		expect({ plan: listed.plan, live: listed.live, loop: listed.loop }).toEqual({
+			plan: false,
+			live: false,
+			loop: true,
+		});
+		expect(plan).toEqual({ handled: "command", output: "Plan mode off." });
+		expect(live).toEqual({ handled: "command", output: "No live call is open." });
+		expect(loop).toEqual({ handled: "terminal-only" });
+		// Both goal commands read the goal hooks, so they are listed alike, and the relay agrees with the list.
+		expect(listed["guided-goal"]).toBe(listed.goal);
+		expect(goal.handled === "terminal-only").toBe(listed.goal);
+		expect(goal.output ?? "").not.toContain("not available in this mode");
 	}, 30_000);
 });

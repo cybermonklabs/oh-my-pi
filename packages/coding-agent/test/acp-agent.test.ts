@@ -24,6 +24,7 @@ import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings"
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
+import { listUserInputBuiltinCommands } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -2608,6 +2609,42 @@ describe("ACP agent", () => {
 				content: { type: "text", text: "Session renamed to Bridge title." },
 			}),
 		);
+
+		harness.abortController.abort();
+	});
+
+	it("lists a host-feature built-in terminal-only exactly where ACP cannot run it for sendUserInput", async () => {
+		let actions: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				Object.assign(session, {
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+
+		// ACP's `/plan` switches the session mode; it runs no loop, goal controller or live call.
+		const listed = new Map(listUserInputBuiltinCommands().map(command => [command.name, command.terminalOnly]));
+		expect(["plan", "goal", "guided-goal", "loop", "live"].map(name => [name, listed.get(name)])).toEqual([
+			["plan", false],
+			["goal", true],
+			["guided-goal", true],
+			["loop", true],
+			["live", true],
+		]);
+		for (const text of ["/goal show", "/guided-goal ship the release", "/loop 3 check the build", "/live status"]) {
+			expect([text, await actions.sendUserInput(text)]).toEqual([text, { handled: "terminal-only" }]);
+		}
 
 		harness.abortController.abort();
 	});

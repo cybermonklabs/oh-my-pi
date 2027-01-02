@@ -10,9 +10,9 @@
  *   2. `/skill:<name>` through the RPC skill invocation (`resolveRpcSkillInvocation`
  *      and `runRpcSkillCommand`);
  *   3. built-in slash commands: those with a text-mode `handle` (the ones RPC and
- *      ACP run through `executeAcpBuiltinSlashCommand`) run it with the host's
- *      {@link SlashCommandHost}, the hooks its own typed input gives them; the
- *      TUI-only rest answer `terminal-only`;
+ *      ACP run through `executeAcpBuiltinSlashCommand`) whose host feature the
+ *      host's {@link SlashCommandHost} provides run it with those hooks, the ones
+ *      its own typed input gives them; the rest answer `terminal-only`;
  *   4. everything else goes through `session.prompt()`, which runs extension and
  *      custom commands, expands file slash commands and templates, and sends any
  *      other text, a slash text no command names included, to the model.
@@ -25,7 +25,12 @@ import { type AgentSession, PromptDroppedError } from "../../session/agent-sessi
 import type { PromptOptions } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import type { SlashCommandHost } from "../../slash-commands/types";
+import type {
+	SlashCommandHost,
+	SlashCommandHostFeature,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+} from "../../slash-commands/types";
 import type { SendUserInputOptions, SendUserInputResult } from "./types";
 
 const SESSION_CHANGED_ERROR = "The session changed while processing extension input.";
@@ -35,20 +40,60 @@ export interface UserInputBuiltinCommand {
 	name: string;
 	aliases: readonly string[];
 	description: string;
-	/** True when only the interactive terminal runs it, so `sendUserInput` answers `terminal-only`. */
+	/** True when the relay host cannot run it (see {@link listUserInputBuiltinCommands}), so `sendUserInput` answers `terminal-only`. */
 	terminalOnly: boolean;
 }
 
+/** The host hooks a {@link SlashCommandSpec.hostFeature} reads. */
+type HostFeatureHooks = Pick<
+	SlashCommandRuntime,
+	"setPlanMode" | "runLoopCommand" | "runGoalCommand" | "startGuidedGoal" | "live"
+>;
+
+const HOST_FEATURE_PROVIDED: Record<SlashCommandHostFeature, (hooks: HostFeatureHooks) => boolean> = {
+	plan: hooks => hooks.setPlanMode !== undefined,
+	loop: hooks => hooks.runLoopCommand !== undefined,
+	goal: hooks => hooks.runGoalCommand !== undefined && hooks.startGuidedGoal !== undefined,
+	live: hooks => hooks.live !== undefined,
+};
+
+const NO_HOST_HOOKS: HostFeatureHooks = {};
+
+/** Whether `sendUserInput` runs `command` through a host with `hooks`: it has a text-mode `handle` whose host feature the hooks provide. */
+function relayRuns(
+	command: SlashCommandSpec,
+	hooks: HostFeatureHooks,
+): command is SlashCommandSpec & Required<Pick<SlashCommandSpec, "handle">> {
+	if (!command.handle) return false;
+	return command.hostFeature === undefined || HOST_FEATURE_PROVIDED[command.hostFeature](hooks);
+}
+
+let processUserInputHost: SlashCommandHost | undefined;
+
 /**
- * Every built-in slash command, for a bridge that offers completion or explains a `terminal-only` answer.
+ * Record the host that runs `sendUserInput` for the process's own session (the interactive terminal, RPC, ACP or
+ * print mode), the one {@link listUserInputBuiltinCommands} describes when it is given no host. Subagent sessions
+ * in the same process run relayed input with no host hooks and do not set it.
+ */
+export function setProcessUserInputHost(host: SlashCommandHost): void {
+	processUserInputHost = host;
+}
+
+/**
+ * Every built-in slash command, for a bridge that offers completion or explains a `terminal-only` answer, marked
+ * terminal-only exactly where `sendUserInput` through `host` answers so. Without a host it describes the process's
+ * own session (see {@link setProcessUserInputHost}), or a host with no hooks before one is set.
  * A function, not a constant, so importing this module never reads the registry while modules still load.
  */
-export function listUserInputBuiltinCommands(): UserInputBuiltinCommand[] {
+export function listUserInputBuiltinCommands(
+	host: SlashCommandHost | undefined = processUserInputHost,
+): UserInputBuiltinCommand[] {
+	const hooks = host ?? NO_HOST_HOOKS;
 	return BUILTIN_SLASH_COMMANDS_INTERNAL.map(command => ({
 		name: command.name,
 		aliases: command.aliases ?? [],
 		description: command.acpDescription ?? command.description,
-		terminalOnly: command.handle === undefined,
+		terminalOnly: !relayRuns(command, hooks),
 	}));
 }
 
@@ -200,7 +245,7 @@ async function submitUserInput(
 	if (parsed && builtin) {
 		// The same text-mode `handle` `executeAcpBuiltinSlashCommand` runs for RPC and ACP; that module is
 		// not imported here because the action builders load this one while the registry initializes.
-		if (!builtin.handle) return { handled: "terminal-only" };
+		if (!relayRuns(builtin, host ?? NO_HOST_HOOKS)) return { handled: "terminal-only" };
 		const commandHost = host ?? headlessSlashCommandHost(session);
 		// A built-in command can have side effects as soon as its handler begins.
 		route.inputAdmission?.finish();
