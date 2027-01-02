@@ -28,8 +28,12 @@ export type WireAgentEnd = AgentEndEvent & {
 /** A session event as the wires carry it. */
 export type WireSessionEvent = Exclude<AgentSessionEvent, { type: "agent_pause" | "agent_end" }> | WireAgentEnd;
 
-/** `event` without the bash job widgets its tool results carry; `event` itself when it has none. */
-function wireResults(event: AgentSessionEvent): AgentSessionEvent {
+/**
+ * `event` without the job widgets its tool results must not carry out of the process
+ * ({@link withoutBashWidgets}); `event` itself when it has none. Loop ends keep their session
+ * shape, for a wire such as RPC `subagent_event` frames that carries `agent_pause` as is.
+ */
+export function wireResults(event: AgentSessionEvent): AgentSessionEvent {
 	switch (event.type) {
 		case "tool_execution_update": {
 			const partialResult = withoutBashWidgets(event.partialResult);

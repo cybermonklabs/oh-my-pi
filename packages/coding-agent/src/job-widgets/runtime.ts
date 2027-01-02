@@ -403,6 +403,8 @@ export class JobWidgetRuntime {
 	 * a matched line only repeats what the blocks already show.
 	 */
 	#lastUnmatchedLine: string | undefined;
+	/** Set while {@link view} builds a view when a field it draws was fed by a pipe or redirected file. */
+	#drewStream = false;
 
 	constructor(
 		readonly spec: JobWidgetSpec | undefined,
@@ -726,7 +728,10 @@ export class JobWidgetRuntime {
 			field.keys.set(detached(key), series);
 		}
 		pushMatch(series, value, text, line, t);
-		if (fromStream) series.fromStream = true;
+		if (fromStream) {
+			series.fromStream = true;
+			field.all.fromStream = true;
+		}
 		if (series !== field.all) pushMatch(field.all, value, text, line, t);
 	}
 
@@ -762,6 +767,7 @@ export class JobWidgetRuntime {
 				updatedAt,
 			};
 		}
+		this.#drewStream = false;
 		const headline = spec.headline ? this.#headline(spec.headline, now) : undefined;
 		const stage =
 			context.stage ??
@@ -774,6 +780,7 @@ export class JobWidgetRuntime {
 			blocks: spec.blocks.map(block => this.#block(block, now)).filter(hasData),
 			state: "live",
 			updatedAt,
+			...(this.#drewStream ? { fromStream: true as const } : {}),
 		};
 	}
 
@@ -798,7 +805,7 @@ export class JobWidgetRuntime {
 	}
 
 	#specStage(): string | undefined {
-		const field = this.spec?.stage ? this.#fields.get(this.spec.stage) : undefined;
+		const field = this.spec?.stage ? this.#drawn(this.spec.stage) : undefined;
 		const text = (field?.all.text ?? field?.all.line)?.trim();
 		return text ? truncate(text, MAX_STAGE_CHARS) : undefined;
 	}
@@ -816,10 +823,17 @@ export class JobWidgetRuntime {
 	}
 
 	#series(field: string, key: string | undefined): WidgetSeries {
-		const state = this.#fields.get(field);
+		const state = this.#drawn(field);
 		if (!state) return emptySeries();
 		if (key === undefined) return state.all;
 		return state.keys.get(key) ?? emptySeries();
+	}
+
+	/** The field named `name`, as the view draws it: notes a pipe or redirected file that fed it. */
+	#drawn(name: string): FieldState | undefined {
+		const state = this.#fields.get(name);
+		if (state?.all.fromStream) this.#drewStream = true;
+		return state;
 	}
 
 	#value(ref: JobWidgetValueRef, now: number): { text: string; value: number | undefined; trend?: JobWidgetTrend } {
@@ -847,7 +861,7 @@ export class JobWidgetRuntime {
 			case "spark":
 				return this.#spark(block);
 			case "bars": {
-				const state = this.#fields.get(block.field);
+				const state = this.#drawn(block.field);
 				const entries = state ? [...state.keys.entries()].slice(-MAX_BAR_ITEMS) : [];
 				const unit = block.agg === "change" ? "%" : block.unit;
 				const values = entries.map(([, series]) => aggregateSeries(series, block.agg, now, this.startTime) ?? 0);
@@ -890,7 +904,7 @@ export class JobWidgetRuntime {
 					}),
 				};
 			case "grid": {
-				const state = this.#fields.get(block.field);
+				const state = this.#drawn(block.field);
 				const entries = state ? [...state.keys.entries()].slice(-MAX_GRID_ITEMS) : [];
 				const labels = keyLabels(entries.map(([key]) => key));
 				return {

@@ -18,6 +18,11 @@ import type { JobWidgetBrief, JobWidgetRegistry } from "./types";
 export interface JobWidgetsOptions {
 	/** Writes specs; absent = fallback views only. */
 	author?: JobWidgetAuthor;
+	/**
+	 * Whether a bash job's spec is written. A bash job's widget is drawn only at a terminal of this
+	 * process (it never leaves it), so a host where none draws sets false. Default: true.
+	 */
+	authorBashJobs?: boolean;
 	/** Writes command captions; absent = no captions. */
 	captioner?: JobCaptionWriter;
 	/** Whether widgets and captions are on (`async.widgets`); read on every call. */
@@ -110,6 +115,7 @@ export class JobWidgets implements JobWidgetRegistry {
 			refreshMs: options.refreshMs ?? DEFAULTS.refreshMs,
 			minIngestMs: options.minIngestMs ?? DEFAULTS.minIngestMs,
 			authorAfterMs: options.authorAfterMs ?? DEFAULTS.authorAfterMs,
+			authorBashJobs: options.authorBashJobs ?? true,
 			maxInFlight: options.maxInFlight ?? DEFAULTS.maxInFlight,
 			maxAttempts: options.maxAttempts ?? DEFAULTS.maxAttempts,
 			driftLines: options.driftLines ?? DEFAULTS.driftLines,
@@ -253,6 +259,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		if (entry.attempts >= this.#options.maxAttempts || this.#inFlight >= this.#options.maxInFlight) return;
 		if (now - entry.job.startTime < this.#options.authorAfterMs) return;
 		if (brief.kind === "task" && !brief.watch) return;
+		if (brief.kind === "bash" && !this.#options.authorBashJobs) return;
 		const skipped = entry.skippedWatch;
 		if (skipped !== undefined && (brief.kind !== "task" || skipped === brief.watch)) return;
 		const runtime = entry.runtime;

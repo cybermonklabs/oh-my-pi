@@ -3093,8 +3093,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Unset, only a UI renders job widgets and captions, so headless sessions
 		// keep the local fallback views and send no `widget`-role requests. An
-		// explicit `async.widgets` decides everywhere, letting a protocol client
-		// that renders `details.jobs[].widget` opt back in.
+		// explicit `async.widgets` decides everywhere. A bash job's widget never
+		// leaves the process (`withoutBashWidgets`), so a protocol client that
+		// renders `details.jobs[].widget` gets task widgets only, and a bash job
+		// gets a spec or a caption only where omp's own TUI draws it (not in
+		// `--mode rpc-ui`, print, RPC or ACP) or a host supplies the writer.
 		const modelWidgets = cfgAsyncWidgets.isConfigured(settings)
 			? cfgAsyncWidgets.get(settings)
 			: options.hasUI === true;
@@ -3105,9 +3108,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(modelWidgets
 					? createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") })
 					: undefined),
+			authorBashJobs: tuiTranscript || options.jobWidgetAuthor !== undefined,
 			captioner:
 				options.jobCaptionWriter ??
-				(modelWidgets
+				(modelWidgets && tuiTranscript
 					? createModelJobCaptionWriter({ ...cheapModelOptions, onUsage: usagePurpose("job-caption") })
 					: undefined),
 		});

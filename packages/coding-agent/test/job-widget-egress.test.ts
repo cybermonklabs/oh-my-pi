@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type Api, type Model, stream } from "@oh-my-pi/pi-ai";
+import { type Api, type Model, stream, type ToolResultMessage, type UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { buildSessionData } from "../src/export/html";
+import {
+	type JobTextChunk,
+	type JobTextSource,
+	type JobWidgetSpec,
+	JobWidgetRuntime,
+	validateJobWidgetSpec,
+} from "../src/job-widgets";
 import { mapAgentSessionEventToAcpSessionUpdates } from "../src/modes/acp/acp-event-mapper";
+import { RpcSubagentRegistry } from "../src/modes/rpc/rpc-subagents";
+import type { RpcSubagentFrame } from "../src/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "../src/session/agent-session-events";
 import { toWireEvent } from "../src/session/loop-end-wire";
 import { convertToLlm } from "../src/session/messages";
@@ -13,6 +22,8 @@ import type { SessionEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { type JobSnapshot, withoutBashWidgets } from "../src/tools/details/wait";
+import { TASK_SUBAGENT_EVENT_CHANNEL } from "../src/task/types";
+import { EventBus } from "../src/utils/event-bus";
 import { cleanupCollab, hostFixture, startHost } from "./helpers/ucodingagen12";
 import { installInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { waitFor } from "./collab/helpers/throttled-host";
@@ -50,7 +61,7 @@ const waitResult = {
 	details: { op: "wait", jobs: [bashJob, taskJob] },
 };
 
-function toolResult(toolName: string, details: unknown, toolCallId = toolName): AgentMessage {
+function toolResult(toolName: string, details: unknown, toolCallId = toolName): ToolResultMessage {
 	return {
 		role: "toolResult",
 		toolCallId,
@@ -59,7 +70,7 @@ function toolResult(toolName: string, details: unknown, toolCallId = toolName): 
 		details,
 		isError: false,
 		timestamp: 1,
-	} as AgentMessage;
+	};
 }
 
 const waitMessage = toolResult("wait", waitResult.details);
@@ -95,6 +106,19 @@ describe("withoutBashWidgets", () => {
 		const task = toolResult("wait", { op: "wait", jobs: [taskJob] });
 		expect(withoutBashWidgets(task)).toBe(task);
 	});
+
+	it("leaves an entry that holds no message unread, so an entry kept on disk is not loaded", () => {
+		const cold = {
+			type: "custom_message",
+			id: "e2",
+			parentId: null,
+			timestamp: "t",
+			get details(): never {
+				throw new Error("read a field of an entry that holds no message");
+			},
+		};
+		expect(withoutBashWidgets(cold)).toBe(cold);
+	});
 });
 
 describe("a bash job's widget on the way out of the process", () => {
@@ -123,6 +147,27 @@ describe("a bash job's widget on the way out of the process", () => {
 			const updates = mapAgentSessionEventToAcpSessionUpdates(event, "s", { cwd: "/" });
 			expect(updates.length).toBeGreaterThan(0);
 			expect(text(updates)).not.toContain(VALUE);
+		}
+	});
+
+	it("is in no RPC subagent_event frame, where a loop pause stays a pause", () => {
+		const frames: RpcSubagentFrame[] = [];
+		const bus = new EventBus();
+		const registry = new RpcSubagentRegistry(bus, frame => frames.push(frame));
+		try {
+			registry.setSubscriptionLevel("events");
+			for (const event of events) bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, { id: "Child", event });
+			expect(frames.map(frame => (frame.type === "subagent_event" ? frame.payload.event.type : frame.type))).toEqual(
+				events.map(event => event.type),
+			);
+			for (const frame of frames) {
+				expect(text(frame)).toContain("sh-1");
+				expect(text(frame)).toContain("step 3 of 9");
+				expect(text(frame)).not.toContain(VALUE);
+			}
+			for (const event of events) expect(text(event)).toContain(VALUE);
+		} finally {
+			registry.dispose();
 		}
 	});
 
@@ -238,7 +283,8 @@ describe("the RPC commands that return the session", () => {
 		await using dir = await TempDir.create("omp-widget-rpc-");
 		// A session file whose wait entry holds a widget, as one loaded into memory from an older file does.
 		const seed = SessionManager.create(dir.path(), dir.join("sessions"));
-		seed.appendMessage({ role: "user", content: "check", timestamp: 1 } as AgentMessage);
+		const user: UserMessage = { role: "user", content: "check", timestamp: 1 };
+		seed.appendMessage(user);
 		seed.appendMessage(waitMessage);
 		await seed.ensureOnDisk();
 		await seed.flush();
@@ -315,4 +361,61 @@ describe("the RPC commands that return the session", () => {
 			await child.exited.catch(() => {});
 		}
 	}, 60_000);
+});
+
+/** A child job's stream as a task's widget reads it. */
+class Source implements JobTextSource {
+	readonly label: string;
+	constructor(
+		readonly id: string,
+		readonly text: string,
+	) {
+		this.label = id;
+	}
+	read(from: number): JobTextChunk {
+		return { start: from, end: this.text.length, text: this.text.slice(from), open: true };
+	}
+}
+
+function checkedSpec(value: unknown): JobWidgetSpec {
+	const checked = validateJobWidgetSpec(value);
+	if (!checked.ok) throw new Error(checked.errors.join("; "));
+	return checked.spec;
+}
+
+describe("a task job's widget that drew a line of a child command's pipe or file", () => {
+	const rule = { match: String.raw`^(?P<name>\S+)\t(?P<status>\S+)`, key: "name", text: "status" };
+	const grid = { kind: "grid", field: "status", label: "checks", tones: { pass: "success" } };
+	const spec = (from: string) => checkedSpec({ title: "checks", rules: [{ from, ...rule }], blocks: [grid] });
+	/** The task's view after its child job `bg_2` printed two rows and handed one to the next command on `stream`. */
+	const view = (from: string, stream: string) => {
+		const runtime = new JobWidgetRuntime(spec(from), 1, () => 2);
+		runtime.ingest(
+			[new Source("bg_2:out", "lint\tpass\ntest\tpending\n"), new Source(stream, `key\t${VALUE}\n`)],
+			false,
+		);
+		return runtime.view({ label: "checks", lineStage: false, authoring: false });
+	};
+	const waitWith = (widget: JobWidgetView) =>
+		toolResult("wait", { op: "wait", jobs: [{ ...taskJob, widget }] satisfies JobSnapshot[] });
+
+	for (const stream of ["bg_2:pipe:1", "bg_2:file:2"]) {
+		it(`leaves the process without it (${stream})`, () => {
+			const widget = view("*", stream);
+			expect(text(widget)).toContain(VALUE);
+			expect(widget.fromStream).toBe(true);
+			const out = text(withoutBashWidgets(waitWith(widget)));
+			expect(out).toContain("Tune");
+			expect(out).not.toContain(VALUE);
+		});
+	}
+
+	it("control: one that read only the child's own output keeps its widget", () => {
+		const widget = view("bg_2:out", "bg_2:pipe:1");
+		expect(text(widget)).toContain("pending");
+		expect(text(widget)).not.toContain(VALUE);
+		expect(widget.fromStream).toBeUndefined();
+		const message = waitWith(widget);
+		expect(withoutBashWidgets(message)).toBe(message);
+	});
 });

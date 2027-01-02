@@ -72,7 +72,7 @@ function startTask(manager: AsyncJobManager, id: string) {
 	return { job: manager.getJob(id) as AsyncJob, tools, brief };
 }
 
-function setup(options: { enabled?: () => boolean; authorAfterMs?: number } = {}) {
+function setup(options: { enabled?: () => boolean; authorAfterMs?: number; authorBashJobs?: boolean } = {}) {
 	const manager = new AsyncJobManager({});
 	managers.push(manager);
 	// Jobs stamp their start with the real clock; the registry's clock runs ahead of it on demand.
@@ -168,6 +168,20 @@ describe("job widget registry", () => {
 		brief.watch = "BENCH lines, tok_s higher is better";
 		widgets.view(job);
 		expect(calls).toHaveLength(2);
+	});
+
+	it("writes no spec for a command where no terminal of this process draws it, and still one for a subagent", () => {
+		const { manager, widgets, calls, advance } = setup({ authorBashJobs: false });
+		const { job, tap } = startJob(manager, "bench");
+		tap.append("req 1 rps=40\nreq 2 rps=48\nreq 3 rps=52\n");
+		const task = startTask(manager, "Tuner");
+		task.tools.append("BENCH tok_s=162\n");
+		task.brief.watch = "BENCH lines, tok_s higher is better";
+		advance(120_000);
+		expect(widgets.view(job)?.state).toBe("fallback");
+		expect(calls).toHaveLength(0);
+		widgets.view(task.job);
+		expect(calls.map(call => call.request.brief.kind)).toEqual(["task"]);
 	});
 
 	it("keeps at most two spec requests in flight across jobs", () => {
