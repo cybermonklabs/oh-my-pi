@@ -158,7 +158,23 @@ pub fn features(
 	vp: &Vproc,
 	base: Features,
 ) -> Result<Features, StoreError> {
-	if vp.mode.dialect() == Dialect::Bash {
+	dialect_features(root, store, vp, vp.mode.dialect(), base)
+}
+
+/// [`features`] of code in `dialect`, whatever `vp`'s mode is: a function
+/// body parsed from its text before the call switches to the function's
+/// mode.
+///
+/// # Errors
+/// [`StoreError`] when an option cannot be read.
+pub fn dialect_features(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	dialect: Dialect,
+	base: Features,
+) -> Result<Features, StoreError> {
+	if dialect == Dialect::Bash {
 		return Ok(base);
 	}
 	zsh_features(root, store, vp, base)
@@ -224,7 +240,8 @@ const FEATURE_OPTS: [(ZshOpt, bool, Features); 14] = [
 /// [`features`] of zsh code parsed under sticky emulation `sticky` (an
 /// autoloaded function's definition, which zsh loads after the call
 /// switched to its emulation): the options `sticky` sets, the others as
-/// they are.
+/// they are; the current ones when `sticky` is in effect already, as the
+/// call then switches nothing (zsh `doshfunc`).
 ///
 /// # Errors
 /// [`StoreError`] when an option cannot be read.
@@ -234,6 +251,9 @@ pub fn sticky_features(
 	vp: &Vproc,
 	sticky: &Sticky,
 ) -> Result<Features, StoreError> {
+	if !sticky_differs(vp, Some(sticky)) {
+		return zsh_features(root, store, vp, Features::NONE);
+	}
 	let mut opts = emulated_options(&state::zsh_options(root, store, vp)?, sticky.mode, sticky.full);
 	for &opt in &sticky.on {
 		opts.set(opt, true);
@@ -242,8 +262,21 @@ pub fn sticky_features(
 		opts.set(opt, false);
 	}
 	let mut f = zsh_features(root, store, vp, Features::NONE)?;
-	for (opt, on, bit) in FEATURE_OPTS {
-		f = if opts.get(opt) == on {
+	let utf8 = super::locale::charset_root(root, store, vp)? == super::locale::Charset::Utf8;
+	// The bits [`zsh_features`] derives from options, from `sticky`'s.
+	let derived = [
+		(
+			opts.get(ZshOpt::Multibyte) && !opts.get(ZshOpt::Posixidentifiers) && utf8,
+			Features::ZSH_WIDE_IDENT,
+		),
+		(
+			!opts.get(ZshOpt::Interactive) || opts.get(ZshOpt::Interactivecomments),
+			Features::ZSH_INTERACTIVE_COMMENTS,
+		),
+	];
+	let opt_bits = FEATURE_OPTS.map(|(opt, on, bit)| (opts.get(opt) == on, bit));
+	for (set, bit) in opt_bits.into_iter().chain(derived) {
+		f = if set {
 			f | bit
 		} else {
 			Features::from_bits(f.bits() & !bit.bits())
