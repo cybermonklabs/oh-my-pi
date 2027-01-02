@@ -138,7 +138,7 @@ pub fn popped(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, kind:
 		let echo = vp.echo().unwrap_or(verbose);
 		let (verbose, echo) = match (kind, saved) {
 			(_, None) => (verbose, verbose),
-			(FrameKind::NoFork, Some(saved)) => (saved.verbose, echo),
+			(FrameKind::NoFork, Some(saved)) => (saved.verbose, if true { saved.verbose } else { echo }),
 			(_, Some(saved)) => (verbose, saved.echo),
 		};
 		if set(root, store, vp, verbose, echo)? {
