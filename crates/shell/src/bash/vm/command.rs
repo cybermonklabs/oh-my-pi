@@ -1550,10 +1550,11 @@ fn null_command(
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.filter(|v| !v.is_empty())
 	};
-	let lone_read = unit
-		.redirs
-		.get(list as usize)
-		.is_some_and(|rs| matches!(rs.as_slice(), [r] if r.op == RedirKind::In));
+	// zsh takes `$READNULLCMD` for a lone `REDIR_READ` only: a `< <(…)` is
+	// `REDIR_INPIPE` and gets `$NULLCMD`.
+	let lone_read = unit.redirs.get(list as usize).is_some_and(|rs| {
+		matches!(rs.as_slice(), [r] if r.op == RedirKind::In && !super::redir::zsh_input_pipe(unit, r))
+	});
 	let nullcmd = value(k, cx, vp, b"NULLCMD");
 	let word = if nullcmd.is_none() || option(k, cx, vp, ZshOpt::Cshnullcmd) {
 		None
@@ -4256,7 +4257,7 @@ struct Call {
 	/// Its `$0` when not the function's name (a zsh math function's
 	/// name, zsh `callmathfunc`).
 	argzero: Option<BString>,
-	/// Its `$0` under FUNCTION_ARGZERO alone, the name staying the
+	/// Its `$0` under `FUNCTION_ARGZERO` alone, the name staying the
 	/// function's elsewhere ([`crate::bash::store::ZshScope::argzero`]).
 	dollar0: Option<BString>,
 	/// Run as a command (zsh `execshfunc`), not called directly as zsh's
@@ -4668,7 +4669,7 @@ pub fn start_math_call(
 /// Call the function `rec` (a [`Record::Func`]) as `name` with `args`
 /// outside any command: a zsh function trap (`TRAPZERR`, `TRAPEXIT`, …,
 /// zsh `dotrapargs`) on top of its trap frame, the not-found hook
-/// ([`not_found_hook`]). `dollar0`: its `$0` under FUNCTION_ARGZERO when
+/// ([`not_found_hook`]). `dollar0`: its `$0` under `FUNCTION_ARGZERO` when
 /// not `name`. `false` when its body is lost or the call could not start.
 pub fn call_record(
 	k: &mut Kernel,

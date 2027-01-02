@@ -387,7 +387,7 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 /// fork that runs text, once no text is left). The process is then the
 /// program's or the subshell's, and its status the fork's.
 pub(super) fn zsh_fork_exec(
-	k: &mut Kernel,
+	k: &Kernel,
 	cx: &mut Cx<'_>,
 	vp: &Vproc,
 	op: Op,

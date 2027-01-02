@@ -279,14 +279,11 @@ fn zsh_trace_fd(vp: &mut Vproc) -> Option<i32> {
 		return Some(2);
 	};
 	// Closed before the redirections: the trace goes nowhere.
-	let Some(prev) = io
+	let prev = io
 		.saved
 		.iter()
 		.find(|s| s.fd == 2)
-		.and_then(|s| s.prev.clone())
-	else {
-		return None;
-	};
+		.and_then(|s| s.prev.clone())?;
 	if let Some(s) = io
 		.saved
 		.iter()

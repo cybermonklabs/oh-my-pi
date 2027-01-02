@@ -568,7 +568,7 @@ pub struct ZshScope {
 	/// ([`Attrs::ZSH_LOCAL_SPECIAL`]), whose values come back on return.
 	#[serde(default)]
 	pub specials:        Vec<BString>,
-	/// `$0` under FUNCTION_ARGZERO when it is not the function's name: zsh
+	/// `$0` under `FUNCTION_ARGZERO` when it is not the function's name: zsh
 	/// `doshfunc` takes it from the call's first word, which for
 	/// `command_not_found_handler` is the command's name (`commandnotfound`);
 	/// `$funcstack` and diagnostics keep the function's name.

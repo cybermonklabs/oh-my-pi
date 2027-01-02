@@ -359,6 +359,10 @@ pub fn zsh_enter_subshell(
 	exit: SubExit,
 ) -> Result<(), StoreError> {
 	let posixtraps = state::zsh_option(root, store, child, crate::bash::zshopt::ZshOpt::Posixtraps)?;
+	// An ignored `EXIT` trap `posixtraps` keeps is the subshell's trap
+	// (`sigtrapped[SIGEXIT]` stays `ZSIG_IGNORED`): listed, also where the
+	// fork that set it cleared its `TRAPEXIT` function.
+	let mut ignored_exit = false;
 	for (key, rec) in state::listed_traps(root, store, child)? {
 		let (KeyBuf::Trap(key @ (TrapKey::Signal(_) | TrapKey::Exit)), Record::Trap { action, .. }) =
 			(key, rec)
@@ -371,6 +375,8 @@ pub fn zsh_enter_subshell(
 			}
 		} else if !(posixtraps && action.is_empty()) {
 			state::store_record(root, store, child, KeyBuf::Trap(key), None);
+		} else if key == TrapKey::Exit {
+			ignored_exit = true;
 		}
 	}
 	match exit {
@@ -381,6 +387,9 @@ pub fn zsh_enter_subshell(
 			child.own_traps = child.own_traps.with(TrapKey::Exit);
 		},
 		SubExit::Kept { .. } => {},
+	}
+	if ignored_exit {
+		child.own_traps = child.own_traps.with(TrapKey::Exit);
 	}
 	Ok(())
 }

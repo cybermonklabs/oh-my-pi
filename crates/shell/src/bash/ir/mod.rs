@@ -95,9 +95,10 @@ use crate::bash::{
 	ids::{AstNodeId, ModeId, UnitId},
 };
 
-/// IR version; part of the frames header and of every unit id. Raised with
-/// every change to a serialized IR type and to the code a source lowers to
-/// (37: a zsh `( … )` records the commands its `last1` reaches in
+/// IR version; part of the frames header and of every unit id.
+///
+/// Raised with every change to a serialized IR type and to the code a source
+/// lowers to (37: a zsh `( … )` records the commands its `last1` reaches in
 /// [`Unit::tails`]).
 pub const IR_VERSION: u32 = 37;
 
