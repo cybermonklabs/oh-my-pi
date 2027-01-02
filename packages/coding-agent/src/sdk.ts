@@ -5495,13 +5495,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
 				return defaultPrompt;
 			}
-			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const list = defaultPrompt.toolList;
+			const listBlock = list && defaultPrompt.systemPrompt[list.blockIndex];
+			const customPrompt = options.systemPrompt([...defaultPrompt.systemPrompt]);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
 			const catalog = defaultPrompt.toolCatalog;
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
-			const list = defaultPrompt.toolList;
-			const listBlock = list && defaultPrompt.systemPrompt[list.blockIndex];
 			const listBlockIndexes = promptBlocks.flatMap((block, index) => (block === listBlock ? [index] : []));
 			const toolList =
 				list && listBlockIndexes.length === 1 ? { ...list, blockIndex: listBlockIndexes[0]! } : undefined;

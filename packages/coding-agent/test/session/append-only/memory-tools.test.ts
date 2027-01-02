@@ -579,6 +579,92 @@ for (const target of WARM_TARGETS) {
 	);
 
 	it(
+		`a held prompt's notice tells authored instructions a callback wrote into its input in place / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-in-place-policy-");
+			await writeModels(dir, target);
+			const initial = "Do NOT use bash for this task.";
+			const intermediate = "Do NOT use bash for tasks in this directory.";
+			const final = "Please use bash for tasks in this directory.";
+			let rule = initial;
+			const capture = captureRequests();
+			try {
+				await withSession(
+					dir,
+					target,
+					{
+						toolNames: ["read", "bash"],
+						systemPrompt: blocks => {
+							blocks[0] = blocks[0]!.replace(/^# Tool Inventory\n[^\n]+$/m, `# Command Policy\n${rule}`);
+							return blocks;
+						},
+					},
+					async ({ session }) => {
+						await session.prompt("Warm the prefix.");
+						rule = intermediate;
+						await session.proposeHeadRefresh();
+						expect(session.headChangeHeld).toBe(true);
+						await session.prompt("Read the revised policy.");
+						rule = final;
+						await session.proposeHeadRefresh();
+						await session.prompt("Read the revised policy again.");
+						await session.prompt("Keep the same policy.");
+					},
+					() => undefined,
+				);
+				const requests = capture.requests.map(({ logical: request }) => request);
+				expect(capture.errors).toEqual([]);
+				const rows = requests.map(request => {
+					const notices = promptChangeNotices(request);
+					const effective = notices.at(-1) ?? textOf(leadingPrompt(request));
+					return { count: notices.length, policy: /^# Command Policy\n([^\n]+)$/m.exec(effective)?.[1] };
+				});
+				expect(rows.map(row => row.policy)).toEqual([initial, intermediate, final, final]);
+				expect(rows.map(row => row.count)).toEqual([0, 1, 2, 2]);
+				expect(keepsLeadingPrompt(requests)).toBe(true);
+			} finally {
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	it(
+		`a held prompt sends no notice for an RPC tool alone when a callback prepends to its input in place / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-in-place-prepend-");
+			await writeModels(dir, target);
+			const capture = captureRequests();
+			try {
+				await withSession(
+					dir,
+					target,
+					{
+						systemPrompt: blocks => {
+							blocks.unshift("# Work Order\nCheck the current order before editing.");
+							return blocks;
+						},
+					},
+					async ({ session }) => {
+						await session.prompt("Warm the prefix.");
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("A lookup tool alone was added.");
+						await session.prompt("The roster did not change again.");
+					},
+					() => undefined,
+				);
+				const requests = capture.requests.map(({ logical: request }) => request);
+				expect(capture.errors).toEqual([]);
+				if (target.model === OPUS) expect(addsToolNatively(requests[1]!, "lookup_record")).toBe(true);
+				expect(requests.map(request => promptChangeNotices(request).length)).toEqual([0, 0, 0]);
+			} finally {
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	it(
 		`a notice an earlier version recorded over the whole prompt is not told again after a tool change alone / ${target.name}`,
 		async () => {
 			using dir = TempDir.createSync("@pi-earlier-notice-");
