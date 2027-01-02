@@ -1714,20 +1714,20 @@ const WRITE_ATTEMPTS = 5;
  * integer, a value other users of advisory locks are unlikely to pick.
  */
 const SETUP_LOCK_KEY = 0x6f6d705f73657373n;
-/**
- * SQLSTATEs with which PostgreSQL refuses a start-up `CREATE … IF NOT EXISTS`
- * of an object that a transaction without {@link SETUP_LOCK_KEY} (the schema
- * in {@link SCHEMA_DOCS} applied meanwhile, another client) made and committed
- * while the statement ran: 23505 on a catalog key such as
- * `pg_type_typname_nsp_index`, 42P07 for a relation, 42710 for another object.
- */
-const PG_DUPLICATE_OBJECT_STATES: Record<string, true> = { "23505": true, "42P07": true, "42710": true };
-/**
- * How many more times a start-up transaction runs after such a refusal. Each
- * refusal means another object of the store was committed, and the store makes
- * six tables and their indexes.
- */
 const PG_SETUP_DUPLICATE_RETRIES = 12;
+const PG_CATALOG_NAME_INDEXES: Record<string, true> = {
+	pg_type_typname_nsp_index: true,
+	pg_class_relname_nsp_index: true,
+};
+const PG_STORE_TABLES = ["session", "parts", "lease", "blobs", "refs", "ids"] as const;
+function isPgCatalogCollision(error: unknown): boolean {
+	const state = pgSqlstate(error);
+	if (state === "42P07" || state === "42710") return true;
+	if (state !== "23505" || typeof error !== "object" || error === null) return false;
+	const { constraint_name: name, constraint } = error as { constraint_name?: unknown; constraint?: unknown };
+	const index = typeof name === "string" ? name : constraint;
+	return typeof index === "string" && PG_CATALOG_NAME_INDEXES[index] === true;
+}
 /**
  * `default_transaction_read_only` of this PostgreSQL connection, read inside
  * each store write (see `#postgres`). `setting` is the session's own value;
@@ -6303,57 +6303,91 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				return { indexMade: false, ids: kept };
 			}
 		}
-		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-		const idStatements = await this.#pgIdStatements(look);
-		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
-			return { indexMade: false, ids: idStatements !== undefined };
-		}
-		let indexMade = false;
-		let idsMade = idStatements !== undefined;
-		await this.#startUp(async transaction => {
-			// A rolled-back attempt may have made an index or met a privilege refusal the next attempt does not.
-			indexMade = false;
-			idsMade = idStatements !== undefined;
-			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
-			const missing: string[] = [];
-			// The path index goes with the table, so the login that makes the table owns both.
-			if (!now?.session) {
-				missing.push(this.#q.createTable);
-				if (this.#q.createPathIndex) missing.push(this.#q.createPathIndex);
+		let present = look;
+		let idStatements = await this.#pgIdStatements(present);
+		for (let retries = PG_SETUP_DUPLICATE_RETRIES; ; retries--) {
+			if (present?.read_only_setting === "on" && present.read_only_reset_val === "on") {
+				throw new Error(READ_ONLY_REFUSAL);
 			}
-			if (!now?.parts) {
-				missing.push(this.#q.createPartsTable);
-				if (this.#q.createPartsPathIndex) missing.push(this.#q.createPartsPathIndex);
+			// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
+			if (
+				present?.session &&
+				present.parts &&
+				present.lease &&
+				present.blobs &&
+				present.refs &&
+				!idStatements?.length
+			) {
+				return { indexMade: false, ids: idStatements !== undefined };
 			}
-			if (!now?.blobs) missing.push(this.#q.createBlobsTable);
-			// The index goes with the table, so the login that makes the table owns both.
-			if (!now?.refs) {
-				missing.push(this.#q.createRefsTable);
-				if (this.#q.createRefsIndex) missing.push(this.#q.createRefsIndex);
-			}
-			if (lease && !now?.lease) {
-				missing.push(lease.createTable);
-				if (lease.createIndex) {
-					missing.push(lease.createIndex);
-					indexMade = true;
-				}
-			}
-			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
-			if (!idStatements?.length) return;
-			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
-			await transaction.unsafe("SAVEPOINT omp_session_ids");
+			const statements = idStatements;
+			let seen = undefined as TablesPresentRow | undefined;
+			let indexMade = false;
+			let idsMade = statements !== undefined;
 			try {
-				for (const idStatement of idStatements) await transaction.unsafe(idStatement);
-				await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
+				await this.#postgres("open", "start-up", async transaction => {
+					// A rolled-back attempt may have made an index or met a privilege refusal the next attempt does not.
+					indexMade = false;
+					idsMade = statements !== undefined;
+					const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
+					seen = now;
+					const missing: string[] = [];
+					// The path index goes with the table, so the login that makes the table owns both.
+					if (!now?.session) {
+						missing.push(this.#q.createTable);
+						if (this.#q.createPathIndex) missing.push(this.#q.createPathIndex);
+					}
+					if (!now?.parts) {
+						missing.push(this.#q.createPartsTable);
+						if (this.#q.createPartsPathIndex) missing.push(this.#q.createPartsPathIndex);
+					}
+					if (!now?.blobs) missing.push(this.#q.createBlobsTable);
+					// The index goes with the table, so the login that makes the table owns both.
+					if (!now?.refs) {
+						missing.push(this.#q.createRefsTable);
+						if (this.#q.createRefsIndex) missing.push(this.#q.createRefsIndex);
+					}
+					if (lease && !now?.lease) {
+						missing.push(lease.createTable);
+						if (lease.createIndex) {
+							missing.push(lease.createIndex);
+							indexMade = true;
+						}
+					}
+					if (missing.length > 0) await transaction.unsafe(missing.join("; "));
+					if (!statements?.length) return;
+					// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
+					await transaction.unsafe("SAVEPOINT omp_session_ids");
+					try {
+						for (const idStatement of statements) await transaction.unsafe(idStatement);
+						await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
+					} catch (err) {
+						if (!isPrivilegeRefusal(err)) throw err;
+						await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
+						logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+						idsMade = false;
+					}
+				});
+				return { indexMade, ids: idsMade };
 			} catch (err) {
-				if (!isPrivilegeRefusal(err)) throw err;
-				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
-				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
-				idsMade = false;
+				if (retries === 0 || seen === undefined || !isPgCatalogCollision(err)) throw err;
+				const [after] = (await this.#readOne(
+					"open",
+					PG_TABLES_PRESENT,
+					this.#pgTableNames(),
+				)) as TablesPresentRow[];
+				const next = await this.#pgIdStatements(after);
+				const before = seen;
+				const gained = PG_STORE_TABLES.some(table => !before[table] && after?.[table] === true);
+				if (!gained && (next?.length ?? 0) >= (statements?.length ?? 0)) throw err;
+				logger.debug("SqlSessionStorage makes its tables again: another client made one meanwhile", {
+					sqlstate: pgSqlstate(err),
+					message: toError(err).message,
+				});
+				present = after;
+				idStatements = next;
 			}
-		});
-		return { indexMade, ids: idsMade };
+		}
 	}
 
 	/**
@@ -6460,9 +6494,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * which takes one transaction-scoped advisory lock; they run
 	 * one after another, and the lock ends with the transaction. Each
 	 * statement keeps its own transaction, so a duplicate-column error still
-	 * fails only its own ALTER. The lock keeps out only other stores: a
-	 * creator that does not take it is met by {@link #startUp}, which runs the
-	 * transaction again. The tables themselves are made together, by
+	 * fails only its own ALTER. The tables themselves are made together, by
 	 * {@link #createTables}. On MySQL and SQLite the statement runs straight
 	 * on the client, outside any store transaction. On SQLite that skips the
 	 * call queue, so the caller must already hold `#exclusive` (`init` does),
@@ -6474,30 +6506,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#client.unsafe(query);
 			return;
 		}
-		await this.#startUp(transaction => transaction.unsafe(query));
-	}
-
-	/**
-	 * Run `work` in one start-up transaction of {@link #postgres}, and again
-	 * when PostgreSQL refuses it with {@link PG_DUPLICATE_OBJECT_STATES}: the
-	 * start-up lock keeps out only other stores, so a creator that does not
-	 * take it can commit an object while this transaction makes it. The next
-	 * run looks again under the lock and skips what now exists, at most
-	 * {@link PG_SETUP_DUPLICATE_RETRIES} more times.
-	 */
-	async #startUp<T>(work: (transaction: SqlSessionStorageTransaction) => Promise<T>): Promise<T> {
-		for (let retries = PG_SETUP_DUPLICATE_RETRIES; ; retries--) {
-			try {
-				return await this.#postgres("open", "start-up", work);
-			} catch (err) {
-				const state = pgSqlstate(err);
-				if (retries === 0 || state === undefined || PG_DUPLICATE_OBJECT_STATES[state] !== true) throw err;
-				logger.debug("SqlSessionStorage runs a start-up transaction again: another client made its object", {
-					sqlstate: state,
-					message: toError(err).message,
-				});
-			}
-		}
+		await this.#postgres("open", "start-up", transaction => transaction.unsafe(query));
 	}
 
 	/**
