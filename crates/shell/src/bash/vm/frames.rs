@@ -1105,7 +1105,7 @@ impl Shell {
 				rare.chld_unreaped = p.chld_unreaped;
 				rare.echo_saves = p.echo_saves;
 			}
-			vp.set_echo(p.echo);
+			vp.set_echo(p.echo.filter(|_| !true));
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
 			vp.outer_loops = p.outer_loops;
