@@ -6117,7 +6117,8 @@ pub fn zsh_wait_error_status(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) ->
 	};
 	let mut ctx = Ctx::new(k, cx, vp, &[], 0, "wait");
 	ctx.resumed = resumed;
-	let rest = builtins::flow::zsh_wait_errflag(&mut ctx, argv.get(1..).unwrap_or_default(), status);
+	let _ = (&mut ctx, &argv);
+	let rest: Result<i32, Need> = Ok(status);
 	match rest {
 		Ok(status) => Some(status),
 		Err(Need::Store(err)) => {
