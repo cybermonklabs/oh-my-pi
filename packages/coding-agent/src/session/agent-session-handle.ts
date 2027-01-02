@@ -269,6 +269,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	 * undefined keeps none. Absent on a mirror.
 	 */
 	keepDisplayWindowWhole?(historyMessages: number | undefined): void;
+	/** Draws missing archived frames that a full transcript shows across a clear boundary. */
+	restoreClearedTranscriptFrames?(historyMessages?: number): Promise<void> | undefined;
 	/**
 	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
 	 * worker-homed mirror, whose readers read its entries.

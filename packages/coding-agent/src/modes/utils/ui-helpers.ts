@@ -183,6 +183,12 @@ export function liveTranscriptOptions(
 	return { collapseCompactedHistory, transcriptHistoryMessages, transcriptRunningJobs, includeLiveTranscript: true };
 }
 
+/** Draw missing archive frames only when the live view includes them. */
+export function restoreLiveTranscriptFrames(session: AgentViewSession): Promise<void> | undefined {
+	if (cfgDisplayCollapseCompacted.get(settings)) return;
+	return session.sessionManager.restoreClearedTranscriptFrames?.(cfgDisplayHistoryReplayMessages.get(settings));
+}
+
 /** The assistant replies of `context` (their prose links resolve before a replay). */
 function assistantMessages(context: SessionContext, from = 0): AssistantMessage[] {
 	const replies: AssistantMessage[] = [];
@@ -1479,6 +1485,11 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const session = ctx.viewSession;
 		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
+		const redraw = restoreLiveTranscriptFrames(session);
+		if (redraw) {
+			await redraw;
+			if (superseded()) return;
+		}
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		const buildContext = (): SessionContext =>
 			ctx.viewSession.buildTranscriptSessionContext({

@@ -272,7 +272,7 @@
 - After `/clear` or `/new`, the screen shows what the conversation that follows already holds, such as the result of a `!` command, and keeps the output of a command that still runs in it.
 - `omp --continue` opens the newest stored session when it cannot be told whether another process holds it, instead of passing it over for an older one.
 - After a `/clear`, a `smolscan` summary no longer brings the cleared conversation back, and an automatic shake no longer counts what it freed there.
-- `/clear` frees old messages before it replies. `/tree` restores archived frames.
+- `/clear` frees old messages before it replies. Chat replay and `/tree` restore archived frames when needed.
 - A thinking level picked between two fallback models is restored on resume.
 - A plan approved in one session is no longer taken as approved in another one that has a file under the same `local://` name.
 - A guest of a shared session sees and reads only that session and its agents, not other sessions of the same process.

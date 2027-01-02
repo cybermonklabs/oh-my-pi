@@ -7,6 +7,7 @@ import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { compactedArchive, writeClearedSnapcompactSession } from "../helpers/snapcompact-frames";
 import { createTestSession, disposeTestSessions, sonnet } from "../helpers/t-agent-session-7";
 import { makeAssistantMessage } from "./helpers";
 
@@ -27,36 +28,6 @@ function makeArchive(legacy: boolean, count: number): snapcompact.Archive {
 		textHead: "head",
 		textTail: "tail",
 	};
-}
-
-/** A real foveated archive: high-quality edge frames around a denser middle, with dimmed tool output. */
-async function compactedArchive(): Promise<snapcompact.Archive> {
-	const result = await snapcompact.compact(
-		{
-			firstKeptEntryId: "kept",
-			messagesToSummarize: [
-				{ role: "user", content: `Head. ${"Important fact number one. ".repeat(400)}`, timestamp: 0 },
-				{
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "bash",
-					content: [{ type: "text", text: "FAIL the suite. ".repeat(600) }],
-					isError: false,
-					timestamp: 0,
-				},
-				{ role: "user", content: `${"Later fact number two. ".repeat(110)}Tail.`, timestamp: 0 },
-			],
-			turnPrefixMessages: [],
-			tokensBefore: 1000,
-			previousSummary: undefined,
-			previousPreserveData: undefined,
-			fileOps: snapcompact.createFileOps(),
-		},
-		{ model: { api: "anthropic-messages" }, frameSize: 320, maxFrames: 9 },
-	);
-	const archive = snapcompact.getPreservedArchive(result.preserveData);
-	if (!archive) throw new Error("Expected a snapcompact archive");
-	return archive;
 }
 
 function imageDataIn(value: unknown, found: string[] = []): string[] {
@@ -188,26 +159,9 @@ describe("lazy snapcompact frame resolution", () => {
 	});
 
 	it("redraws cleared archive frames when a resumed session navigates back to them", async () => {
-		const archive = await compactedArchive();
-		const sessionDir = path.join(tempDir, "sessions");
-		const writer = SessionManager.create(tempDir, sessionDir);
-		const kept = writer.appendMessage({ role: "user", content: "before clear", timestamp: 1 });
-		writer.appendMessage(makeAssistantMessage());
-		const compactionId = writer.appendCompaction("Archive summary", undefined, kept, 1000, {
-			preserveData: { [snapcompact.PRESERVE_KEY]: structuredClone(archive) },
-		});
-		writer.appendResetBoundary();
-		writer.appendMessage({ role: "user", content: "after clear", timestamp: 2 });
-		await writer.ensureOnDisk();
-		const sessionFile = writer.getSessionFile();
-		await writer.close();
-		if (!sessionFile) throw new Error("Expected a persisted session file");
-
-		const hashes = Array.from(
-			(await Bun.file(sessionFile).text()).matchAll(/blob:sha256:([0-9a-f]{64})/g),
-			match => match[1] ?? "",
-		);
-		expect(hashes.length).toBeGreaterThan(1);
+		const { archive, compactionId, hashes, sessionDir, sessionFile } = await writeClearedSnapcompactSession(tempDir);
+		expect(archive.frames).toHaveLength(9);
+		expect(hashes).toHaveLength(8);
 		setAgentDir(path.join(tempDir, "other-agent"));
 		const blobs = new blobStore.BlobStore(getBlobsDir());
 		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
@@ -218,12 +172,19 @@ describe("lazy snapcompact frame resolution", () => {
 			const compaction = resumed.getEntry(compactionId);
 			expect(compaction !== undefined && isColdEntry(compaction)).toBe(true);
 			expect(resumed.coldStoreStats().materializations).toBe(0);
-			for (const hash of hashes) expect(await blobs.has(hash)).toBe(false);
+			const countBlobs = async () => (await Promise.all(hashes.map(hash => blobs.has(hash)))).filter(Boolean).length;
+			expect(await countBlobs()).toBe(0);
 
 			const { session } = createTestSession({ model, sessionManager: resumed, messages });
+			const view = { budget: Infinity, detail: "full", window: undefined, title: "History" } as const;
+			expect(await session.renderTranscript({ ...view, turns: -1 })).toContain("after clear");
+			expect(await countBlobs()).toBe(0);
+			expect(await session.renderTranscript({ ...view, turns: undefined })).toContain("after clear");
+			expect(await countBlobs()).toBe(0);
+
 			expect((await session.navigateTree(compactionId)).cancelled).toBe(false);
 			expect(new Set(imageDataIn(session.messages))).toEqual(new Set(archive.frames.map(frame => frame.data)));
-			for (const hash of hashes) expect(await blobs.has(hash)).toBe(true);
+			expect(await countBlobs()).toBe(8);
 		} finally {
 			await disposeTestSessions();
 			await resumed.close();

@@ -3012,6 +3012,39 @@ type SessionRecovery =
 	| { kind: "restored"; restored: RestoredSession }
 	| { kind: "live"; failure: Error };
 
+/** A full transcript displays its newest compaction even when the model context starts after it. */
+export function restoreClearedTranscriptFrames(
+	readIndex: () => SessionEntryIndex,
+	blobs: BlobStore,
+	historyMessages?: number,
+): Promise<void> | undefined {
+	function clearedCompaction(): CompactionEntry | undefined {
+		const index = readIndex();
+		const { compactions, newestReset } = index.branchFacts();
+		const position = compactions.at(-1);
+		if (position === undefined || position >= newestReset) return;
+		const branch = index.branchView();
+		if (historyMessages !== undefined && position < displayWindowStart(branch, historyMessages)) return;
+		const entry = branch[position];
+		return entry?.type === "compaction" ? entry : undefined;
+	}
+
+	async function redraw(entry: CompactionEntry): Promise<void> {
+		for (;;) {
+			const archive = snapcompact.getPreservedArchive(entry.preserveData);
+			if (!archive) return;
+			await restoreSnapcompactArchiveFrames(archive, blobs, entry.id);
+			const active = clearedCompaction();
+			if (!active || active === entry) return;
+			// Navigation while drawing can make a different archive active.
+			entry = active;
+		}
+	}
+
+	const compaction = clearedCompaction();
+	return compaction && redraw(compaction);
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -14147,6 +14180,11 @@ export class SessionManager {
 			if (archive) await restoreSnapcompactArchiveFrames(archive, this.#blobs, selected.entry.id);
 		}
 		return this.buildSessionContext(options);
+	}
+
+	/** Draw missing frames that resume deferred until a reader shows the full display transcript. */
+	restoreClearedTranscriptFrames(historyMessages?: number): Promise<void> | undefined {
+		return restoreClearedTranscriptFrames(() => this.#index, this.#blobs, historyMessages);
 	}
 
 	/** Apply the pending cut before returning from a clear, without building a model context. */

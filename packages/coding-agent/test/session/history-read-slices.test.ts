@@ -547,11 +547,14 @@ describe("a history read of a long session", () => {
 		let change = 0;
 		const { outcome, interruptions } = await readWith(
 			session,
-			() =>
+			() => {
+				// A read that keeps restarting still finishes after the fourth change and fails the count below.
+				if (change === 4) return;
 				manager.updateEntryBody("u2", entry => {
 					if (entry.type === "message" && entry.message.role === "user")
 						entry.message.content = `change ${++change}`;
-				}),
+				});
+			},
 			true,
 		);
 		// Each sliced start is stopped at its first pause; after the third, the read runs in one pass.

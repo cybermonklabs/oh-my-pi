@@ -21,6 +21,8 @@ import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import type { AgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	type SessionContext,
@@ -34,13 +36,16 @@ import {
 	LIVE_TRANSCRIPT_ENTRY_TYPE,
 	normalizeCustomMessagePayload,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { emptyMirrorState, RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { writeJsonl } from "../../helpers/session-dirs-3";
+import { writeClearedSnapcompactSession } from "../../helpers/snapcompact-frames";
+import { createTestSession, disposeTestSessions, sonnet } from "../../helpers/t-agent-session-7";
 
 const restoreTheme = currentTheme();
 
@@ -155,6 +160,71 @@ async function rendered(messages: AgentMessage[], options?: RenderOptions) {
 }
 
 describe("UiHelpers.renderInitialMessages", () => {
+	it.each(["session", "worker mirror"] as const)(
+		"replays all nine cleared archive frames in the %s chat",
+		async view => {
+			using dir = TempDir.createSync("omp-archive-replay-");
+			const restoreDirs = __saveDirsForTests();
+			try {
+				setAgentDir(dir.join("writer"));
+				const { archive, hashes, sessionDir, sessionFile } = await writeClearedSnapcompactSession(dir.path());
+				expect(archive.frames).toHaveLength(9);
+				expect(hashes).toHaveLength(8);
+				setAgentDir(dir.join("reader"));
+				const blobs = new BlobStore(getBlobsDir());
+				const manager = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+				try {
+					const { session } = createTestSession({ model: sonnet(), sessionManager: manager });
+					const countBlobs = async () =>
+						(await Promise.all(hashes.map(hash => blobs.has(hash)))).filter(Boolean).length;
+					expect(await countBlobs()).toBe(0);
+					expect(
+						await session.renderTranscript({
+							budget: Infinity,
+							detail: "full",
+							turns: -1,
+							window: undefined,
+							title: "History",
+						}),
+					).toContain("after clear");
+					expect(await countBlobs()).toBe(0);
+
+					let viewed: AgentViewSession = session;
+					if (view === "worker mirror") {
+						const mirror = new RemoteAgentSession({
+							key: "mirror",
+							home: "w1",
+							agentId: "worker",
+							host: {} as never,
+							state: emptyMirrorState() as never,
+							messages: [],
+						});
+						mirror.applyEntries({ kind: "replace", entries: structuredClone(manager.getEntries()) });
+						mirror.applyViewPatch({ leafId: manager.getLeafId() });
+						viewed = mirror;
+					}
+					resetSettingsForTest();
+					await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+					const harness = makeRenderCtx(options => session.buildTranscriptSessionContext(options), {
+						sessionManager: manager,
+					});
+					Object.defineProperty(harness.ctx, "viewSession", { value: viewed });
+					harness.ctx.toolOutputExpanded = true;
+					await harness.helpers.renderInitialMessages();
+
+					const count = harness.text().match(/(\d+) snapcompact frames? attached/)?.[1];
+					expect(Number(count)).toBe(9);
+					expect(await countBlobs()).toBe(8);
+				} finally {
+					await disposeTestSessions();
+					await manager.close();
+				}
+			} finally {
+				restoreDirs();
+			}
+		},
+	);
+
 	it("renders the collapsed live display transcript, never the LLM context, without clearing scrollback", async () => {
 		const transcript = transcriptWith();
 		const harness = makeRenderCtx(transcript);

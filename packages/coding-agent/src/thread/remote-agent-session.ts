@@ -112,7 +112,12 @@ import {
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
-import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import {
+	conversationTip,
+	lastModelChangeRole,
+	restoreClearedTranscriptFrames,
+	SessionEntryIndex,
+} from "../session/session-manager";
 import { renderTranscriptMessages, type TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -407,6 +412,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
+			restoreClearedTranscriptFrames: historyMessages =>
+				restoreClearedTranscriptFrames(() => this.#entryIndex, blobs(), historyMessages),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
 			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),

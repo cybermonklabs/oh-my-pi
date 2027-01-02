@@ -329,7 +329,12 @@ import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/trans
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
 import type { SentPrompt } from "../ui/transcript/messages/user-message";
-import { imageLinksForMessage, liveTranscriptOptions, UiHelpers } from "./utils/ui-helpers";
+import {
+	imageLinksForMessage,
+	liveTranscriptOptions,
+	restoreLiveTranscriptFrames,
+	UiHelpers,
+} from "./utils/ui-helpers";
 
 import {
 	askTimeoutMs,
@@ -4132,8 +4137,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Advisor runtime start/stop has no session event; repaint its status segment.
 		if (any("advisor.enabled", "advisor.maxNotesPerUpdate", "tier.advisor")) this.statusLine.refresh();
 
-		if (rebuildChat) this.rebuildChatFromMessages();
-		else if (resetDisplay) this.shell.host?.replayHistory();
+		if (rebuildChat) {
+			const view = this.viewSession;
+			const redraw =
+				any("display.collapseCompacted", "display.historyReplayMessages") && restoreLiveTranscriptFrames(view);
+			if (redraw) {
+				void redraw
+					.then(() => {
+						if (this.viewSession === view) this.rebuildChatFromMessages();
+					})
+					.catch(error => logger.warn("Failed to rebuild the display transcript", { error: errorMessage(error) }));
+			} else {
+				this.rebuildChatFromMessages();
+			}
+		} else if (resetDisplay) this.shell.host?.replayHistory();
 	}
 
 	syncComposerShape(): void {
