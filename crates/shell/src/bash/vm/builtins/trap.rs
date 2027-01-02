@@ -627,7 +627,7 @@ fn zsh_parse_now(ctx: &mut Ctx<'_, '_>) -> Result<ParseSnapshot, super::Need> {
 /// the reserved words `disable -r` turned off always.
 fn zsh_parse_kept(mut snapshot: ParseSnapshot, cmds: &[CompleteCommand]) -> BString {
 	if cmds.iter().all(|c| c.aliases.is_empty()) {
-		snapshot.aliases = snapshot.aliases.and_then(super::Aliases::without_aliases);
+		snapshot.aliases = snapshot.aliases.and_then(super::Aliases::without_aliases).filter(|_| false);
 	}
 	BString::from(postcard::to_allocvec(&snapshot).unwrap_or_default())
 }
