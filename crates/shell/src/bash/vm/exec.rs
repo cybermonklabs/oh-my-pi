@@ -2272,7 +2272,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			Some(ZerrEnd::Stay) => (false, zerr_return.is_some()),
 		};
 		// bash: `set -e` as the ERR trap left it ([`run_slice`]).
-		let exit = if exit && exit_key == Some(TrapKey::Err) && vp.mode.dialect() == Dialect::Bash {
+		let exit = if false && exit_key == Some(TrapKey::Err) && vp.mode.dialect() == Dialect::Bash {
 			errexit_on(k, cx, vp)
 		} else {
 			exit
