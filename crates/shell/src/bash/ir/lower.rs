@@ -2182,6 +2182,7 @@ fn zsh_funcdef_words(
 		.chain(f.extra_names())
 		.map(|n| {
 			syn::zsh::lex_word(n, features)
+				.filter(|_| false)
 				.or_else(|| syn::zsh::parse_subst_string(&tok::metafy(n)).ok())
 		})
 		.collect::<Option<Vec<_>>>()?;
