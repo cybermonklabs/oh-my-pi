@@ -37,6 +37,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -121,7 +122,7 @@ import {
 	withoutFailedTurn,
 } from "./left-out-turns";
 import { escapeHarnessTags } from "./harness-tags";
-import { CONTINUE_REMINDER_MESSAGE_TYPE } from "./session-context";
+import { CONTINUE_REMINDER_MESSAGE_TYPE, keepsFailedTurn } from "./session-context";
 import {
 	assistantTurnProducedOutput,
 	createBranchSummaryMessage,
@@ -493,6 +494,19 @@ export const FAILED_CALL_CONTINUE_SOURCES: ReadonlySet<string> = new Set([
 	"promoted-model-overflow",
 	"context-promotion-incomplete",
 ]);
+
+/** `source` of the warning that the store refused the `continued` mark of a failed turn a retry kept. */
+export const KEPT_TURN_NOTICE_SOURCE = "kept-turn";
+
+/** The text `turn` said, as text mode shows it (narration the provider returned as thinking included), on one line. */
+function turnText(turn: AssistantMessage): string | undefined {
+	const said = presentNarrationAsAnswer(turn)
+		.content.flatMap(block => (block.type === "text" ? [block.text] : []))
+		.join(" ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return said.length > 0 ? said : undefined;
+}
 
 /**
  * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
@@ -5623,8 +5637,17 @@ export class TurnRecovery {
 		// calls keep their assistant/result pair. Continuation then sees explicit
 		// synthetic results and cannot repeat a side effect.
 		let droppedTurnRecorded: Promise<void> | undefined;
+		// A committed-text 429 stores a continue reminder once the backoff ends. Where it follows the kept turn, it keeps
+		// the turn in every rebuilt context whether or not its mark was stored, so the lost mark is told only after the
+		// reminder is placed, and only when the reminder does not keep the turn (a stop during the wait, a newer prompt,
+		// or a run that answered during the backoff and stands between them). The reminder is an appended record, whose
+		// failed write `flush()` and `close()` report like every entry's.
+		const continuesWithReminder = options?.continueCommittedText === true && isTextOnlyTurn(message);
+		let untoldMarkLoss: string | undefined;
 		if (preserveFailedTurn) {
-			await this.#recordKeptTurn(message);
+			const lost = await this.#recordKeptTurn(message);
+			if (lost !== undefined && continuesWithReminder) untoldMarkLoss = lost;
+			else if (lost !== undefined) this.#tellKeptTurnLost(message, lost);
 		} else {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 			// A retry that ends without an answer records nothing on the turn, so the drop is recorded now. It waits
@@ -5654,6 +5677,7 @@ export class TurnRecovery {
 				await backOff(retryAbortController.signal);
 			}
 		} catch {
+			if (untoldMarkLoss !== undefined) this.#tellKeptTurnLost(message, untoldMarkLoss);
 			if (this.#retryAbortController !== retryAbortController) {
 				return false;
 			}
@@ -5687,12 +5711,18 @@ export class TurnRecovery {
 		if (this.#host.promptGeneration() === generation) {
 			if (!preserveFailedTurn) {
 				this.#stripFailedAssistantTail();
-			} else if (options?.continueCommittedText && isTextOnlyTurn(message)) {
+			} else if (continuesWithReminder) {
 				this.#continueFrom(
 					prompt.render(rateLimitContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }),
 				);
+				// The same-generation guard lets through a run that answered during the backoff (an extension's
+				// `triggerTurn`, an IRC wake, a queued drain): the reminder then lands after that run, not after the turn.
+				const conversation = expandLeftOutTurns(this.#host.agent.state.messages);
+				const at = this.#assistantIndex(conversation, message);
+				if (at >= 0 && keepsFailedTurn(conversation, at)) untoldMarkLoss = undefined;
 			}
 		}
+		if (untoldMarkLoss !== undefined) this.#tellKeptTurnLost(message, untoldMarkLoss);
 
 		const continuation = ++this.#retryContinuation;
 		// Of this attempt: a failure of its run begins the next attempt before that run's `onEnd` may be heard.
@@ -6164,23 +6194,56 @@ export class TurnRecovery {
 		this.#host.persistAppendedMessage(message);
 	}
 
-	/** Marks `turn`, which an automatic retry continues from, in the live context and where it is stored. */
-	async #recordKeptTurn(turn: AssistantMessage): Promise<void> {
+	/**
+	 * Marks `turn`, which an automatic retry continues from, where it is stored, then in the live context. A mark the
+	 * store refuses, or does not hold once the patch settles (the whole write that carries an oversized line's patch
+	 * failed), leaves the live turn unmarked, as a reload finds it, and answers why: the caller warns with the turn's
+	 * text ({@link #tellKeptTurnLost}) unless a continue reminder keeps the turn instead. The stored entry can hold the
+	 * live turn itself, whose field the patch then set before its write failed: the field is cleared again.
+	 */
+	async #recordKeptTurn(turn: AssistantMessage): Promise<string | undefined> {
 		const { messages } = this.#host.agent.state;
 		const conversation = expandLeftOutTurns(messages);
 		const live = conversation[this.#assistantIndex(conversation, turn)];
 		if (live?.role === "assistant") {
-			live.continued = true;
 			const placed = withFailedTurnInPlace(messages, live);
 			if (placed !== messages) this.#host.agent.replaceMessages(placed);
 		}
-		const entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), turn);
-		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
+		const { sessionManager } = this.#host;
+		const entry = this.#assistantBranchEntry(sessionManager.getBranchView(), turn);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return undefined;
+		let lost: string | undefined;
 		try {
-			await this.#host.sessionManager.patchEntries([{ entryId: entry.id, message: { continued: true } }]);
+			await sessionManager.patchEntries([{ entryId: entry.id, message: { continued: true } }]);
+			if (sessionManager.lacksPatchOf(entry.id)) {
+				lost = sessionManager.getPersistenceFailure()?.message ?? "the write that carries it did not land";
+			}
 		} catch (error) {
-			logger.warn("Storing the mark of a kept turn failed", { entryId: entry.id, error: String(error) });
+			lost = error instanceof Error ? error.message : String(error);
 		}
+		if (lost === undefined) {
+			if (live?.role === "assistant") live.continued = true;
+			return undefined;
+		}
+		if (live?.role === "assistant") delete live.continued;
+		delete turn.continued;
+		logger.warn("Storing the mark of a kept turn failed", { entryId: entry.id, error: lost });
+		return lost;
+	}
+
+	/**
+	 * Warns that the mark of `turn`, a kept turn nothing else keeps, was `lost`, and names the turn with its text:
+	 * `omp -p` prints only the kept turns a reload keeps.
+	 */
+	#tellKeptTurnLost(turn: AssistantMessage, lost: string): void {
+		const said = turnText(turn);
+		this.#host.emitNotice?.(
+			"warning",
+			`The retry continues from the failed turn (${turn.errorMessage || "no error text"})` +
+				(said === undefined ? "" : ` with the text "${said}"`) +
+				`, but the session could not save that it does (${lost}). A reloaded session leaves the turn out.`,
+			KEPT_TURN_NOTICE_SOURCE,
+		);
 	}
 
 	/**
