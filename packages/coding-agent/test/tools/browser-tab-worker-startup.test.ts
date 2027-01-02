@@ -23,6 +23,9 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ServerWebSocket } from "bun";
 import type { CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
@@ -65,16 +68,33 @@ const html = (body: string): string => `data:text/html,${encodeURIComponent(body
 
 /** Open a headless tab (default page: titled with the tab's name), run `body`, then kill the tab. */
 async function withTab(
-	options: { url?: string; ownerSessionId?: string },
+	options: { url?: string; ownerSessionId?: string; browser?: PuppeteerBrowserHandle },
 	body: (name: string, url: string) => Promise<void>,
 ): Promise<void> {
 	const name = `tab-${crypto.randomUUID()}`;
 	const url = options.url ?? `data:text/html,<title>${name}</title>`;
 	try {
-		await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
+		await acquireTab(name, options.browser ?? headless(), {
+			url,
+			ownerSessionId: options.ownerSessionId,
+			timeoutMs: 30_000,
+		});
 		await body(name, url);
 	} finally {
 		await releaseTab(name, { kill: true });
+	}
+}
+
+/** Run `body` on a headless Chromium of its own, then kill it: the shared one stays up whatever happens to this one. */
+async function withOwnBrowser(body: (browser: PuppeteerBrowserHandle) => Promise<void>): Promise<void> {
+	// `insecure` keys the launch apart from the shared browser's, so the registry starts a second Chromium.
+	const launched = await acquireBrowser({ kind: "headless", headless: true, insecure: true }, { cwd: process.cwd() });
+	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
+	holdBrowser(launched);
+	try {
+		await body(launched);
+	} finally {
+		await releaseBrowser(launched, { kill: true });
 	}
 }
 
@@ -821,6 +841,320 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	const RELOADED = "its page reloaded";
 	const TITLE = "return await page.title();";
 
+	/** The id, method and session a CDP frame names; empty for a frame that is not a JSON object. */
+	function frameHeader(frame: string | ArrayBuffer | Buffer): { id?: number; method?: string; sessionId?: string } {
+		if (frame instanceof ArrayBuffer) return {};
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(String(frame));
+		} catch {
+			return {};
+		}
+		if (!isRecord(parsed)) return {};
+		return {
+			id: typeof parsed.id === "number" ? parsed.id : undefined,
+			method: typeof parsed.method === "string" ? parsed.method : undefined,
+			sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
+		};
+	}
+
+	/** A WebSocket relay between the tab workers of one browser and Chromium; see {@link relayWorkers}. */
+	interface WorkerRelay {
+		holdCrashReport(): void;
+		holdCloseReport(opts?: { untilRelease?: boolean }): void;
+		holdNavigation(): void;
+		dropNextAnswer(): void;
+		closeAfterAnswer(text: string): void;
+		dropConnection(): void;
+		atPageCommand(method: string, action: "close" | "hold", opts?: { nth?: number; after?: string }): void;
+		toWorker(match: (frame: string) => boolean): Promise<void>;
+		readonly crashReportHeld: Promise<void>;
+		readonly closeReportHeld: Promise<void>;
+		readonly navigationHeld: Promise<void>;
+		readonly droppedCommandSent: Promise<void>;
+		readonly closed: Promise<void>;
+		readonly pageCommandReached: Promise<void>;
+		readonly pageCommandSeen: boolean;
+		readonly releasedBy: string | undefined;
+		release(): void;
+		close(): void;
+	}
+
+	/**
+	 * Route the tab workers `browser` starts through a WebSocket relay in this thread, so a test can give the first of
+	 * them the message order a busy host can give it; the workers after it pass straight through. One mode at a time:
+	 * - `holdCrashReport()`: from Chromium's next `Inspector.targetCrashed` on, what Chromium sends the worker waits,
+	 *   in order, until the worker sends a command (`releasedBy` names it); `crashReportHeld` resolves once it waits.
+	 * - `holdCloseReport()`: the same from Chromium's next report that the page's session or target ended
+	 *   (`Target.detachedFromTarget`, `Target.targetDestroyed`, `Inspector.detached`); `closeReportHeld` resolves then.
+	 *   With `untilRelease`, a command from the worker does not end the wait: only `release()` does.
+	 * - `holdNavigation()`: the worker's next `Page.navigate` and what it sends after it wait, and so does what Chromium
+	 *   sends it from its next `Inspector.targetCrashed` on; `release()` sends the held commands to Chromium, then the
+	 *   held frames to the worker. `navigationHeld` and `crashReportHeld` resolve as each starts waiting.
+	 * - `dropNextAnswer()`: Chromium's answer to the worker's next page-session command never reaches the worker;
+	 *   `droppedCommandSent` resolves once that command went to Chromium.
+	 * - `closeAfterAnswer(text)`: Chromium's answer to the worker's next command whose frame holds `text` reaches the
+	 *   worker, and then the relay ends the worker's connection, as a dropped socket would; Chromium and the page stay
+	 *   up. `closed` resolves then.
+	 * `dropConnection()` ends the first worker's connection now, as a dropped socket would; Chromium and the page stay up.
+	 * `atPageCommand(method, action, { nth, after })` acts at that worker's `nth` (default 1) page-session command
+	 * `method`, counted from its next command `after` when given: `"close"` ends the worker's connection instead of
+	 * sending the command, as a dropped socket would (Chromium and the page stay up); `"hold"` sends it, and what Chromium
+	 * sends the worker from then on waits until `release()`. `pageCommandReached` resolves then. Use it with no mode set.
+	 * `toWorker(match)` resolves once a frame from Chromium that `match` accepts went to that worker.
+	 */
+	function relayWorkers(browser: PuppeteerBrowserHandle): WorkerRelay {
+		interface Link {
+			first: boolean;
+			chromium: WebSocket;
+			outbox: (string | Buffer)[];
+		}
+		const endpoint = browser.wsEndpoint;
+		let links = 0;
+		let mode: "pass" | "report" | "navigation" | "drop-answer" | "close-after-answer" = "pass";
+		let heldReports: readonly string[] = [];
+		let releaseOnCommand = true;
+		let closeMarker: string | undefined;
+		let toWorkerHeld: (string | ArrayBuffer)[] | undefined;
+		let toChromiumHeld: (string | Buffer)[] | undefined;
+		let awaitedId: number | undefined;
+		let releasedBy: string | undefined;
+		let first: { link: Link; worker: ServerWebSocket<Link> } | undefined;
+		const crashReportHeld = Promise.withResolvers<void>();
+		const closeReportHeld = Promise.withResolvers<void>();
+		let onReportHeld = (): void => {};
+		const navigationHeld = Promise.withResolvers<void>();
+		const droppedCommandSent = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<void>();
+		let pageCommand: { method: string; action: "close" | "hold"; left: number; after?: string } | undefined;
+		let pageCommandSeen = false;
+		const pageCommandReached = Promise.withResolvers<void>();
+		const watchers: { match: (frame: string) => boolean; seen: () => void }[] = [];
+		const sendToChromium = (link: Link, frame: string | Buffer): void => {
+			if (link.chromium.readyState === WebSocket.OPEN) link.chromium.send(frame);
+			else link.outbox.push(frame);
+		};
+		const sendToWorker = (worker: ServerWebSocket<Link>, data: string | ArrayBuffer): void => {
+			worker.send(data);
+			if (typeof data !== "string") return;
+			for (const watcher of watchers) if (watcher.match(data)) watcher.seen();
+		};
+		const server = Bun.serve<Link>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req, server) {
+				const link: Link = { first: ++links === 1, chromium: new WebSocket(endpoint), outbox: [] };
+				link.chromium.binaryType = "arraybuffer";
+				if (server.upgrade(req, { data: link })) return undefined;
+				link.chromium.close();
+				return new Response("Expected a WebSocket upgrade", { status: 400 });
+			},
+			websocket: {
+				open(worker) {
+					const link = worker.data;
+					if (link.first) first = { link, worker };
+					link.chromium.onopen = () => {
+						for (const frame of link.outbox.splice(0)) link.chromium.send(frame);
+					};
+					link.chromium.onmessage = event => {
+						const data: string | ArrayBuffer = event.data;
+						if (!link.first) {
+							worker.send(data);
+							return;
+						}
+						if (toWorkerHeld) {
+							toWorkerHeld.push(data);
+							return;
+						}
+						const { id, method } = frameHeader(data);
+						const holdsCrash = mode === "navigation" && toChromiumHeld !== undefined;
+						if (
+							method !== undefined &&
+							((mode === "report" && heldReports.includes(method)) ||
+								(holdsCrash && method === "Inspector.targetCrashed"))
+						) {
+							toWorkerHeld = [data];
+							if (holdsCrash) crashReportHeld.resolve();
+							else onReportHeld();
+							return;
+						}
+						if (awaitedId !== undefined && id === awaitedId) {
+							if (mode === "drop-answer") return;
+							if (mode === "close-after-answer") {
+								mode = "pass";
+								sendToWorker(worker, data);
+								worker.close();
+								link.chromium.close();
+								closed.resolve();
+								return;
+							}
+						}
+						sendToWorker(worker, data);
+					};
+					link.chromium.onclose = () => worker.close();
+				},
+				message(worker, frame) {
+					const link = worker.data;
+					if (!link.first) {
+						sendToChromium(link, frame);
+						return;
+					}
+					const { id, method, sessionId } = frameHeader(frame);
+					if (pageCommand && method !== undefined) {
+						if (pageCommand.after !== undefined) {
+							if (method === pageCommand.after) pageCommand.after = undefined;
+						} else if (method === pageCommand.method && sessionId && --pageCommand.left === 0) {
+							const { action } = pageCommand;
+							pageCommand = undefined;
+							pageCommandSeen = true;
+							pageCommandReached.resolve();
+							if (action === "close") {
+								worker.close();
+								link.chromium.close();
+								return;
+							}
+							toWorkerHeld = [];
+						}
+					}
+					if (mode === "navigation") {
+						if (toChromiumHeld) {
+							toChromiumHeld.push(frame);
+							return;
+						}
+						if (method === "Page.navigate") {
+							toChromiumHeld = [frame];
+							navigationHeld.resolve();
+							return;
+						}
+					}
+					sendToChromium(link, frame);
+					if (awaitedId === undefined && mode === "drop-answer" && sessionId) {
+						awaitedId = id;
+						droppedCommandSent.resolve();
+					}
+					if (
+						awaitedId === undefined &&
+						mode === "close-after-answer" &&
+						closeMarker &&
+						String(frame).includes(closeMarker)
+					)
+						awaitedId = id;
+					if (mode === "report" && toWorkerHeld && releaseOnCommand) {
+						releasedBy = method;
+						mode = "pass";
+						const held = toWorkerHeld;
+						toWorkerHeld = undefined;
+						for (const data of held) sendToWorker(worker, data);
+					}
+				},
+				close(worker) {
+					worker.data.chromium.close();
+				},
+			},
+		});
+		browser.wsEndpoint = `ws://127.0.0.1:${server.port}${new URL(endpoint).pathname}`;
+		return {
+			holdCrashReport: (): void => {
+				mode = "report";
+				heldReports = ["Inspector.targetCrashed"];
+				onReportHeld = crashReportHeld.resolve;
+			},
+			holdCloseReport: (opts?: { untilRelease?: boolean }): void => {
+				mode = "report";
+				heldReports = ["Target.detachedFromTarget", "Target.targetDestroyed", "Inspector.detached"];
+				onReportHeld = closeReportHeld.resolve;
+				releaseOnCommand = !opts?.untilRelease;
+			},
+			holdNavigation: (): void => {
+				mode = "navigation";
+			},
+			dropNextAnswer: (): void => {
+				mode = "drop-answer";
+			},
+			closeAfterAnswer: (text: string): void => {
+				mode = "close-after-answer";
+				closeMarker = text;
+			},
+			dropConnection: (): void => {
+				if (!first) throw new Error("No tab worker connected through the relay");
+				first.worker.close();
+				first.link.chromium.close();
+			},
+			atPageCommand: (method: string, action: "close" | "hold", opts?: { nth?: number; after?: string }): void => {
+				pageCommand = { method, action, left: opts?.nth ?? 1, after: opts?.after };
+			},
+			toWorker: (match: (frame: string) => boolean): Promise<void> => {
+				const seen = Promise.withResolvers<void>();
+				watchers.push({ match, seen: seen.resolve });
+				return seen.promise;
+			},
+			crashReportHeld: crashReportHeld.promise,
+			closeReportHeld: closeReportHeld.promise,
+			navigationHeld: navigationHeld.promise,
+			droppedCommandSent: droppedCommandSent.promise,
+			closed: closed.promise,
+			pageCommandReached: pageCommandReached.promise,
+			get pageCommandSeen(): boolean {
+				return pageCommandSeen;
+			},
+			get releasedBy(): string | undefined {
+				return releasedBy;
+			},
+			release: (): void => {
+				if (!first) throw new Error("No tab worker connected through the relay");
+				mode = "pass";
+				const commands = toChromiumHeld ?? [];
+				const frames = toWorkerHeld ?? [];
+				toChromiumHeld = undefined;
+				toWorkerHeld = undefined;
+				for (const frame of commands) sendToChromium(first.link, frame);
+				for (const data of frames) sendToWorker(first.worker, data);
+			},
+			close: (): void => {
+				browser.wsEndpoint = endpoint;
+				server.stop(true);
+			},
+		};
+	}
+
+	/** Run `body` with the tab workers `browser` starts routed through {@link relayWorkers}. */
+	async function withRelay(
+		browser: PuppeteerBrowserHandle,
+		body: (relay: WorkerRelay) => Promise<void>,
+	): Promise<void> {
+		const relay = relayWorkers(browser);
+		try {
+			await body(relay);
+		} finally {
+			relay.close();
+		}
+	}
+
+	/**
+	 * A tab whose document-start script adds then removes `element`: a run's navigation reaches Chromium after the
+	 * renderer crashed, and the worker reads the crash report after that. Returns the run's rejection as text.
+	 */
+	async function crashUnderNavigationWithInitScript(element: "iframe" | "div"): Promise<string> {
+		let failed = "";
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					const script = `(() => { const container = document.head ?? document.documentElement; if (!container) return; const added = document.createElement(${JSON.stringify(element)}); added.style.display = "none"; container.appendChild(added); void added.contentWindow; added.remove(); })();`;
+					expect(await run(name, `await tab.addInitScript(${JSON.stringify(script)}); return 1;`)).toBe(1);
+					relay.holdNavigation();
+					const next = `data:text/html,<title>${name}-next</title>`;
+					const call = failure(name, `await tab.goto(${JSON.stringify(next)});`);
+					await relay.navigationHeld;
+					await crashRenderer(url, browser);
+					await relay.crashReportHeld;
+					relay.release();
+					failed = await call;
+				});
+			});
+		});
+		return failed;
+	}
+
 	it("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release", async () => {
 		await withTab({}, async (name, url) => {
 			const { targetId } = workerTab(name);
@@ -837,8 +1171,24 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("fails the call in flight when the renderer crashes under it", async () => {
 		await withTab({}, async (name, url) => {
-			const stalled = failure(name, "return await page.evaluate(() => new Promise(() => {}));");
-			await crashRenderer(url);
+			const { client, crashed } = await watchRenderer(headless(), url);
+			const stalled = failure(
+				name,
+				'await page.evaluate(() => { document.title = "code-started"; }); return await page.evaluate(() => new Promise(() => {}));',
+			);
+			// Crash the renderer only once the code runs: a crash that beats the code says so instead.
+			let codeStarted = false;
+			for (const deadline = Date.now() + 10_000; !codeStarted && Date.now() < deadline;) {
+				const { result } = await client.send("Runtime.evaluate", {
+					expression: "document.title",
+					returnByValue: true,
+				});
+				codeStarted = result.value === "code-started";
+				if (!codeStarted) await Bun.sleep(25);
+			}
+			expect(codeStarted).toBe(true);
+			void client.send("Page.crash").catch(() => undefined);
+			await crashed;
 			const failed = await stalled;
 			expect(failed).toContain("Browser tab's renderer crashed during this run");
 			expect(failed).toContain(RELOADED);
@@ -912,6 +1262,447 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 			expect(reopened.tab.info.title).toBe(name);
 		});
 	});
+
+	it("reports the reload when an open's run reaches the tab before the crash report does", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					relay.holdCrashReport();
+					await crashRenderer(url, browser);
+					// The worker's copy of the report waits in the relay before the open starts.
+					await relay.crashReportHeld;
+					const reopened = await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+					// The open reached the worker first. Its first command is the browser-answered barrier, which the report
+					// then answers; a navigation sent to the dead page instead took Chromium down (SIGTRAP).
+					expect(relay.releasedBy).toBe("Target.getTargetInfo");
+					expect(reopened.created).toBe(false);
+					expect(reopened.note).toContain("This tab's renderer had crashed");
+					expect(reopened.tab.info.title).toBe(name);
+				});
+			});
+		});
+	});
+
+	it("says a call that reaches the tab before the crash report did not run its code", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					relay.holdCrashReport();
+					await crashRenderer(url, browser);
+					await relay.crashReportHeld;
+					const failed = await failure(name, "return 1;");
+					expect(relay.releasedBy).toBe("Target.getTargetInfo");
+					// The report answered the barrier, so the code never started (a crash under running code says "during").
+					expect(failed).toContain(
+						"Browser tab's renderer crashed before this run's code started, so its code did not run",
+					);
+					expect(failed).toContain(RELOADED);
+					expect(await run(name, TITLE)).toBe(name);
+				});
+			});
+		});
+	});
+
+	it("reports the crash when a run's navigation reaches Chromium after the renderer crashed", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					const next = `data:text/html,<title>${name}-next</title>`;
+					relay.holdNavigation();
+					const call = failure(name, `await tab.goto(${JSON.stringify(next)});`);
+					// The run's barrier was answered and its code sent the navigation; the renderer crashes after both.
+					await relay.navigationHeld;
+					await crashRenderer(url, browser);
+					await relay.crashReportHeld;
+					// Chromium gets the navigation after the crash, and the worker gets the crash report after that.
+					relay.release();
+					const failed = await call;
+					// Before, this order took the whole headless Chromium down (SIGTRAP): omp's stealth script added a frame.
+					expect(browser.browser.connected).toBe(true);
+					expect(failed).toContain("Browser tab's renderer crashed during this run");
+					expect(failed).toContain(RELOADED);
+					expect([name, `${name}-next`]).toContain(String(await run(name, TITLE)));
+				});
+			});
+		});
+	});
+
+	it("reports the crash when a navigation reaches a crashed tab whose own init script adds a frame", async () => {
+		// The tab's document-start script adds a frame to the new document, as omp's stealth script once did. Headless
+		// Chromium can still exit (SIGTRAP) in this order; this row does not say whether it does, only that the call
+		// reports the crash instead of returning as if nothing happened.
+		expect(await crashUnderNavigationWithInitScript("iframe")).toContain(
+			"Browser tab's renderer crashed during this run",
+		);
+	});
+
+	it("reports the crash the same way when the tab's init script adds an element that is not a frame", async () => {
+		expect(await crashUnderNavigationWithInitScript("div")).toContain(
+			"Browser tab's renderer crashed during this run",
+		);
+	});
+
+	it("fails a call whose page is closed while it waits for its first answer, and releases the tab", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					// Control: the same call through the relay, with nothing held, returns its value.
+					expect(await run(name, "return 714;")).toBe(714);
+					relay.dropNextAnswer();
+					const call = failure(name, "return 714;");
+					// The run sends the page a command first, and the relay drops its answer. The page then closes under the
+					// run: whatever the run waits on, the code must not run as if nothing happened.
+					expect(await Promise.race([relay.droppedCommandSent.then(() => true), call.then(() => false)])).toBe(
+						true,
+					);
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					await (await target.page())?.close();
+					// Chromium ends the worker's session and destroys the target: the code must not run as if nothing happened.
+					const failed = await call;
+					expect(failed).toMatch(
+						/omp lost its connection to this tab's page \(Chrome [^)]+\) before this call, so its code did not run/,
+					);
+					expect(failed).toContain("released the tab");
+					expect(getTab(name)).toBeUndefined();
+				});
+			});
+		});
+	});
+
+	it("opens a new page when an open reuses a tab whose page Chrome closed", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					// Control: an open of the live tab reuses it.
+					const live = await acquireTab(name, browser, { timeoutMs: 5_000 });
+					expect(live.created).toBe(false);
+					expect(live.tab.info.title).toBe(name);
+					const { targetId } = live.tab.info;
+					const destroyed = relay.toWorker(
+						frame => frame.includes('"Target.targetDestroyed"') && frame.includes(targetId),
+					);
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					await (await target.page())?.close();
+					// The worker's connection carries Chrome's report before the open starts.
+					await destroyed;
+					const reopened = await acquireTab(name, browser, { timeoutMs: 5_000 });
+					expect(reopened.created).toBe(true);
+					expect(reopened.tab.info.targetId).not.toBe(targetId);
+					expect(reopened.note).toContain(`Tab ${JSON.stringify(name)}'s page closed outside omp`);
+					expect(await run(name, "return 983;")).toBe(983);
+				});
+			});
+		});
+	});
+
+	it("opens a tab again when an open that navigates it reaches the worker before the report that its page closed", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					relay.holdCloseReport();
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					await (await target.page())?.close();
+					// The worker's copy of Chrome's report waits in the relay before the open starts.
+					await relay.closeReportHeld;
+					const next = `data:text/html,<title>${name}-next</title>`;
+					const outcome = await acquireTab(name, browser, { url: next, timeoutMs: 10_000 }).catch(
+						(error: unknown) => String(error),
+					);
+					// The open's first command to the page is the browser-answered barrier, which the report then answers.
+					expect(relay.releasedBy).toBe("Target.getTargetInfo");
+					if (typeof outcome === "string") throw new Error(`The open failed: ${outcome}`);
+					expect(outcome.created).toBe(true);
+					expect(outcome.note).toContain(`Tab ${JSON.stringify(name)}'s page closed outside omp`);
+					expect(outcome.tab.info.title).toBe(`${name}-next`);
+				});
+			});
+		});
+	});
+
+	it("opens a tab again when its worker does not answer an open and Chrome no longer lists its page", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					const { targetId } = workerTab(name);
+					// From Chrome's report that the page closed on, nothing reaches the worker, so it cannot answer.
+					relay.holdCloseReport({ untilRelease: true });
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					await (await target.page())?.close();
+					await relay.closeReportHeld;
+					// Control: omp's own connection to the browser no longer lists the page.
+					let listed = true;
+					for (const deadline = Date.now() + 5_000; listed && Date.now() < deadline;) {
+						listed = browser.browser.targets().includes(target);
+						if (listed) await Bun.sleep(25);
+					}
+					expect(listed).toBe(false);
+					const reopened = await acquireTab(name, browser, { timeoutMs: 10_000 });
+					expect(reopened.created).toBe(true);
+					expect(reopened.tab.info.targetId).not.toBe(targetId);
+					expect(reopened.note).toContain(
+						`Tab ${JSON.stringify(name)}'s page closed outside omp (its worker did not answer)`,
+					);
+					expect(await run(name, "return 983;")).toBe(983);
+				});
+			});
+		});
+	});
+
+	it("stops an open at once when it is aborted while the tab's worker does not answer it", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					const { targetId } = workerTab(name);
+					// From Chrome's report that the page closed on, nothing reaches the worker, so it cannot answer.
+					relay.holdCloseReport({ untilRelease: true });
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					await (await target.page())?.close();
+					await relay.closeReportHeld;
+					const controller = new AbortController();
+					const startedAt = Date.now();
+					const open = acquireTab(name, browser, { timeoutMs: 10_000, signal: controller.signal }).then(
+						() => "reused or opened",
+						(error: unknown) => error,
+					);
+					setTimeout(() => controller.abort(), 100);
+					const outcome = await open;
+					const elapsedMs = Date.now() - startedAt;
+					expect(outcome).toBeInstanceOf(ToolAbortError);
+					// The open did not wait out the 2 s it gives the worker to answer.
+					expect(elapsedMs).toBeLessThan(1_500);
+					// The aborted open left the tab as it was.
+					expect(workerTab(name).info.targetId).toBe(targetId);
+					relay.release();
+				});
+			});
+		});
+	});
+
+	it("fails a call in flight when omp's connection to Chrome closes under it, and the next call works", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async name => {
+					const marked = 'await page.evaluate(() => "relay-marker");';
+					// Control: the same page call through the relay, with nothing closed, returns.
+					expect(await run(name, `${marked} return 714;`)).toBe(714);
+					relay.closeAfterAnswer("relay-marker");
+					const call = failure(name, `${marked} await wait(3_000); return 714;`);
+					await relay.closed;
+					// The worker's connection closed while the code waited, after its page call was answered; Chromium and the
+					// page stay up.
+					const failed = await call;
+					expect(failed).toContain(
+						"omp lost its connection to this tab's page (omp's connection to Chrome closed) during this call",
+					);
+					expect(failed).toContain("the next call works");
+					expect(await run(name, TITLE)).toBe(name);
+				});
+			});
+		});
+	});
+
+	it("says the next call tries to reattach when an open reuses a tab whose worker thread lost its connection to Chrome", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async name => {
+					const { targetId, worker } = workerTab(name);
+					expect(worker.mode).toBe("worker");
+					// The worker's connection ends while the tab is idle; Chromium and the page stay up.
+					relay.dropConnection();
+					const reused = await acquireTab(name, browser, { timeoutMs: 10_000 });
+					expect(reused.created).toBe(false);
+					expect(reused.note).toContain("omp had lost its connection to this tab's page (");
+					expect(reused.note).toContain(
+						"The next call tries to reattach to the same page, without reloading it, on a new worker before it runs",
+					);
+					expect(reused.note).toContain("if that fails, the call fails and releases the tab");
+					expect(reused.tab.info.targetId).toBe(targetId);
+					expect(await run(name, TITLE)).toBe(name);
+				});
+			});
+		});
+	});
+
+	it("says the next call releases the tab when an open reuses a tab whose inline worker lost its connection to Chrome", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				const name = `tab-${crypto.randomUUID()}`;
+				try {
+					// Worker threads that fail to start put the tab on the inline worker. bun runs a file's tests one at a
+					// time, so no other tab starts while `Worker` is replaced.
+					const workerDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
+					Object.defineProperty(globalThis, "Worker", {
+						...workerDescriptor,
+						value: function UnavailableWorker(): never {
+							throw new Error("Worker threads unavailable");
+						},
+					});
+					try {
+						await acquireTab(name, browser, { url: `data:text/html,<title>${name}</title>`, timeoutMs: 30_000 });
+					} finally {
+						Object.defineProperty(globalThis, "Worker", workerDescriptor);
+					}
+					expect(workerTab(name).worker.mode).toBe("inline");
+					relay.dropConnection();
+					const reused = await acquireTab(name, browser, { timeoutMs: 10_000 });
+					expect(reused.created).toBe(false);
+					expect(reused.note).toContain("omp had lost its connection to this tab's page (");
+					expect(reused.note).toContain(
+						"This tab runs on an inline worker, which omp cannot replace, so the next call fails and releases the tab",
+					);
+					expect(reused.note).not.toContain("reattach");
+					// What the note says: the next call fails, and the tab is gone.
+					expect(await failure(name, TITLE)).toContain("so it released the tab");
+					expect(getTab(name)).toBeUndefined();
+				} finally {
+					await releaseTab(name, { kill: true });
+				}
+			});
+		});
+	});
+
+	it("reports the reattach when an open navigates a tab whose worker lost its connection to Chrome", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async name => {
+					const { targetId } = workerTab(name);
+					relay.dropConnection();
+					const next = `data:text/html,<title>${name}-next</title>`;
+					const reused = await acquireTab(name, browser, { url: next, timeoutMs: 15_000 });
+					expect(reused.created).toBe(false);
+					// The open's navigation reattached the tab before it ran, and the open says so.
+					expect(reused.note).toContain(
+						"omp had lost its connection to this tab's page since the last call; it reattached to the same page on a new worker",
+					);
+					// The loss its check found is not reported again as one for the next call.
+					expect(reused.note).not.toContain("The next call");
+					expect(reused.tab.info.targetId).toBe(targetId);
+					expect(reused.tab.info.title).toBe(`${name}-next`);
+				});
+			});
+		});
+	});
+
+	it("reports the reattach when the worker loses its connection between an open's check and its navigation", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async name => {
+					const { targetId } = workerTab(name);
+					// The open's check sends the worker's first barrier; its navigation's run sends the second, which the
+					// relay answers by ending the worker's connection.
+					relay.atPageCommand("Target.getTargetInfo", "close", { nth: 2 });
+					const next = `data:text/html,<title>${name}-next</title>`;
+					const reused = await acquireTab(name, browser, { url: next, timeoutMs: 15_000 });
+					// The relay ended the connection at that barrier (an open that sends none never reaches it).
+					expect(relay.pageCommandSeen).toBe(true);
+					expect(reused.created).toBe(false);
+					expect(reused.note).toContain(
+						"omp had lost its connection to this tab's page since the last call; it reattached to the same page on a new worker",
+					);
+					expect(reused.tab.info.targetId).toBe(targetId);
+					expect(reused.tab.info.title).toBe(`${name}-next`);
+				});
+			});
+		});
+	});
+
+	it("opens a tab again when its worker does not answer the read after an open's navigation and Chrome no longer lists its page", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async (name, url) => {
+					const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, {
+						timeout: 5_000,
+					});
+					// From the open's read after its navigation on, nothing reaches the worker, so it cannot answer it.
+					relay.atPageCommand("Target.getTargetInfo", "hold", { after: "Page.navigate" });
+					const next = `data:text/html,<title>${name}-next</title>`;
+					let failed: unknown;
+					const open = acquireTab(name, browser, { url: next, timeoutMs: 15_000 }).catch((error: unknown) => {
+						failed = error;
+						return undefined;
+					});
+					// The read sends the worker's barrier first; an open that sends none there ends without waiting for it.
+					const reached = await Promise.race([relay.pageCommandReached.then(() => true), open.then(() => false)]);
+					expect(reached).toBe(true);
+					await (await target.page())?.close();
+					const reopened = await open;
+					if (!reopened) throw new Error(`The open failed: ${String(failed)}`);
+					expect(reopened.created).toBe(true);
+					expect(reopened.note).toContain(
+						`Tab ${JSON.stringify(name)}'s page closed outside omp (its worker did not answer)`,
+					);
+					expect(reopened.tab.info.title).toBe(`${name}-next`);
+				});
+			});
+		});
+	});
+
+	it("says the next call reattaches when the worker loses its connection to Chrome after an open's navigation", async () => {
+		await withOwnBrowser(async browser => {
+			await withRelay(browser, async relay => {
+				await withTab({ browser }, async name => {
+					const { targetId } = workerTab(name);
+					// The open's read after its navigation sends a barrier, which the relay answers by ending the worker's
+					// connection.
+					relay.atPageCommand("Target.getTargetInfo", "close", { after: "Page.navigate" });
+					const next = `data:text/html,<title>${name}-next</title>`;
+					const reused = await acquireTab(name, browser, { url: next, timeoutMs: 15_000 });
+					// The relay ended the connection at that barrier (an open that sends none never reaches it).
+					expect(relay.pageCommandSeen).toBe(true);
+					expect(reused.created).toBe(false);
+					expect(reused.note).toContain("omp had lost its connection to this tab's page (");
+					expect(reused.note).toContain("The next call tries to reattach to the same page");
+					expect(reused.tab.info.targetId).toBe(targetId);
+					expect(await run(name, TITLE)).toBe(`${name}-next`);
+				});
+			});
+		});
+	});
+
+	it("starts a call's code at once while the page's renderer is busy in script", async () => {
+		const busy = Promise.withResolvers<number>();
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(req) {
+				if (new URL(req.url).pathname === "/busy") busy.resolve(Date.now());
+				return new Response("<title>busy-renderer</title>", { headers: { "content-type": "text/html" } });
+			},
+		});
+		try {
+			await withTab({ url: `http://127.0.0.1:${server.port}/` }, async name => {
+				// The page asks the test's server for /busy, then runs a 6 s busy loop in Chromium's renderer.
+				await run(
+					name,
+					'await page.evaluate(() => { setTimeout(() => { const ping = new XMLHttpRequest(); ping.open("GET", "/busy", false); ping.send(); const end = Date.now() + 6000; while (Date.now() < end) {} }, 300); }); return 0;',
+				);
+				// The loop starts once that request is answered. Each time below is read on this process's clock, which the
+				// tab workers share.
+				const busySince = await busy.promise;
+				const [started, answered] = (await run(
+					name,
+					"const started = Date.now(); await page.evaluate(() => 1); return [started, Date.now()];",
+					30_000,
+				)) as [number, number];
+				// The run's barrier is answered by the browser, not by the busy renderer, so the code started at once.
+				expect(started - busySince).toBeLessThan(2_500);
+				// Control: the renderer was busy when the code started, so its own page call waited.
+				expect(answered - started).toBeGreaterThan(2_500);
+			});
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
 
 	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
 		const launched = headless();

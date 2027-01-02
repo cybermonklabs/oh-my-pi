@@ -190,8 +190,11 @@ export type WorkerInbound =
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
 	| { type: "close"; keepPage?: boolean }
-	/** Read where the page is now; answered with an `info` message of the same `id`. */
-	| { type: "info"; id: string };
+	/**
+	 * Read where the page is now; answered with an `info` message of the same `id`. `pageOnly`: say only whether the
+	 * worker still has its page (`info` is null), without asking the renderer.
+	 */
+	| { type: "info"; id: string; pageOnly?: boolean };
 
 export interface ReadyInfo {
 	url: string;
@@ -269,8 +272,11 @@ export type WorkerOutbound =
 	 */
 	| { type: "page-closed" }
 	| { type: "ready"; info: ReadyInfo }
-	/** Answers an `info` request: where the page is now; null when the page could not be read. */
-	| { type: "info"; id: string; info: ReadyInfo | null }
+	/**
+	 * Answers an `info` request: where the page is now; null when the page could not be read. `pageLost`: the worker
+	 * lost its page, as a run reports in {@link RunErrorPayload.pageLost}; `closed`: the page itself closed.
+	 */
+	| { type: "info"; id: string; info: ReadyInfo | null; pageLost?: { reason: string; closed: boolean } }
 	| { type: "init-failed"; error: RunErrorPayload }
 	| ({ type: "result"; id: string } & RunOutcome)
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }

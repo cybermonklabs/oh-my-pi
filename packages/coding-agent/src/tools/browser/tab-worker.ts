@@ -2205,9 +2205,64 @@ export class WorkerCore {
 		if (!run) return;
 		this.#unanswered = null;
 		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser tab's renderer crashed")));
-		const error = new RendererCrashedError("Browser tab's renderer crashed during this run");
+		const error = new RendererCrashedError(
+			`Browser tab's renderer crashed ${run.codeStarted ? "during this run" : "before this run's code started, so its code did not run"}`,
+		);
 		this.#sendResult({ id: run.id, ok: false, error: errorPayload(error) });
 	};
+
+	/**
+	 * How this worker lost its page for good: Chrome destroyed the page's target, Chrome ended this worker's session on
+	 * it, or this worker's connection to Chrome closed; `undefined` while it has the page. Every later page call fails,
+	 * so the supervisor reattaches the tab on a new worker, or releases it when the page is gone. Without this a run
+	 * whose page went away before its code touched the page, or whose code never touches it, returned as if nothing
+	 * happened, and an open reused a tab whose page was gone.
+	 */
+	#pageGone: string | undefined;
+	readonly #onTargetDestroyed = (params: Protocol.Target.TargetDestroyedEvent): void => {
+		// The page's target now: Puppeteer moves the page to the new target of a prerender it activates.
+		const page = this.#page;
+		const targetId = page ? (privateTargetId(page.target()) ?? this.#targetId) : this.#targetId;
+		if (targetId !== undefined && params.targetId === targetId) this.#onPageGone("Chrome destroyed its target", true);
+	};
+	/**
+	 * Puppeteer reports here each session Chrome detaches, at any depth (a page's session is a child of its tab's),
+	 * after it fails the commands still waiting on the session and before their callers resume. Only the session the
+	 * page uses now counts: a session Puppeteer already replaced (a prerender it activated) ended with its old page.
+	 */
+	readonly #onSessionDetached = (session: CDPSession): void => {
+		let current: CDPSession | undefined;
+		try {
+			current = this.#page?.mainFrame().client;
+		} catch {
+			current = undefined;
+		}
+		if (current !== undefined && session === current) this.#onPageGone("Chrome ended omp's session on it");
+	};
+	/** Puppeteer fails the commands still waiting on the connection before it reports the close. */
+	readonly #onDisconnected = (): void => {
+		this.#onPageGone("omp's connection to Chrome closed");
+	};
+	/** Settles once the run {@link #onPageGone} failed is answered; the page-closed notice waits for it. */
+	#pageGoneAnswered: Promise<void> = Promise.resolve();
+	#onPageGone(reason: string, closed?: boolean): void {
+		// A stopped worker let go of the page itself.
+		if (!this.#started || this.#stopped || this.#pageGone !== undefined) return;
+		this.#pageGone = reason;
+		// A crash or a relay detach already answered for the page, with its own report.
+		if (this.#crashed || this.#debuggerDetached !== undefined) return;
+		const run = this.#unanswered;
+		if (!run) return;
+		this.#unanswered = null;
+		run.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("omp lost this tab's page")));
+		const when = run.codeStarted ? "during" : "before";
+		this.#pageGoneAnswered = (closed === undefined ? this.#pageClosed() : Promise.resolve(closed)).then(
+			pageClosed => {
+				const error = new PageSessionLostError(reason, when, pageClosed);
+				this.#sendResult({ id: run.id, ok: false, error: errorPayload(error) });
+			},
+		);
+	}
 
 	/**
 	 * The reason Chrome gave for ending the relay's debugger attachment on this tab (another extension's frame
@@ -2355,11 +2410,28 @@ export class WorkerCore {
 				await this.#close(msg.keepPage ?? false);
 				return;
 			case "info": {
-				const info =
-					this.#started && this.#debuggerDetached === undefined
-						? await this.#currentReadyInfo().catch(() => null)
-						: null;
-				this.#transport.send({ type: "info", id: msg.id, info });
+				if (!this.#started || this.#debuggerDetached !== undefined) {
+					this.#transport.send({ type: "info", id: msg.id, info: null });
+					return;
+				}
+				// An open that reuses the tab asks: what Chrome reported on the page first answers it, so a page Chrome
+				// closed is not reused, and a crashed renderer is not asked for a title it cannot give. `pageOnly` asks
+				// for that alone: the open reads the page after it drives it.
+				await this.#readPageReports();
+				const lost = await this.#pageLostReport();
+				if (lost !== undefined || msg.pageOnly || this.#crashed) {
+					this.#transport.send({ type: "info", id: msg.id, info: null, pageLost: lost });
+					return;
+				}
+				const info = await this.#currentReadyInfo().catch(() => null);
+				// The page can go while its title is read.
+				const lostMeanwhile = await this.#pageLostReport();
+				this.#transport.send({
+					type: "info",
+					id: msg.id,
+					info: lostMeanwhile === undefined ? info : null,
+					pageLost: lostMeanwhile,
+				});
 				return;
 			}
 		}
@@ -2443,6 +2515,14 @@ export class WorkerCore {
 			client.on("OMP.debuggerDetached", this.#onDebuggerDetached);
 			client.on("OMP.foreignFramesHidden", this.#onForeignFramesHidden);
 			this.#page.on("error", this.#onPageCrashed);
+			// For the tab's whole life: the page's target going away, Chrome ending a session, and the connection closing.
+			// The relay reports a tab it hides or discards as destroyed too, and its own reports answer for its tabs.
+			if (!(payload.mode === "attach" && payload.relay === true)) {
+				const connection = client.connection();
+				connection?.on("Target.targetDestroyed", this.#onTargetDestroyed);
+				connection?.on("sessiondetached", this.#onSessionDetached);
+			}
+			this.#browser.on("disconnected", this.#onDisconnected);
 			if (this.#ownsPage || (payload.mode === "attach" && payload.userDriven)) {
 				// Background Chromium tabs stop producing frames, stalling rAF,
 				// IntersectionObserver, and input acknowledgements; in a visible browser a tab
@@ -2524,9 +2604,14 @@ export class WorkerCore {
 			};
 			this.#started = true;
 			// A page closed without omp closing it: a supervisor that cannot see the page in the browser's target list
-			// learns it here. A close this worker makes itself comes after it stopped.
+			// learns it here. A close this worker makes itself comes after it stopped. A run the close failed is answered
+			// first, so the supervisor reads the close from the run's own report.
 			this.#page.once("close", () => {
-				if (!this.#stopped) this.#transport.send({ type: "page-closed" });
+				// The relay's own reports answer for its tabs (see the listeners above).
+				if (!this.#relay) this.#onPageGone("its page closed", true);
+				void this.#pageGoneAnswered.then(() => {
+					if (!this.#stopped) this.#transport.send({ type: "page-closed" });
+				});
 			});
 			this.#transport.send({ type: "ready", info });
 		} catch (error) {
@@ -2802,14 +2887,18 @@ export class WorkerCore {
 		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
-		this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
 		let completed = false;
 		let returnValue: unknown;
 		let failure: { error: unknown } | undefined;
 		let recoverTab = false;
 		let runPage: RunPageScope | undefined;
 		try {
+			// What Chrome reported on the page before this run answers it before the run sends the page anything: a run
+			// whose message came in ahead of a crash report navigated the crashed page, and Chromium then exited (SIGTRAP).
+			// A report that comes later still answers the run (#onPageCrashed, #onPageGone).
+			await this.#readPageReports(signal);
 			throwIfAborted(signal);
+			this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
 			this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
 				computer: msg.session.computerWindows === true,
@@ -3034,17 +3123,50 @@ export class WorkerCore {
 	}
 
 	/**
-	 * Why this worker's Puppeteer page can no longer drive its target, if it cannot: its main frame detached (a frame
-	 * swap Puppeteer missed) or its CDP session closed. Only a new connection to the target recovers from either.
+	 * Why this worker's Puppeteer page can no longer drive its target, if it cannot: the page went away or the
+	 * connection closed ({@link #pageGone}), its main frame detached (a frame swap Puppeteer missed) or its CDP session
+	 * closed. Only a new connection to the target recovers, and only while the target is still there.
 	 */
 	#lostPageReason(): string | undefined {
 		const page = this.#page;
 		if (!page || !this.#started) return undefined;
+		if (this.#pageGone !== undefined) return this.#pageGone;
 		if (page.isClosed()) return "its page closed";
 		const frame = page.mainFrame();
 		if (frame.detached) return "its main frame detached";
 		if (frame.client.detached) return "its CDP session closed";
 		return undefined;
+	}
+
+	/** What an `info` reply says of a page this worker lost: why, and whether the page itself closed. */
+	async #pageLostReport(): Promise<{ reason: string; closed: boolean } | undefined> {
+		// A relay detach gives its own report, to the next run.
+		if (this.#debuggerDetached !== undefined) return undefined;
+		const reason = this.#lostPageReason();
+		return reason === undefined ? undefined : { reason, closed: await this.#pageClosed() };
+	}
+
+	/**
+	 * Read what Chrome reported on the page before now. Chromium reports a renderer crash, and the end of a session, to
+	 * the page's sessions as it happens, and one connection keeps its order, so a report it sent before this reaches
+	 * the worker ahead of the answer to the command sent here. The browser answers `Target.getTargetInfo` itself, so a
+	 * renderer that is busy or held by a dialog does not delay it. The command's own failure is left to those reports
+	 * and to the next page call; `signal` ends the wait early.
+	 */
+	async #readPageReports(signal?: AbortSignal): Promise<void> {
+		const page = this.#page;
+		if (!page || page.isClosed()) return;
+		let client: CDPSession;
+		try {
+			client = page.mainFrame().client;
+		} catch {
+			return;
+		}
+		const answered = client.send("Target.getTargetInfo").then(
+			() => undefined,
+			() => undefined,
+		);
+		await (signal ? untilAborted(signal, () => answered).catch(() => undefined) : answered);
 	}
 
 	/**
