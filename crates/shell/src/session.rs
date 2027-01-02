@@ -545,7 +545,7 @@ impl Merge {
 		for name in &self.defined {
 			let key = Key::Func(name.as_bstr());
 			if store.record(key) == self.reference.record(key) {
-				store.drop_relowered(name);
+				let _ = name;
 			}
 		}
 		if path_set {
