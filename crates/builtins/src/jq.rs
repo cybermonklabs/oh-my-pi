@@ -2324,7 +2324,6 @@ mod read {
 				}
 			}
 			// What the reader held is now the value it gives ([`give`]).
-			self.reader.pos.held.set(0);
 			let value = match self.slurped.take() {
 				Some(Slurped::Text(text)) => Val::utf8_str(text),
 				Some(Slurped::Values(vals)) => Val::Arr(vals.into()),
