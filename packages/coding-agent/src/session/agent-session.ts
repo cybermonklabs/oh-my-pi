@@ -20205,15 +20205,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (plan.surplus.length === 0) return plan.deliver.map(({ record }) => record);
 		const sessionId = this.sessionId;
 		const store = (): readonly AgentMessage[] => {
-			const entryIds = plan.surplus.map(record =>
-				this.sessionManager.appendCustomMessage({
-					...(record as CustomMessage),
-					excludeFromContext: true,
-					display: false,
-				}),
-			);
-			commitRecordReceipts(plan.surplus);
-			const indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
+			const entryIds: string[] = [];
+			const stored: AgentMessage[] = [];
+			let indexId: string | undefined;
+			try {
+				for (const record of plan.surplus) {
+					const copy = { ...(record as CustomMessage), excludeFromContext: true, display: false };
+					entryIds.push(this.sessionManager.appendCustomMessage(copy));
+					stored.push(record);
+					// A sender that counts a message handled when its line ends (the Envoy plugin) hears it end here.
+					void this.#emitSessionEvent({ type: "message_start", message: copy }, { detachExtensions: true });
+					void this.#emitSessionEvent({ type: "message_end", message: copy }, { detachExtensions: true });
+				}
+				indexId = this.sessionManager.appendCustomEntry(QUEUED_INDEX_CUSTOM_TYPE, { entryIds });
+			} catch (error) {
+				logger.warn("Storing queued messages out of the context failed; the rest go into the request", {
+					stored: entryIds.length,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			commitRecordReceipts(stored);
+			const done = new Set(stored);
+			if (indexId === undefined) {
+				// A refused write: what is stored stays stored and is named by its entries; the rest goes as before.
+				const rest = [...records, ...notices].filter(record => !done.has(record));
+				if (stored.length === 0) return rest;
+				return [...rest, queuedDigestMessage(stored, 0, undefined, entryIds)];
+			}
 			const url = queuedReadUrl(indexId);
 			const delivered = plan.deliver.map(({ record, cutTo }) =>
 				cutTo === undefined ? record : cutQueuedRecord(record, cutTo, url),
@@ -20231,8 +20249,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (idle) return store();
 		return this.#messageEndPersistenceTail.then(() =>
-			// A move to another session took this one's queue with it.
-			this.#isDisposed || this.sessionId !== sessionId ? [] : store(),
+			// After a move to another session, or a dispose, the records go as before: none is lost here.
+			this.#isDisposed || this.sessionId !== sessionId ? [...records, ...notices] : store(),
 		);
 	}
 

@@ -184,6 +184,19 @@ describe("the cut record and the digest", () => {
 		expect(text.split("\n").length).toBeLessThanOrEqual(6);
 	});
 
+	it("says that a message held an image", () => {
+		const withImage: AgentMessage = {
+			...check(3),
+			content: [
+				{ type: "text", text: "screenshot" },
+				{ type: "image", data: "AAAA", mimeType: "image/png" },
+			],
+		} as AgentMessage;
+		const text = String(queuedDigestMessage([withImage, check(4)], 0, "idx8").content);
+		expect(text).toContain("1 of them held images");
+		expect(queuedText(cutQueuedRecord(withImage, 1, queuedReadUrl("idx8")))).toContain("It held 1 image");
+	});
+
 	it("names a sender and a kind for every record it lists", () => {
 		expect(queuedLabel(check(1))).toEqual({ sender: "github acme/widgets", kind: "check_run" });
 		expect(queuedLabel(irc("hi", { from: "Peer" }))).toEqual({ sender: "Peer", kind: "irc" });

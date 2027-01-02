@@ -1146,10 +1146,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 		const getEntry = manager.getEntry?.bind(manager);
 		const index = getEntry?.(indexId);
+		// An index lists what one digest stands for; a stored message's own entry (named when a write failed) reads alone.
 		const entryIds =
 			index?.type === "custom" && index.customType === QUEUED_INDEX_CUSTOM_TYPE && isRecord(index.data)
 				? index.data.entryIds
-				: undefined;
+				: index?.type === "custom_message" && index.excludeFromContext
+					? [indexId]
+					: undefined;
 		if (!Array.isArray(entryIds)) {
 			throw new Error(`history://current/queued/${indexId}: this session stores no queued messages under that id`);
 		}

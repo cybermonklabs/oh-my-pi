@@ -78,6 +78,12 @@ export function queuedText(record: AgentMessage): string {
 	return text;
 }
 
+/** How many images a record's content holds. */
+export function queuedImageCount(record: AgentMessage): number {
+	const content = (record as { content?: unknown }).content;
+	return Array.isArray(content) ? content.filter(part => isRecord(part) && part.type === "image").length : 0;
+}
+
 /** The value of `key:` among the first lines of an Envoy card, or undefined. */
 function envoyField(head: string, key: string): string | undefined {
 	const match = new RegExp(`^\\s+${key}: ?"?([^"\\n]*)"?$`, "m").exec(head);
@@ -125,7 +131,10 @@ export function queuedLabel(record: AgentMessage): { sender: string; kind: strin
 export function cutQueuedRecord(record: AgentMessage, tokens: number, readUrl: string): AgentMessage {
 	const text = queuedText(record);
 	const shown = text.slice(0, Math.max(0, tokens) * CHARS_PER_TOKEN);
-	const note = `\n\n[Cut: ${shown.length.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters shown. The whole text: read ${readUrl}]`;
+	const images = queuedImageCount(record);
+	const held =
+		images > 0 ? ` It held ${images} image${images === 1 ? "" : "s"}, kept in the session but not shown.` : "";
+	const note = `\n\n[Cut: ${shown.length.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters shown.${held} The whole text: read ${readUrl}]`;
 	return { ...record, content: shown + note } as AgentMessage;
 }
 
@@ -211,25 +220,34 @@ function topCounts(values: readonly string[]): string {
 export function queuedDigestMessage(
 	surplus: readonly AgentMessage[],
 	cutCount: number,
-	indexId: string,
+	indexId: string | undefined,
+	entryIds: readonly string[] = [],
 ): CustomMessage {
 	const labels = surplus.map(queuedLabel);
 	const times = surplus.map(record => record.timestamp).filter((time): time is number => typeof time === "number");
-	const url = queuedReadUrl(indexId);
+	const url = indexId === undefined ? undefined : queuedReadUrl(indexId);
 	const whole = surplus.length - cutCount;
 	const lines = [
 		`${surplus.length.toLocaleString("en-US")} queued message${surplus.length === 1 ? "" : "s"} did not fit this request${cutCount > 0 ? ` (${cutCount} shown above cut to its beginning)` : ""}: ${whole > 0 ? "they are not in the context" : "their whole texts are not in the context"}, but stored whole in this session.`,
 		`From: ${topCounts(labels.map(label => label.sender))}.`,
 		`Kinds: ${topCounts(labels.map(label => label.kind))}.`,
 		`Time: ${isoTime(Math.min(...times))} to ${isoTime(Math.max(...times))}.`,
-		`Read them with \`read ${url}\`: one document, in order, with a header line per message (sender, kind, time, entry id). Line ranges (\`${url}:1-200\`) and grep work on it.`,
+		url
+			? `Read them with \`read ${url}\`: one document, in order, with a header line per message (sender, kind, time, entry id). Line ranges (\`${url}:1-200\`) and grep work on it.`
+			: `Read each with \`read ${queuedReadUrl("<entry id>")}\`; entries: ${entryIds.join(", ")}.`,
 	];
+	const images = surplus.filter(record => queuedImageCount(record) > 0).length;
+	if (images > 0) {
+		lines.push(
+			`${images.toLocaleString("en-US")} of them held images: the session keeps them, but a read shows only the text.`,
+		);
+	}
 	return {
 		role: "custom",
 		customType: QUEUED_DIGEST_CUSTOM_TYPE,
 		content: lines.join("\n"),
 		display: true,
-		details: { index: indexId, count: surplus.length },
+		details: { index: indexId, count: surplus.length, ...(indexId === undefined && { entries: [...entryIds] }) },
 		attribution: "agent",
 		timestamp: Date.now(),
 	};

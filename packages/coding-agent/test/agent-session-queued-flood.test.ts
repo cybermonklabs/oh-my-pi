@@ -301,6 +301,127 @@ describe("AgentSession queued messages fit the window", () => {
 		}
 	});
 
+	/** The ids among `ids` that are in no request, not in the queue and not stored behind a digest. */
+	async function lostIds(current: AgentSession, mock: MockModel, ids: readonly number[], queue?: IrcBridge) {
+		const requests = mock.calls.slice(1).map(call => call.context.messages.map(textOf).join("\n"));
+		const urls = new Set(
+			requests.flatMap(request => [...request.matchAll(new RegExp(READ_URL, "g"))].map(m => m[0])),
+		);
+		// A digest written after a refused write names its stored entries one by one.
+		for (const request of requests) {
+			const named = /history:\/\/current\/queued\/<entry id>`; entries: ([^.\n]+)\./.exec(request)?.[1];
+			for (const id of named?.split(", ") ?? []) urls.add(`history://current/queued/${id}`);
+		}
+		const stored = (
+			await Promise.all([...urls].map(url => readQueued(current.sessionManager, tempDir.path(), url)))
+		).join("\n");
+		const queued = JSON.stringify(queue?.peekPending() ?? []);
+		return ids
+			.filter(index => {
+				const marker = `EVENT_${index}_START`;
+				return (
+					!requests.some(request => request.includes(marker)) &&
+					!queued.includes(marker) &&
+					!stored.includes(marker)
+				);
+			})
+			.map(index => `ev-${index}`);
+	}
+
+	it("delivers the drained records as before when the session moved while the step waited to store", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		let moved = false;
+		const drain = IrcBridge.prototype.drainPending;
+		spyOn(IrcBridge.prototype, "drainPending").mockImplementation(function (this: IrcBridge, options) {
+			const records = drain.call(this, options);
+			// After the step read the session id, before its wait to store ends.
+			if (records.length > 0 && !moved) queueMicrotask(() => (moved = true));
+			return records;
+		});
+		const { session, mock } = createSession({
+			during: async current => {
+				for (const index of ids)
+					await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+			},
+		});
+		const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(session), "sessionId")!.get!;
+		Object.defineProperty(session, "sessionId", {
+			configurable: true,
+			get(this: AgentSession) {
+				return moved ? "another-session" : own.call(this);
+			},
+		});
+		const unmove = setInterval(() => {
+			if (moved) {
+				Reflect.deleteProperty(session, "sessionId");
+				clearInterval(unmove);
+			}
+		}, 0);
+		await ends(session.prompt("go").then(() => session.waitForIdle()));
+		clearInterval(unmove);
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+	});
+
+	it("stores none twice and loses none when a write fails halfway", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		const { session, mock } = createSession({
+			during: async current => {
+				for (const index of ids)
+					await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+			},
+		});
+		const append = session.sessionManager.appendCustomMessage.bind(session.sessionManager);
+		let excluded = 0;
+		spyOn(session.sessionManager, "appendCustomMessage").mockImplementation(message => {
+			if (message.excludeFromContext && ++excluded === 5) throw new Error("the store refused the write");
+			return append(message);
+		});
+		await ends(session.prompt("go").then(() => session.waitForIdle()));
+
+		expect(await lostIds(session, mock, ids)).toEqual([]);
+		const storedIds = session.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom_message" && entry.customType === "envoy-message" && entry.excludeFromContext
+					? [(entry.details as { event_id: string }).event_id]
+					: [],
+			);
+		expect(storedIds).toHaveLength(4);
+		const requests = mock.calls.slice(1).map(call => call.context.messages.map(textOf).join("\n"));
+		for (const id of storedIds) {
+			const marker = `EVENT_${id.slice(3)}_START`;
+			expect(requests.some(request => request.includes(marker))).toBe(false);
+		}
+		// The digest names each stored entry, and each reads on its own.
+		const entryUrl = /history:\/\/current\/queued\/<entry id>`; entries: ([^.\n]+)\./.exec(requests.join("\n"));
+		const entries = entryUrl?.[1]?.split(", ") ?? [];
+		expect(entries).toHaveLength(4);
+		expect(
+			await readQueued(session.sessionManager, tempDir.path(), `history://current/queued/${entries[0]}`),
+		).toContain("_START");
+	});
+
+	it("ends the line of every stored card, as a sender that counts on message_end needs", async () => {
+		const ids = Array.from({ length: 30 }, (_, index) => index);
+		const { session } = createSession({
+			during: async current => {
+				for (const index of ids)
+					await current.sendCustomMessage(checkEvent(index, 120_000), { deliverAs: "aside" });
+			},
+		});
+		const ended = new Map<string, number>();
+		session.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "custom") return;
+			if (event.message.customType !== "envoy-message") return;
+			const id = (event.message.details as { event_id?: string } | undefined)?.event_id;
+			if (id) ended.set(id, (ended.get(id) ?? 0) + 1);
+		});
+		await ends(session.prompt("go").then(() => session.waitForIdle()));
+		expect(ids.filter(index => !ended.has(`ev-${index}`)).map(index => `ev-${index}`)).toEqual([]);
+		// One end per card, or two for the one card both stored whole and shown cut.
+		expect([...ended.values()].filter(count => count > 1).length).toBeLessThanOrEqual(1);
+	});
+
 	it("delivers a person's message whole from the middle of 1,200 small events", async () => {
 		const { session, mock } = createSession({
 			during: async current => {
