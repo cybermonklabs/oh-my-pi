@@ -24,8 +24,8 @@ import { useRouteRows } from "../helpers/model-route-rows";
 const rows = useRouteRows({ name: "async-result-evicted-delivery" });
 const parent = "GoneParent";
 const JOB_ID = "GoneJob";
-const MARK_A = "FIRST-JOB-RESULT-3141";
-const MARK_B = "LATER-JOB-RESULT-2718";
+const MARK_A = ["FIRST-JOB-RESULT", "3141"].join("-");
+const MARK_B = ["LATER-JOB-RESULT", "2718"].join("-");
 const RETENTION_MS = 150;
 
 afterEach(() => {
