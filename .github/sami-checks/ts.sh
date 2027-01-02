@@ -20,11 +20,12 @@
 #                         template's ${...}, one made through globalThis or a re-export, or a call's
 #                         cwd: option.
 #   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1, but
-#                         sql_files, in processes of at most 10 consecutive files, one unit read from all
-#                         of them
-#   ts.sh sql             coding-agent --isolate, sql_files in one process, one after another, against
+#                         sql_files, one file per process, one unit read from all of them
+#   ts.sh sql             coding-agent --isolate, sql_files one file per process, one after another, against
 #                         the server OMP_TEST_SQL_MYSQL_URL names
 #   ts.sh checkts         bun run check:ts
+# On this test-tool branch every unit of small, native, ca and sql runs one test file per `bun test` process
+# (perfile below), so that two trees' results compare file by file whatever files each tree adds.
 # SC_PLANT=ts-small or ts-native (the row of `small` or `native`) first puts that row's control in the
 # tree (sc.py plant: a failing test for each bun unit, and for ts-native a package the drift unit must
 # name), and each unit of the row must then read FAIL naming it.
@@ -69,7 +70,8 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	echo "BUN $row $unit exit=$rc ${secs}s $(grep -E '^Ran [0-9]+ tests? across' "$log" | tail -n 1)"
 	grep -E '^\(fail\)' "$log" | head -n 40 || true
 	local flaky left
-	mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$tool/known-failures.txt")
+	flaky=()
+	[ "$rc" = 0 ] || mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$tool/known-failures.txt")
 	for try in 1 2; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
@@ -101,6 +103,82 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	return "$rc"
 }
 
+# One unit as parts of one test file each: the files its `bun test` arguments select (a `./` path names a file, any
+# other word filters paths, no word takes every test file bun finds by name outside hidden directories and
+# node_modules and the [test] pathIgnorePatterns of the directory's bunfig.toml, as sc.py bun_test_selector and
+# bun_test_files model it), each run alone with the unit's flags, and the parts read as one unit by sc.py
+# bun-parts, as ts.sh ca reads its parts.
+perfile() { # <row> <unit> <dir> <bound seconds> <bun test args...>
+	local row=$1 unit=$2 dir=$3 bound=$4 a flags=() sel=() files=() results=() k part safe
+	shift 4
+	for a in "$@"; do
+		case $a in -*) flags+=("$a") ;; *) sel+=("$a") ;; esac
+	done
+	mapfile -t files < <(python3 - "$SC_TREE/$dir" ${sel[@]+"${sel[@]}"} <<'EOF'
+import os, re, sys, tomllib
+root, sel = sys.argv[1], sys.argv[2:]
+name = re.compile(r"(\.test|_test|\.spec|_spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$")
+paths = [w for w in sel if w.startswith("./")]
+filters = [w for w in sel if not w.startswith("./")]
+try:
+    ignore = tomllib.load(open(os.path.join(root, "bunfig.toml"), "rb")).get("test", {}).get("pathIgnorePatterns", [])
+except FileNotFoundError:
+    ignore = []
+def glob_re(g):
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif g[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif g[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(g[i]), i + 1
+    return re.compile(out + "$")
+ignored = [glob_re(g) for g in ([ignore] if isinstance(ignore, str) else ignore)]
+found, seen = [], set()
+if not paths:
+    for dp, dirs, fs in os.walk(root, followlinks=True):
+        real = os.path.realpath(dp)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "node_modules")
+        for f in fs:
+            rel = os.path.relpath(os.path.join(dp, f), root)
+            if any(r.match(rel) for r in ignored):
+                continue
+            if name.search(f) and (not filters or any(x in rel for x in filters)):
+                found.append("./" + rel)
+for p in sorted(paths or found):
+    print(p)
+EOF
+	)
+	echo "PERFILE $row $unit: ${#files[@]} files, one per process"
+	[ "${#files[@]}" -gt 0 ] || { echo "::error::the unit $row $unit selects no test file"; return 0; }
+	mkdir -p "$SC/parts"
+	for k in "${!files[@]}"; do
+		part="$unit file $((k + 1))/${#files[@]}"
+		# Each row by name: sc.py selftest reads the rows `one` runs from these lines.
+		case $row in
+		ts-small)
+			one ts-small "$part" "$dir" "$bound" ${flags[@]+"${flags[@]}"} "${files[$k]}" ;;
+		ts-native)
+			one ts-native "$part" "$dir" "$bound" ${flags[@]+"${flags[@]}"} "${files[$k]}" ;;
+		ts-sql)
+			one ts-sql "$part" "$dir" "$bound" ${flags[@]+"${flags[@]}"} "${files[$k]}" ;;
+		esac
+		safe=$(printf '%s' "$row-$part" | tr -c 'A-Za-z0-9_.-' '_')
+		mv "$SC/res/$safe.json" "$SC/parts/$safe.json"
+		results+=("$SC/parts/$safe.json")
+	done
+	safe=$(printf '%s' "$row-$unit" | tr -c 'A-Za-z0-9_.-' '_')
+	python3 "$tool/sc.py" bun-parts "$row" "$unit" "${results[@]}" > "$SC/res/$safe.json"
+	echo "BUN $row $unit exit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exit"))' "$SC/res/$safe.json") (${#files[@]} files, one per process)"
+}
+
 case $mode in
 webmcp-probe)
 	# A diagnostic, not a unit: test/tools/browser-webmcp.test.ts against the runner's own
@@ -118,12 +196,12 @@ webmcp-probe)
 	;;
 small)
 	while IFS=$'\t' read -r -a f; do
-		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
+		perfile ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
 	done < <(python3 "$tool/sc.py" ts-small)
 	;;
 native)
 	while IFS=$'\t' read -r -a f; do
-		one ts-native "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
+		perfile ts-native "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
 	done < <(python3 "$tool/sc.py" ts-native)
 	if timeout -k 10 120 python3 "$tool/sc.py" ts-drift "$SC_TREE" > "$SC/res/ts-native-drift.json"; then
 		python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("DRIFT", r["status"], r["note"]); [print(" ", f) for f in r["failures"]]' "$SC/res/ts-native-drift.json"
@@ -141,10 +219,8 @@ ca)
 		case " ${sql_files[*]} " in *" ${files[$i]} "*) continue ;; esac
 		mine+=("./${files[$i]}")
 	done
-	# At most 10 files share a process, as upstream's scripts/ci-test-ts.ts chunks the coding-agent suites: under
-	# --isolate a process keeps memory from every file it ran, and one over a whole shard grows to many GB, where the
-	# tests that bound the process's RSS or read a whole-heap snapshot fail and Bun aborts building one.
-	part_files=10
+	# One file per process on this test-tool branch (perfile's reason).
+	part_files=1
 	parts=$(((${#mine[@]} + part_files - 1) / part_files))
 	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files, in $parts processes (ts.sh sql runs ${sql_files[*]})"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
@@ -169,7 +245,7 @@ sql)
 	for file in "${sql_files[@]}"; do
 		[ -f "$SC_TREE/packages/coding-agent/$file" ] || { echo "::error::packages/coding-agent/$file, which ts.sh sql runs, is not in the tree"; exit 1; }
 	done
-	one ts-sql mysql packages/coding-agent 900 --isolate "${sql_files[@]/#/./}"
+	perfile ts-sql mysql packages/coding-agent 900 --isolate "${sql_files[@]/#/./}"
 	;;
 checkts)
 	s=$(date +%s)
