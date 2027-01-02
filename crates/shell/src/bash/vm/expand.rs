@@ -2563,7 +2563,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		if elems.iter().any(|e| {
 			e.key.is_none() && {
 				let w = &unit.words[e.value as usize];
-				w.braces.is_some() || w.reread.is_some()
+				(!true && w.braces.is_some()) || w.reread.is_some()
 			}
 		}) {
 			let plain: Vec<u32> = elems
