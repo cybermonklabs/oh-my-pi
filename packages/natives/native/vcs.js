@@ -4,35 +4,97 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadNative } from "./loader-state.js";
 
+/** How long a stopped command's processes have after SIGTERM before SIGKILL. */
+const STOP_GRACE_MS = 2_000;
+
 /**
  * Run a child process off the event loop, capturing its output as bytes. A
  * non-zero exit resolves, and a signal death resolves to `128 + signal` like a
- * shell; rejects only when the process could not be started.
+ * shell; rejects only when the process could not be started, or `signal` was
+ * aborted before it started. With a `signal` the process runs in a process
+ * group of its own (Windows: as a process tree): an abort stops the group with
+ * SIGTERM, then SIGKILL after {@link STOP_GRACE_MS}, and the result settles
+ * once the process exited and its output closed. A process that left the group
+ * and still holds the output is not waited for past the SIGKILL.
  * @param {string} command
  * @param {string[]} args
- * @param {{ cwd?: string; env?: Record<string, string | undefined> }} [options]
+ * @param {{ cwd?: string; env?: Record<string, string | undefined>; signal?: AbortSignal }} [options]
  * @returns {Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }>}
  */
 function runCommand(command, args, options = {}) {
+	const { signal } = options;
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	const { promise, resolve, reject } = Promise.withResolvers();
+	const group = signal !== undefined && process.platform !== "win32";
 	const child = childProcess.spawn(command, args, {
 		cwd: options.cwd,
 		env: options.env,
 		stdio: ["ignore", "pipe", "pipe"],
+		detached: group,
 	});
 	const stdout = [];
 	const stderr = [];
 	child.stdout?.on("data", chunk => stdout.push(chunk));
 	child.stderr?.on("data", chunk => stderr.push(chunk));
-	child.once("error", reject);
-	child.once("close", (code, signal) => {
+	let settled = false;
+	let killTimer;
+	let exited;
+	let forced = false;
+	const finish = (code, exitSignal) => {
+		if (settled) return;
+		settled = true;
+		signal?.removeEventListener("abort", stop);
+		clearTimeout(killTimer);
 		resolve({
-			exitCode: code ?? 128 + os.constants.signals[signal],
+			exitCode: code ?? 128 + os.constants.signals[exitSignal],
 			stdout: Buffer.concat(stdout),
 			stderr: Buffer.concat(stderr),
 		});
+	};
+	const stop = () => {
+		stopCommand(child, "SIGTERM", group);
+		killTimer = setTimeout(() => {
+			forced = true;
+			stopCommand(child, "SIGKILL", group);
+			child.stdout?.destroy();
+			child.stderr?.destroy();
+			if (exited) finish(...exited);
+		}, STOP_GRACE_MS);
+	};
+	signal?.addEventListener("abort", stop, { once: true });
+	child.once("error", error => {
+		if (settled) return;
+		settled = true;
+		signal?.removeEventListener("abort", stop);
+		clearTimeout(killTimer);
+		reject(error);
 	});
+	child.once("exit", (code, exitSignal) => {
+		exited = [code, exitSignal];
+		if (forced) finish(code, exitSignal);
+	});
+	child.once("close", finish);
 	return promise;
+}
+
+/**
+ * Send `signal` to a command {@link runCommand} started: to its process group
+ * when it has one, else on Windows to its process tree (`taskkill /T /F`), else
+ * to the process alone. A command that is gone already is left alone.
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {"SIGTERM" | "SIGKILL"} signal
+ * @param {boolean} group
+ */
+function stopCommand(child, signal, group) {
+	if (child.pid === undefined) return;
+	try {
+		if (group) process.kill(-child.pid, signal);
+		else if (process.platform === "win32") {
+			childProcess.spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" }).on("error", () => {});
+		} else child.kill(signal);
+	} catch {
+		// Exited already.
+	}
 }
 
 /**
@@ -194,13 +256,15 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 
 /**
  * Run Git's checkout hook in a newly created linked worktree, using the same
- * null old HEAD and branch-switch flag as `git worktree add`.
+ * null old HEAD and branch-switch flag as `git worktree add`. An abort of
+ * `signal` stops the hook and every process it started ({@link runCommand}).
  */
-export async function runPostCheckoutHook(worktreeRoot, head) {
+export async function runPostCheckoutHook(worktreeRoot, head, signal) {
 	const nullOid = "0".repeat(head.length);
-	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head);
+	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head, signal);
 	return runCommand("git", ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
 		cwd: worktreeRoot,
+		signal,
 	});
 }
 
@@ -223,7 +287,7 @@ async function gitPredatesHookRun() {
  * PATH, an empty GIT_PREFIX) and no stdin, and keep the hook's exit status
  * and output.
  */
-async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
+async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, signal) {
 	const configured = (
 		await runCommandText("git", ["config", "--path", "--get", "core.hooksPath"], { cwd: worktreeRoot })
 	).trim();
@@ -246,6 +310,7 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
 			GIT_PREFIX: "",
 			PATH: execPath ? `${execPath}:${process.env.PATH}` : process.env.PATH,
 		},
+		signal,
 	});
 }
 

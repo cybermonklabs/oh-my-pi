@@ -125,9 +125,11 @@ export interface SlashCommandRuntime {
 	 * Run `work`, a change of the session's workspace (`/move`, `/wt`, with a rollback, its recovery and `/wt`'s
 	 * post-checkout hook), as part of the session's lifecycle: the host ends the session only after it (ACP: a close or
 	 * the connection's teardown waits for it), refuses it on a session it already ends, and refuses a second one while
-	 * one runs. Absent: `work` runs as it is.
+	 * one runs. `work` gets a signal that aborts once the host ends the session: `work` stops then what it can stop
+	 * without leaving the workspace half-changed (`/wt`'s post-checkout hook and the rescan after it), so the session
+	 * ends without waiting for them. Absent: `work` runs as it is, with no signal.
 	 */
-	holdWorkspaceChange?: <T>(work: () => Promise<T>) => Promise<T>;
+	holdWorkspaceChange?: <T>(work: (ended: AbortSignal) => Promise<T>) => Promise<T>;
 	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
 	runLoopCommand?: (args: string) => LoopCommandResult;
 	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */

@@ -1104,4 +1104,254 @@ describe("an ACP server that drops one of its sessions", () => {
 			expect(writtenAtTeardown).toBe(true);
 		});
 	}, 60_000);
+
+	it("a session/close while /wt's post-checkout hook never exits stops the hook and ends the session without the rescan", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const [session] = roots;
+			if (!session) throw new Error("Expected an ACP session");
+			const worktree = workspace.join("home", "worktree");
+			await fs.mkdir(worktree, { recursive: true });
+			const hookReached = Promise.withResolvers<void>();
+			const hookEnded = Promise.withResolvers<void>();
+			let stopped = false;
+			let hookBegan = false;
+			let rescans = 0;
+			vi.spyOn(sessionWorktree, "createSessionWorktree").mockResolvedValue({
+				path: worktree,
+				branch: "feature",
+				sourceCwd: cwd,
+				baseCommit: "HEAD",
+				keptChanges: false,
+			});
+			// The hook never exits by itself: only a stop through its signal ends it.
+			vi.spyOn(vcs, "runPostCheckoutHook").mockImplementation(async (_root, _head, signal) => {
+				hookBegan = true;
+				hookReached.resolve();
+				signal?.addEventListener(
+					"abort",
+					() => {
+						stopped = true;
+						hookEnded.resolve();
+					},
+					{ once: true },
+				);
+				await hookEnded.promise;
+				return { exitCode: 143, stdout: new Uint8Array(), stderr: new Uint8Array() };
+			});
+			const rescan = session.refreshSkillsAndCommands.bind(session);
+			// The move into the worktree rescans too; only a rescan after the hook counts.
+			vi.spyOn(session, "refreshSkillsAndCommands").mockImplementation(async () => {
+				if (hookBegan) rescans++;
+				else await rescan();
+			});
+			const projectDir = getProjectDir();
+
+			try {
+				const prompt = acp.prompt({ sessionId, prompt: [{ type: "text", text: "/wt feature" }] });
+				prompt.catch(() => {});
+				await hookReached.promise;
+				const closing = acp.closeSession({ sessionId });
+				// A real bound, only for a close that waits for the hook to exit by itself: the close is done well
+				// within it.
+				const closed = await Promise.race([closing.then(() => true), Bun.sleep(5_000).then(() => false)]);
+				hookEnded.resolve();
+				await closing;
+				await prompt.catch(() => {});
+
+				expect(closed).toBe(true);
+				expect(stopped).toBe(true);
+				expect(rescans).toBe(0);
+				expect(session.isDisposed).toBe(true);
+			} finally {
+				hookEnded.resolve();
+				setProjectDir(projectDir);
+			}
+		});
+	}, 60_000);
+
+	it("a session/close while /wt's summary waits on a client that reads none of it ends the session without waiting for the summary", async () => {
+		await withServer(async ({ acp, cwd, roots, onSessionUpdate }) => {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const [session] = roots;
+			if (!session) throw new Error("Expected an ACP session");
+			const worktree = workspace.join("home", "worktree");
+			await fs.mkdir(worktree, { recursive: true });
+			vi.spyOn(sessionWorktree, "createSessionWorktree").mockResolvedValue({
+				path: worktree,
+				branch: "feature",
+				sourceCwd: cwd,
+				baseCommit: "HEAD",
+				keptChanges: false,
+			});
+			vi.spyOn(vcs, "runPostCheckoutHook").mockResolvedValue({
+				exitCode: 0,
+				stdout: new Uint8Array(),
+				stderr: new Uint8Array(),
+			});
+			const summaryReached = Promise.withResolvers<void>();
+			const clientReads = Promise.withResolvers<void>();
+			// The client reads nothing from the /wt summary on: that send settles only once the row lets it.
+			onSessionUpdate(async notification => {
+				const update = notification.update;
+				if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") return;
+				if (!update.content.text.startsWith(`Moved to worktree ${worktree}`)) return;
+				summaryReached.resolve();
+				await clientReads.promise;
+			});
+			const projectDir = getProjectDir();
+
+			try {
+				const prompt = acp.prompt({ sessionId, prompt: [{ type: "text", text: "/wt feature" }] });
+				prompt.catch(() => {});
+				await summaryReached.promise;
+				const closing = acp.closeSession({ sessionId });
+				// A real bound, only for a close that waits for the summary to be read: the close is done well within
+				// it.
+				const closed = await Promise.race([closing.then(() => true), Bun.sleep(5_000).then(() => false)]);
+				clientReads.resolve();
+				await closing;
+				await prompt.catch(() => {});
+
+				expect(closed).toBe(true);
+				expect(session.isDisposed).toBe(true);
+			} finally {
+				clientReads.resolve();
+				setProjectDir(projectDir);
+			}
+		});
+	}, 60_000);
+
+	it("a session/close while the session goes on under a new durable session: a load during the close and one after it open the new one", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			let holding = false;
+			const mcp = fakeMcpServers({ holdDisconnect: () => holding });
+			const { sessionId: handle } = await acp.newSession({ cwd, mcpServers: [clientServer] });
+			const [session] = roots;
+			if (!session) throw new Error("Expected an ACP session");
+			await acp.prompt({ sessionId: handle, prompt: [{ type: "text", text: "remember this" }] });
+			storedSessionsIn(workspace.join("sessions"));
+
+			holding = true;
+			const closing = acp.closeSession({ sessionId: handle });
+			await mcp.disconnecting;
+			holding = false;
+			// As an extension's ctx.newSession that commits while the close runs: the session goes on under a new
+			// durable id, with a conversation, and its notice finds the record no longer served.
+			await session.newSession();
+			session.sessionManager.appendMessage({ role: "user", content: "moved here", timestamp: Date.now() });
+			await session.sessionManager.ensureOnDisk();
+			await session.sessionManager.flush();
+			const movedTo = session.sessionManager.getSessionId();
+			expect(movedTo).not.toBe(handle);
+
+			const loading = acp.loadSession({ sessionId: handle, cwd, mcpServers: [] });
+			loading.catch(() => {});
+			try {
+				// A real wait, only for a load that does not wait for the close: it has looked the handle up within it.
+				await Bun.sleep(50);
+			} finally {
+				mcp.releaseDisconnect();
+			}
+			await closing;
+			await loading;
+			expect(roots.at(-1)?.sessionManager.getSessionId()).toBe(movedTo);
+
+			await acp.closeSession({ sessionId: handle });
+			await acp.loadSession({ sessionId: handle, cwd, mcpServers: [] });
+			expect(roots.at(-1)?.sessionManager.getSessionId()).toBe(movedTo);
+		});
+	}, 60_000);
+
+	it("a load whose reply waits on a model refresh that does not settle answers as for a closed session once its session closes, and the teardown does not wait for the refresh", async () => {
+		await withServer(async ({ acp, cwd }) => {
+			const { sessionId } = await acp.newSession({ cwd, mcpServers: [] });
+			const preparing = Promise.withResolvers<void>();
+			const releaseRefresh = Promise.withResolvers<void>();
+			let holdNext = false;
+			// Holds the next model refresh the server waits for, the one a load's reply waits for after its replay, as
+			// a provider whose catalog does not answer.
+			vi.spyOn(ModelRegistry.prototype, "awaitBackgroundRefresh").mockImplementation(async () => {
+				if (!holdNext) return;
+				holdNext = false;
+				preparing.resolve();
+				await releaseRefresh.promise;
+			});
+
+			try {
+				holdNext = true;
+				const outcome = acp.loadSession({ sessionId, cwd, mcpServers: [] }).then(
+					() => "served",
+					(error: unknown) => String(error),
+				);
+				await preparing.promise;
+				await acp.closeSession({ sessionId });
+				// A real wait, only for a load still waiting on the refresh: it has settled within the close.
+				const settled = await Promise.race([outcome, Bun.sleep(50).then(() => "still waiting on the refresh")]);
+				expect(settled).toContain(RequestError.resourceNotFound(sessionId).message);
+
+				// Nothing the connection's teardown waits for waits on the refresh either.
+				const tornDown = await Promise.race([acp.dispose().then(() => true), Bun.sleep(5_000).then(() => false)]);
+				expect(tornDown).toBe(true);
+			} finally {
+				releaseRefresh.resolve();
+			}
+		});
+	}, 60_000);
+
+	it("a cancel whose cleanup times out after its session closed and another load serves the handle leaves that load's session served", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			const { sessionId: handle } = await acp.newSession({ cwd, mcpServers: [] });
+			const [first] = roots;
+			if (!first) throw new Error("Expected an ACP session");
+			await acp.prompt({ sessionId: handle, prompt: [{ type: "text", text: "remember this" }] });
+			storedSessionsIn(workspace.join("sessions"));
+			acp.setCancelCleanupTimeoutForTesting(3_000);
+			// A run of the session's own whose abort never ends: the cancel's cleanup times out and closes the session.
+			Object.defineProperty(first, "isStreaming", { configurable: true, get: () => true });
+			const abort = vi.spyOn(first, "abort").mockImplementation(() => Promise.withResolvers<void>().promise);
+			let cancelled = false;
+			const cancelling = acp.cancel({ sessionId: handle }).then(() => {
+				cancelled = true;
+			});
+			// The cancel has started its abort: the session is idle again for its close.
+			Reflect.deleteProperty(first, "isStreaming");
+			abort.mockRestore();
+
+			await acp.closeSession({ sessionId: handle });
+			await acp.loadSession({ sessionId: handle, cwd, mcpServers: [] });
+			const second = roots.at(-1);
+			if (!second || second === first) throw new Error("Expected the load's own session");
+			expect(cancelled).toBe(false);
+			await cancelling;
+
+			expect(second.isDisposed).toBe(false);
+			await expect(
+				acp.prompt({ sessionId: handle, prompt: [{ type: "text", text: "still here" }] }),
+			).resolves.toMatchObject({ stopReason: "end_turn" });
+		});
+	}, 60_000);
+
+	it("a session that moved to a new durable session and then began a fresh provider session keeps its handle on the moved session after its close", async () => {
+		await withServer(async ({ acp, cwd, roots }) => {
+			const { sessionId: handle } = await acp.newSession({ cwd, mcpServers: [] });
+			const [session] = roots;
+			if (!session) throw new Error("Expected an ACP session");
+			await acp.prompt({ sessionId: handle, prompt: [{ type: "text", text: "remember this" }] });
+			storedSessionsIn(workspace.join("sessions"));
+			// As an extension's ctx.newSession: the session goes on under a new durable id, with a conversation.
+			await session.newSession();
+			session.sessionManager.appendMessage({ role: "user", content: "moved here", timestamp: Date.now() });
+			await session.sessionManager.ensureOnDisk();
+			await session.sessionManager.flush();
+			const movedTo = session.sessionManager.getSessionId();
+			// A fresh provider session: the session's provider id changes, its durable session does not.
+			expect(session.freshSession()).toBeDefined();
+			expect(session.sessionId).not.toBe(movedTo);
+
+			await acp.closeSession({ sessionId: handle });
+			await acp.loadSession({ sessionId: handle, cwd, mcpServers: [] });
+			expect(roots.at(-1)?.sessionManager.getSessionId()).toBe(movedTo);
+		});
+	}, 60_000);
 });

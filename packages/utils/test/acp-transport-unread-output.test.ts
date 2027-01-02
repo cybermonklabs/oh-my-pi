@@ -56,4 +56,44 @@ describe("an ACP JSON-RPC connection whose peer stops reading", () => {
 		expect(replayOutcome).toBe("Error: Connection closed");
 		expect(written).toEqual([{ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session-1" } }]);
 	});
+
+	it("rejects a write whose stream closes the connection inside write(), and every write after it", async () => {
+		const input = new TransformStream<AnyMessage, AnyMessage>();
+		// The connection the stream closes, once it exists.
+		const opened: { connection?: RpcConnection } = {};
+		let sinkWrites = 0;
+		// Sizing the first message closes the connection inside write() itself; the sink then settles no write.
+		const output = new WritableStream<AnyMessage>(
+			{
+				write() {
+					sinkWrites++;
+					return Promise.withResolvers<void>().promise;
+				},
+			},
+			{
+				highWaterMark: 1,
+				size() {
+					opened.connection?.close(new Error("peer gone"));
+					return 1;
+				},
+			},
+		);
+		const connection = new RpcConnection({ writable: output, readable: input.readable }, async () => ({}));
+		opened.connection = connection;
+		const outcome = (write: Promise<void>) =>
+			write.then(
+				() => "written",
+				(error: unknown) => String(error),
+			);
+		const first = outcome(connection.notify("session/update", { sessionId: "session-1" }));
+		const late = outcome(connection.notify("session/update", { sessionId: "session-1" }));
+		// A real wait, only for writes still pending: both have settled within it.
+		const settled = await Promise.race([
+			Promise.all([first, late]),
+			Bun.sleep(50).then(() => ["still pending", "still pending"]),
+		]);
+
+		expect(settled).toEqual(["Error: peer gone", "Error: peer gone"]);
+		expect(sinkWrites).toBeLessThanOrEqual(1);
+	});
 });

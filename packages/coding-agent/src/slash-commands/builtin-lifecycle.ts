@@ -347,8 +347,11 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 	return result;
 }
 
-/** Run `work`, a change of the session's workspace, so the host ends the session only after it. */
-function holdWorkspaceChange<T>(runtime: SlashCommandRuntime, work: () => Promise<T>): Promise<T> {
+/**
+ * Run `work`, a change of the session's workspace, so the host ends the session only after it; a host that holds it
+ * gives `work` a signal that aborts once it ends the session. Without one, `work` runs as it is, with no signal.
+ */
+function holdWorkspaceChange<T>(runtime: SlashCommandRuntime, work: (ended?: AbortSignal) => Promise<T>): Promise<T> {
 	return runtime.holdWorkspaceChange ? runtime.holdWorkspaceChange(work) : work();
 }
 
@@ -952,8 +955,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
 			}
 			// The whole change is held, the post-checkout hook and the rescan it runs included: the session ends only
-			// after them.
-			return await holdWorkspaceChange(runtime, async () => {
+			// after them. An end of the session stops the hook, with every process it started, and skips the rescan;
+			// the worktree and the move into it stay joined.
+			return await holdWorkspaceChange(runtime, async ended => {
 				let worktree: SessionWorktree;
 				try {
 					worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
@@ -973,9 +977,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 					);
 				}
 				await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
-				for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
-					// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
-					if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);
+				for (const warning of await runSessionWorktreeHook(worktree, runtime.session, ended)) {
+					// Cancelled while the hook ran (ACP has answered the prompt, and a late warning would land in the next
+					// turn), or the session ended: no warning.
+					if (!runtime.signal?.aborted && !ended?.aborted) await runtime.output(`Warning: ${warning}`);
 				}
 				return undefined;
 			});

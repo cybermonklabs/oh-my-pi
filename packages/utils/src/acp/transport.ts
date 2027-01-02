@@ -263,8 +263,15 @@ export class RpcConnection {
 		return write;
 	}
 
-	/** Settles as `work` does, or rejects once the connection closes first. */
+	/**
+	 * Settles as `work` does, or rejects once the connection closes first. The stream can close the connection inside
+	 * `write()` itself (its size strategy), before this listens: that close counts too.
+	 */
 	#untilClosed(work: Promise<void>): Promise<void> {
+		if (this.signal.aborted) {
+			void work.catch(() => {});
+			return Promise.reject(this.#closeReason);
+		}
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		const onClose = (): void => reject(this.#closeReason);
 		this.signal.addEventListener("abort", onClose, { once: true });

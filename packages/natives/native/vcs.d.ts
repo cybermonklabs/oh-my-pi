@@ -86,10 +86,15 @@ export declare function detachGitDir(
 /** Preserve isolation-local Git objects in the source without changing its refs or index. */
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
-/** Run Git's checkout hook in a new linked worktree and return its output and exit status. */
+/**
+ * Run Git's checkout hook in a new linked worktree and return its output and exit status. An abort of `signal` stops
+ * the hook and every process it started in its process group (SIGTERM, then SIGKILL after 2 s; Windows: its process
+ * tree) and resolves once they exited, as a signal death; an abort before the hook starts rejects.
+ */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,
 	head: string,
+	signal?: AbortSignal,
 ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
 
 /** Join patch fragments, preserving each part's trailing newline. */

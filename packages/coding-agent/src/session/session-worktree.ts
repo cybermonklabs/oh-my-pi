@@ -103,17 +103,19 @@ const HOOK_OUTPUT_TAIL_BYTES = 4096;
  * checkout, with the arguments `git worktree add` gives it, then has `session` rediscover skills and
  * slash commands so it sees what the hook added. An ovnfs checkout has its own git dir without
  * `hooks/`, so there only a hook found through `core.hooksPath` runs. Never throws: a failing hook
- * keeps the worktree and comes back as a display-ready warning.
+ * keeps the worktree and comes back as a display-ready warning. An abort of `signal` stops the hook
+ * with every process it started ({@link vcs.runPostCheckoutHook}) and skips the rescan.
  */
 export async function runSessionWorktreeHook(
 	worktree: SessionWorktree,
 	session: Pick<AgentSession, "isDisposed" | "refreshSkillsAndCommands">,
+	signal?: AbortSignal,
 ): Promise<string[]> {
 	// Without a `git` executable no hook can run: stay silent, as `/wt` was before it ran hooks.
 	if (!$which("git")) return [];
 	const warnings: string[] = [];
 	try {
-		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit);
+		const hook = await vcs.runPostCheckoutHook(worktree.path, worktree.baseCommit, signal);
 		if (hook.exitCode !== 0) {
 			// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
 			// them apart, and stderr's last line wins.
@@ -129,7 +131,7 @@ export async function runSessionWorktreeHook(
 		warnings.push(`post-checkout hook could not run: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	// The session can end while the hook runs.
-	if (!session.isDisposed) {
+	if (!session.isDisposed && !signal?.aborted) {
 		try {
 			await session.refreshSkillsAndCommands();
 		} catch (error) {

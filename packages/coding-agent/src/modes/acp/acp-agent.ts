@@ -1235,6 +1235,14 @@ export class AcpAgent implements Agent {
 	 * can have moved the handle to another durable session the lookup did not see ({@link #refusePublication}).
 	 */
 	readonly #handleVersions = new Map<string, number>();
+	/**
+	 * The last record published under each handle, until its retirement is done. Its session can change the durable
+	 * session the handle stands for until it is closed, also after the retirement unpublished it (an extension's
+	 * `newSession` that committed before the close and gives notice after): the retirement records where the handle
+	 * points once the session can change no more ({@link #releaseHandle}), and a load of the handle looks it up only
+	 * after that ({@link #findHandleSession}).
+	 */
+	readonly #handleOwners = new Map<string, ManagedSessionRecord>();
 	/** Set once the connection's teardown began ({@link dispose}): no open starts a factory, nor publishes, after it. */
 	#disposePromise: Promise<void> | undefined;
 	/**
@@ -1351,7 +1359,7 @@ export class AcpAgent implements Agent {
 		return await this.#answerOpen(
 			() => this.#createNewSessionRecord(params.cwd, params.mcpServers),
 			async record => {
-				await record.session.modelRegistry.awaitBackgroundRefresh();
+				await this.#awaitModelRefresh(record);
 				return {
 					sessionId: record.protocolSessionId,
 					configOptions: this.#buildConfigOptions(record.session),
@@ -1368,7 +1376,7 @@ export class AcpAgent implements Agent {
 			() => this.#reopenManagedSession(params.sessionId, params.cwd, params.mcpServers),
 			async record => {
 				await this.#replaySessionHistory(record);
-				await record.session.modelRegistry.awaitBackgroundRefresh();
+				await this.#awaitModelRefresh(record);
 				return {
 					configOptions: this.#buildConfigOptions(record.session),
 					modes: this.#buildModeState(record.session),
@@ -1405,7 +1413,7 @@ export class AcpAgent implements Agent {
 		return await this.#answerOpen(
 			() => this.#reopenManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []),
 			async record => {
-				await record.session.modelRegistry.awaitBackgroundRefresh();
+				await this.#awaitModelRefresh(record);
 				return {
 					configOptions: this.#buildConfigOptions(record.session),
 					modes: this.#buildModeState(record.session),
@@ -1420,7 +1428,7 @@ export class AcpAgent implements Agent {
 		return await this.#answerOpen(
 			() => this.#forkManagedSession(params),
 			async record => {
-				await record.session.modelRegistry.awaitBackgroundRefresh();
+				await this.#awaitModelRefresh(record);
 				return {
 					sessionId: record.protocolSessionId,
 					configOptions: this.#buildConfigOptions(record.session),
@@ -1938,12 +1946,19 @@ export class AcpAgent implements Agent {
 	 * `newSession`, before the client has the session id, so until the bootstrap guard opens lifetime
 	 * delivery the host reports nothing. The response carries the config `session_start` left,
 	 * `#emitBootstrapUpdates` the title and commands, and the extension still gets the output in its
-	 * result.
+	 * result. Once the session ends, a command waits for no report: each still goes out, but a client
+	 * that reads none of them holds neither the command's workspace change nor the session's end
+	 * ({@link #holdWorkspaceChange}).
 	 */
 	#slashCommandHost(record: ManagedSessionRecord, turn?: PromptTurnState): SlashCommandHost {
 		const deliver = async (send: () => Promise<void>): Promise<void> => {
-			if (turn) await this.#trackCommandDelivery(turn, send);
-			else if (record.lifetimeUpdatesReady) await send();
+			let delivery: Promise<void>;
+			if (turn) delivery = this.#trackCommandDelivery(turn, send);
+			else if (record.lifetimeUpdatesReady) delivery = send();
+			else return;
+			await untilAborted(record.ended.signal, delivery).catch((error: unknown) => {
+				if (!record.ended.signal.aborted) throw error;
+			});
 		};
 		const refreshCommands = () => deliver(() => this.#emitAvailableCommandsUpdate(record));
 		return {
@@ -2474,8 +2489,13 @@ export class AcpAgent implements Agent {
 		return record;
 	}
 
-	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
+	/**
+	 * The stored session behind `handle`: the session an extension moved it to, else the handle's own. A record that
+	 * served the handle and still retires records where the handle points once its session can change no more
+	 * ({@link #releaseHandle}): the lookup reads the handle map after that.
+	 */
 	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
+		await this.#handleOwners.get(handle)?.retirement?.catch(() => {});
 		await this.#handleWrites;
 		const moved = (await readAcpSessionHandles())[handle];
 		const stored =
@@ -2488,7 +2508,7 @@ export class AcpAgent implements Agent {
 	/** Persist which durable session `record`'s handle now stands for. */
 	#rememberHandleSession(record: ManagedSessionRecord): void {
 		const handle = record.protocolSessionId;
-		const sessionId = record.session.sessionId;
+		const sessionId = record.session.sessionManager.getSessionId();
 		this.#handleWrites = this.#handleWrites
 			.then(async () => {
 				const handles = await readAcpSessionHandles();
@@ -2575,6 +2595,20 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
+	 * Waits for the model refresh an open's reply reports, or for the end of `record`'s session, whichever comes first:
+	 * the refresh is shared and goes on for the other sessions, and the open of an ended session is refused as for a
+	 * session the server no longer serves, with no wait on model discovery ({@link #answerOpen}).
+	 */
+	async #awaitModelRefresh(record: ManagedSessionRecord): Promise<void> {
+		try {
+			await untilAborted(record.ended.signal, record.session.modelRegistry.awaitBackgroundRefresh());
+		} catch (error) {
+			this.#assertServed(record);
+			throw error;
+		}
+	}
+
+	/**
 	 * Opens a session with the connection's factory, readies it with `prepare`, and publishes its record; runs inside
 	 * {@link #open}. Once the connection's teardown has begun, no factory starts, and a session the factory made ends
 	 * ({@link #endSession}) instead of being readied or published.
@@ -2631,7 +2665,8 @@ export class AcpAgent implements Agent {
 		record.handleVersion = handleVersion;
 		// Registered before extensions start: a `session_start` handler can already replace the durable session. Only
 		// the record the server serves under the handle records where it points: an opening record may still lose the
-		// handle to a concurrent open, so its move is recorded once it is published, and a retired record's never.
+		// handle to a concurrent open, so its move is recorded once it is published, and a retiring record's once its
+		// retirement is done ({@link #releaseHandle}); a record that never won publication records none.
 		session.registerSessionChangeCallback(() => {
 			if (this.#sessions.get(record.protocolSessionId) === record) this.#rememberHandleSession(record);
 			else if (this.#opening.has(record)) record.handleMoved = true;
@@ -2689,6 +2724,9 @@ export class AcpAgent implements Agent {
 			this.#refusePublication(record);
 			this.#opening.delete(record);
 			this.#sessions.set(record.protocolSessionId, record);
+			// Owns the handle from here until its retirement is done: a durable session its own session commits
+			// meanwhile is where the handle points, also when the notice comes after a close unpublished it.
+			this.#handleOwners.set(record.protocolSessionId, record);
 			this.#handleVersions.set(
 				record.protocolSessionId,
 				(this.#handleVersions.get(record.protocolSessionId) ?? 0) + 1,
@@ -4602,7 +4640,8 @@ export class AcpAgent implements Agent {
 	 * at once, and the whole retirement (the cancel of its prompt, with `cancel` as the reason, the wait for a
 	 * command's workspace change unless that command itself ends the session, the MCP disconnect and the session's
 	 * close, with `end` as its dispose options) is held in {@link #lifecycleWork} from that moment, so a teardown that
-	 * begins later waits for all of it. Every later call gets that same retirement.
+	 * begins later waits for all of it. Every later call gets that same retirement. Once it is done, the record that
+	 * last served its handle records where the handle points ({@link #releaseHandle}).
 	 */
 	#retire(record: ManagedSessionRecord, options: RetireOptions = {}): Promise<void> {
 		if (record.retirement) return record.retirement;
@@ -4613,8 +4652,19 @@ export class AcpAgent implements Agent {
 		// claim.
 		const retired = Promise.withResolvers<void>();
 		record.retirement = this.#track(retired.promise);
-		retired.resolve(this.#runRetirement(record, options));
+		retired.resolve(this.#runRetirement(record, options).finally(() => this.#releaseHandle(record)));
 		return record.retirement;
+	}
+
+	/**
+	 * Records where `record`'s handle points once its session can change no more, when `record` is the last record
+	 * published under it ({@link #handleOwners}): a change its session committed while the retirement ran counts,
+	 * though its notice found the record unpublished. A record that never won publication records nothing.
+	 */
+	#releaseHandle(record: ManagedSessionRecord): void {
+		if (this.#handleOwners.get(record.protocolSessionId) !== record) return;
+		this.#handleOwners.delete(record.protocolSessionId);
+		this.#rememberHandleSession(record);
 	}
 
 	async #runRetirement(record: ManagedSessionRecord, options: RetireOptions): Promise<void> {
@@ -4713,16 +4763,18 @@ export class AcpAgent implements Agent {
 	 * post-checkout hook), as part of the session's lifecycle: a retirement another caller claims meanwhile ends the
 	 * session only after it, and the connection's teardown waits for it. None starts on a retired session or once the
 	 * teardown has begun, and one runs at a time: a second would move the session under the first's rollback, and a
-	 * retirement the first claims for its own failure does not wait for a change it did not make.
+	 * retirement the first claims for its own failure does not wait for a change it did not make. `work` gets a signal
+	 * that aborts when the session ends: what it can stop without leaving the workspace half-changed (the
+	 * post-checkout hook, the rescan after it) stops then, so a retirement waits only for the change itself.
 	 */
-	#holdWorkspaceChange<T>(record: ManagedSessionRecord, work: () => Promise<T>): Promise<T> {
+	#holdWorkspaceChange<T>(record: ManagedSessionRecord, work: (ended: AbortSignal) => Promise<T>): Promise<T> {
 		if (record.retirement || this.#disposePromise) {
 			return Promise.reject(record.closedError ?? RequestError.resourceNotFound(record.protocolSessionId));
 		}
 		if (record.workspaceChange) {
 			return Promise.reject(new Error("Another /move or /wt of this session is still running"));
 		}
-		const change = this.#track(work());
+		const change = this.#track(work(record.ended.signal));
 		const settled = change.then(
 			() => {},
 			() => {},
