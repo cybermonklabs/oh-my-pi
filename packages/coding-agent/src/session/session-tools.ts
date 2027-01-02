@@ -238,6 +238,7 @@ export type SystemPromptRebuilder = (
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
 	carriedRecalls?: readonly string[],
+	callableToolNames?: readonly string[],
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -2588,6 +2589,7 @@ export class SessionTools {
 		activeToolNames: string[],
 		candidate: PromptSurface,
 		signature: string,
+		callableToolNames: readonly string[] = activeToolNames,
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
@@ -2598,6 +2600,7 @@ export class SessionTools {
 				this.#toolCommands,
 				candidate.hiddenSkillNames,
 				this.#carriedRecalls(),
+				callableToolNames,
 			),
 		);
 		return { built, candidate, signature, activeToolNames };
@@ -3565,11 +3568,13 @@ export class SessionTools {
 
 	/**
 	 * Renders the live instructions with the surface the current head's prompt was rendered with, where the head may
-	 * hold a prompt change its model was not told, and prepares the notice of it. The render lists the tools the head's
-	 * prompt was rendered with, or the live tools on a model that reads its input append-only, which takes a new head
-	 * only at a compaction. The caller holds the tool registry's mutation lock. An earlier preparation's notice stays
-	 * takeable until this one has its own: a turn start or a step that comes while this renders takes that one. The
-	 * rendered prompt is kept for a turn's section notice ({@link #liveBasePrompt}).
+	 * hold a prompt change its model was not told, and prepares the notice of it. On a model that reads its input
+	 * append-only, which takes a new head only at a compaction, the render is for the live tools. Elsewhere it lists the
+	 * tools the head's prompt was rendered with, and its memory and auto-learn guidance name the tools the head declares
+	 * that are still live: a carried tool change has the head declare the live tools, and a change held for the next
+	 * refresh adds none to what it declares. The caller holds the tool registry's mutation lock. An earlier
+	 * preparation's notice stays takeable until this one has its own: a turn start or a step that comes while this
+	 * renders takes that one. The rendered prompt is kept for a turn's section notice ({@link #liveBasePrompt}).
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
 		this.#liveBasePrompt = undefined;
@@ -3581,10 +3586,16 @@ export class SessionTools {
 		try {
 			// Skills as they were when the render began: one a change adds meanwhile is told again, never lost.
 			const skillsByName = new Map(this.#skills.map(skill => [skill.name, skill]));
-			const toolNames = isAppendOnlyModel(this.#host.model())
-				? this.getActiveToolNames()
-				: [...head.promptToolNames];
-			const rendered = await this.#renderHead(toolNames, head.surface, head.signature ?? "");
+			const live = this.getActiveToolNames();
+			const liveNames = new Set(live);
+			const rendered = isAppendOnlyModel(this.#host.model())
+				? await this.#renderHead(live, head.surface, head.signature ?? "")
+				: await this.#renderHead(
+						[...head.promptToolNames],
+						head.surface,
+						head.signature ?? "",
+						head.activeToolNames.filter(name => liveNames.has(name)),
+					);
 			if (!rendered) return;
 			const mask = this.#host.sessionManager.storeMask();
 			// The skills the rendered text lists; without the render's sources the notice records none.

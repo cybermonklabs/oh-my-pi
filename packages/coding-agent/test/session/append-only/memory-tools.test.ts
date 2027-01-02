@@ -1,21 +1,30 @@
-import { expect } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { textOf } from "../../helpers/anthropic-gateway";
 import { memoryBlock, namedBuiltinTools } from "../../helpers/prompt-tool-names";
 import {
 	APPEND_ONLY_TARGETS,
+	call,
+	captureRequests,
+	changePersonality,
 	defaultSettings,
 	inventory,
 	leadingDeveloperTexts,
 	logical,
+	ROW_TIMEOUT_MS,
 	type RecordedRequest,
+	TARGETS,
+	toolNames,
 	type WireRequest,
+	withSession,
+	writeModels,
 } from "./harness";
 
 const MEMORY_TOOLS = ["recall", "reflect", "retain"];
-const PROMPT_CHANGE_NOTICE = '<system-notice id="system-prompt-change">';
+const PROMPT_CHANGE_NOTICE = /<system-notice id="system-prompt-change">[\s\S]*?<\/system-notice>/g;
+const WARM_TARGETS = TARGETS.filter(target => !APPEND_ONLY_TARGETS.some(append => append.name === target.name));
 
 function memorySettings(dir: TempDir): Settings {
 	return Settings.isolated({
@@ -44,15 +53,24 @@ function callableTools(session: AgentSession): PromptTools {
 	};
 }
 
-function promptTools(request: WireRequest): PromptTools {
-	const notice = request.input?.findLast(
-		item => item.role === "developer" && textOf(item.content).startsWith(PROMPT_CHANGE_NOTICE),
-	);
-	const prompt = notice ? textOf(notice.content) : leadingDeveloperTexts(request).join("\n\n");
+function effectivePrompt(request: WireRequest): string {
+	const items = request.messages ?? request.input ?? [];
+	const notice = items.flatMap(item => textOf(item.content).match(PROMPT_CHANGE_NOTICE) ?? []).at(-1);
+	if (notice) return notice;
+	if (request.messages) return textOf(request.system);
+	return [textOf(request.instructions), ...leadingDeveloperTexts(request).map(textOf)].filter(Boolean).join("\n\n");
+}
+
+function promptMemoryTools(prompt: string): string[] {
 	const named = new Set(namedBuiltinTools(memoryBlock(prompt)));
+	return MEMORY_TOOLS.filter(name => named.has(name));
+}
+
+function promptTools(request: WireRequest): PromptTools {
+	const prompt = effectivePrompt(request);
 	const inventory = /^# Tool Inventory\n([^\n]+)/m.exec(prompt)?.[1];
 	if (inventory === undefined) throw new Error("the prompt has no tool inventory");
-	return { memory: MEMORY_TOOLS.filter(name => named.has(name)), inventory: inventory.split(", ").toSorted() };
+	return { memory: promptMemoryTools(prompt), inventory: inventory.split(", ").toSorted() };
 }
 
 function expectPromptsFollow(requests: RecordedRequest[], callable: PromptTools[]): void {
@@ -137,3 +155,66 @@ inventory(
 	},
 	APPEND_ONLY_TARGETS,
 );
+
+for (const target of WARM_TARGETS) {
+	for (const restore of [false, true]) {
+		for (const personality of [false, true]) {
+			it(
+				`the memory tools a held prompt names are the ones its request declares and runs, with retain ${restore ? "restored" : "withdrawn"}${personality ? " beside a personality change" : ""} / ${target.name}`,
+				async () => {
+					using dir = TempDir.createSync("@pi-memory-tools-");
+					await writeModels(dir, target);
+					const capture = captureRequests((request, turn, messages) =>
+						restore && turn === 2 && toolNames(request).includes("retain")
+							? call(turn, messages, "retain", {
+									i: "Keep a record",
+									items: [{ content: "Scratch verification fact." }],
+								})
+							: undefined,
+					);
+					const realNow = Date.now.bind(Date);
+					const clock = vi.spyOn(Date, "now");
+					const callable: string[][] = [];
+					try {
+						await withSession(
+							dir,
+							target,
+							{ settings: memorySettings(dir), toolNames: ["read", ...MEMORY_TOOLS] },
+							async fixture => {
+								const { session, setClock } = fixture;
+								const roster = session.getEnabledToolNames();
+								const withoutRetain = roster.filter(name => name !== "retain");
+								if (restore) await session.setActiveToolsByName(withoutRetain);
+								callable.push(callableTools(session).memory);
+								await session.prompt("First turn.");
+								setClock(1);
+								await session.setActiveToolsByName(restore ? roster : withoutRetain);
+								if (personality) await changePersonality(fixture);
+								callable.push(callableTools(session).memory);
+								await session.prompt("Second turn.");
+								expect(session.headChangeHeld, "the prompt was refreshed before the second turn").toBe(true);
+								const result = session.messages.find(
+									message => message.role === "toolResult" && message.toolName === "retain",
+								);
+								if (result) expect(result).toMatchObject({ isError: false });
+							},
+							minutes => clock.mockImplementation(() => realNow() + minutes * 60_000),
+						);
+						expect(capture.errors).toEqual([]);
+						const requests = capture.requests.filter(request => !request.compact).map(request => request.logical);
+						const declaredAndCallable = requests.map((request, index) =>
+							(callable[Math.min(index, 1)] ?? []).filter(name => toolNames(request).includes(name)),
+						);
+						expect(requests.map(request => promptMemoryTools(effectivePrompt(request)))).toEqual(
+							declaredAndCallable,
+						);
+					} finally {
+						clock.mockRestore();
+						capture.restore();
+					}
+				},
+				ROW_TIMEOUT_MS,
+			);
+		}
+	}
+}
