@@ -113,6 +113,7 @@ mod zsh_compctl;
 mod zsh_cond;
 mod zsh_history;
 mod zsh_jobs;
+mod zsh_kill_traps;
 mod zsh_mod_attr;
 mod zsh_mod_cap;
 mod zsh_mod_curses;
