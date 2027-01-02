@@ -440,9 +440,39 @@ impl LatestImage {
 	/// fork, and the later write wins.
 	pub fn adopt(&self, base: &Image, state: &Image) {
 		let mut changes = state.store.image().diff(base.store.image());
-		changes.retain(carried);
-		if changes.is_empty() {
+		changes.retain(|key| carried(key) && !lowered_again_only(key, &base.store, &state.store));
+		// Functions the fork defined or removed after a call lowered their
+		// body again before it started: no longer a call's write in the
+		// session either, though a definition that put back the record the
+		// fork started from changes nothing to carry.
+		let defined: Vec<(BString, Option<Record>)> = base
+			.store
+			.relowered_names()
+			.filter(|name| !state.store.relowered(name))
+			.map(|name| (name.clone(), state.store.record(Key::Func(name.as_bstr())).cloned()))
+			.collect();
+		if changes.is_empty() && defined.is_empty() {
 			return;
+		}
+		// Functions carried whose body the fork changed and whose record its
+		// store still notes as a call's write (a write of their attributes
+		// alone keeps the note): a call's write in the session too. A change
+		// of attributes alone leaves the session's note as it is.
+		let mut noted = Vec::new();
+		let mut attrs_only = Vec::new();
+		for (key, record) in changes.changes() {
+			let (Key::Func(name), Some(record)) = (key, record) else {
+				continue;
+			};
+			if base
+				.store
+				.record(key)
+				.is_some_and(|old| same_body(old, record))
+			{
+				attrs_only.push(BString::from(&name[..]));
+			} else if state.store.relowered(name) {
+				noted.push(BString::from(&name[..]));
+			}
 		}
 		let units = changes
 			.records()
@@ -455,7 +485,14 @@ impl LatestImage {
 			})
 			.collect();
 		let mut latest = self.slot.lock();
-		let merge = Merge { changes, units, reference: latest.image.store.clone() };
+		let merge = Merge {
+			changes,
+			units,
+			defined,
+			noted,
+			attrs_only,
+			reference: latest.image.store.clone(),
+		};
 		let mut view = MemStore::clone(&merge.reference);
 		merge.apply(&mut view);
 		latest.image.store = Arc::new(view);
@@ -500,12 +537,21 @@ impl Latest {
 /// Fork changes adopted into a session ([`LatestImage::adopt`]).
 struct Merge {
 	/// What the fork changed of the state a session carries ([`carried`]).
-	changes:   ImageDiff,
+	changes:    ImageDiff,
 	/// The compiled bodies of the functions among them, so the session keeps
 	/// their line numbers.
-	units:     Vec<(UnitId, Vec<u8>)>,
+	units:      Vec<(UnitId, Vec<u8>)>,
+	/// Functions whose record the fork wrote after a call that lowered the
+	/// body again wrote it ([`MemStore::relowered`]), with the record the
+	/// fork left: a definition's now, where the session holds that record.
+	defined:    Vec<(BString, Option<Record>)>,
+	/// Functions among the changes whose body is still a call's write.
+	noted:      Vec<BString>,
+	/// Functions among the changes whose attributes alone changed: the
+	/// session keeps its note on them.
+	attrs_only: Vec<BString>,
 	/// The session's state ([`LatestImage::get`]) when the fork ended.
-	reference: Arc<MemStore>,
+	reference:  Arc<MemStore>,
 }
 
 impl Merge {
@@ -520,7 +566,16 @@ impl Merge {
 			}
 			match record {
 				// The record came from a store under this key, so it fits.
-				Some(record) => drop(store.put_out_of_band(key, record.clone())),
+				Some(record) => {
+					let kept = matches!(key, Key::Func(name)
+						if store.relowered(name) && self.attrs_only.iter().any(|n| n[..] == name[..]));
+					drop(store.put_out_of_band(key, record.clone()));
+					if let Key::Func(name) = key
+						&& (kept || self.noted.iter().any(|n| n[..] == name[..]))
+					{
+						crate::bash::StateStore::note_relowered(store, name);
+					}
+				},
 				None => store.del_out_of_band(key),
 			}
 			path_set |= matches!(key, Key::Var(name) if resets_hash(name));
@@ -528,6 +583,14 @@ impl Merge {
 		for (unit, blob) in &self.units {
 			// A memory store's blob writes cannot fail.
 			drop(store.put_blob(BlobSlot::Unit(*unit), blob));
+		}
+		for (name, left) in &self.defined {
+			let key = Key::Func(name.as_bstr());
+			if store.record(key) == self.reference.record(key)
+				&& matches!((store.record(key), left), (Some(now), Some(left)) if same_body(now, left))
+			{
+				store.drop_relowered(name);
+			}
 		}
 		if path_set {
 			flush_hash(store);
@@ -577,6 +640,49 @@ fn carried(key: Key<'_>) -> bool {
 		| Key::Scope(_)
 		| Key::Local { .. }
 		| Key::BgPid(_) => false,
+	}
+}
+
+/// Whether function records `a` and `b` differ at most in their
+/// attributes: the same body, from the same text.
+fn same_body(a: &Record, b: &Record) -> bool {
+	match (a, b) {
+		(Record::Func { attrs, .. }, Record::Func { .. }) => {
+			let mut b = b.clone();
+			if let Record::Func { attrs: other, .. } = &mut b {
+				*other = *attrs;
+			}
+			*a == b
+		},
+		_ => false,
+	}
+}
+
+/// Whether a fork's change to `key` is only a call lowering a function's
+/// body again from its text (the stored body was unusable): the fork's
+/// store noted the record's last write as that ([`MemStore::relowered`]),
+/// and the record names another unit with nothing else changed. Not
+/// carried, as a call is not a definition: carried, it would replace a
+/// definition the session made after the fork started. Any definition in
+/// the fork after the call drops the note and is carried.
+fn lowered_again_only(key: Key<'_>, base: &MemStore, state: &MemStore) -> bool {
+	let Key::Func(name) = key else {
+		return false;
+	};
+	if !state.relowered(name) {
+		return false;
+	}
+	match (base.record(key), state.record(key)) {
+		(Some(old @ Record::Func { unit: was, .. }), Some(new @ Record::Func { unit: now, .. }))
+			if was != now =>
+		{
+			let mut new = new.clone();
+			if let Record::Func { unit, .. } = &mut new {
+				*unit = *was;
+			}
+			new == *old
+		},
+		_ => false,
 	}
 }
 
@@ -4148,5 +4254,253 @@ mod tests {
 		}
 		assert!(!reach(libc::EMFILE), "EMFILE proves nothing, even for the reaped child");
 		assert!(matches!(crate::sys::proc::read(pid), Ok(None)), "the reaped child");
+	}
+
+	/// Function `f`'s record in bash: canonical text `text`, unit id all
+	/// `unit` bytes.
+	fn func_record(unit: u8, text: &str) -> Record {
+		Record::Func {
+			mode:   crate::bash::ModeId::Bash,
+			sticky: None,
+			source: BString::from(text).into(),
+			unit:   UnitId([unit; 32]),
+			attrs:  crate::bash::store::Attrs::default(),
+			file:   BString::default(),
+		}
+	}
+
+	/// Write `rec` as function `f`'s record.
+	fn put_func(store: &mut MemStore, rec: Record) {
+		store
+			.apply(crate::bash::store::Change::Put(Key::Func("f".into()), rec))
+			.unwrap();
+	}
+
+	/// The store of a session at `later` once it took the changes of
+	/// `fork`, a fork that started from `base`.
+	fn adopted(base: &MemStore, later: &MemStore, fork: &MemStore) -> MemStore {
+		let image = |store: &MemStore| Image { store: Arc::new(store.clone()), jobs: Vec::new() };
+		let latest = LatestImage::new(later, Vec::new(), Waker::noop().clone());
+		latest.adopt(&image(base), &image(fork));
+		let mut store = later.clone();
+		latest.publish(&mut store, Vec::new());
+		store
+	}
+
+	const TEXT_A: &str = "f () \n{ \n    echo a\n}";
+	const TEXT_B: &str = "f () \n{ \n    echo b\n}";
+	const TEXT_C: &str = "f () \n{ \n    echo c\n}";
+
+	/// A fork whose only change to `f` is a call lowering its body again (its
+	/// store notes that write as a call) carries nothing back: a definition
+	/// the session made after the fork started stays. A fork that defined `f`
+	/// carries it: after such a call (the definition drops the note, as zsh's
+	/// `functions[f]=$saved` does), with only the unit changed and no call,
+	/// and with another text.
+	#[test]
+	fn a_function_a_fork_only_lowered_again_is_not_carried() {
+		let mut base = MemStore::new();
+		put_func(&mut base, func_record(1, TEXT_A));
+		let mut later = base.clone();
+		put_func(&mut later, func_record(3, TEXT_C));
+		// Each fork: its writes of `f` (the record, and whether a call that
+		// lowered the body again wrote it), and whether the session takes it.
+		for (writes, carried) in [
+			(vec![(func_record(2, TEXT_A), true)], false),
+			(vec![(func_record(2, TEXT_A), true), (func_record(2, TEXT_A), false)], true),
+			(vec![(func_record(2, TEXT_A), false)], true),
+			(vec![(func_record(4, TEXT_B), false)], true),
+		] {
+			let mut fork = base.clone();
+			for (rec, call) in writes.iter().cloned() {
+				put_func(&mut fork, rec);
+				if call {
+					fork.note_relowered(b"f");
+				}
+			}
+			let want = if carried {
+				writes.last().expect("a write").0.clone()
+			} else {
+				func_record(3, TEXT_C)
+			};
+			let store = adopted(&base, &later, &fork);
+			let calls: Vec<bool> = writes.iter().map(|(_, call)| *call).collect();
+			assert_eq!(
+				store.record(Key::Func("f".into())),
+				Some(&want),
+				"writes by a call: {calls:?}"
+			);
+		}
+	}
+
+	/// A fork of a fork: the outer fork's `f` is a call's write (noted) when
+	/// the inner fork starts, and the inner fork defines `f` again to that
+	/// same record, a write its changes leave out: the outer fork's note
+	/// goes, and the session takes the outer fork's `f` over its own later
+	/// one. Control: an inner fork that does not write `f` leaves the note,
+	/// and the session keeps its `f`. An inner fork that sets an attribute
+	/// of `f` hands the note back with it.
+	#[test]
+	fn a_fork_of_a_fork_that_defines_a_function_again_carries_it() {
+		let mut base = MemStore::new();
+		put_func(&mut base, func_record(1, TEXT_A));
+		let mut later = base.clone();
+		put_func(&mut later, func_record(3, TEXT_C));
+		let mut outer = base.clone();
+		put_func(&mut outer, func_record(2, TEXT_A));
+		outer.note_relowered(b"f");
+		for defines in [true, false] {
+			let mut inner = outer.clone();
+			if defines {
+				put_func(&mut inner, func_record(2, TEXT_A));
+			}
+			let outer_now = adopted(&outer, &outer, &inner);
+			assert_eq!(outer_now.record(Key::Func("f".into())), Some(&func_record(2, TEXT_A)));
+			assert_eq!(outer_now.relowered(b"f"), !defines, "the inner fork defines f: {defines}");
+			let want = if defines {
+				func_record(2, TEXT_A)
+			} else {
+				func_record(3, TEXT_C)
+			};
+			let store = adopted(&base, &later, &outer_now);
+			assert_eq!(
+				store.record(Key::Func("f".into())),
+				Some(&want),
+				"the inner fork defines f: {defines}"
+			);
+		}
+		// The inner fork sets an attribute of `f` (an attribute write keeps
+		// the note): the outer fork takes it and keeps its note, so when it
+		// clears the attribute again the session keeps its own `f`.
+		let traced = match func_record(2, TEXT_A) {
+			Record::Func { mode, sticky, source, unit, attrs, file } => {
+				let attrs = attrs.with(crate::bash::store::Attrs::TRACE);
+				Record::Func { mode, sticky, source, unit, attrs, file }
+			},
+			other => other,
+		};
+		let mut inner = outer.clone();
+		put_func(&mut inner, traced.clone());
+		inner.note_relowered(b"f");
+		let mut outer_now = adopted(&outer, &outer, &inner);
+		assert_eq!(outer_now.record(Key::Func("f".into())), Some(&traced));
+		assert!(outer_now.relowered(b"f"), "the attribute write keeps the note");
+		put_func(&mut outer_now, func_record(2, TEXT_A));
+		outer_now.note_relowered(b"f");
+		let store = adopted(&base, &later, &outer_now);
+		assert_eq!(store.record(Key::Func("f".into())), Some(&func_record(3, TEXT_C)));
+		// The outer fork defines `f` again to the same record (no note) and
+		// the inner one sets an attribute, or the other way round: the
+		// definition stands, and the session takes it once the attribute is
+		// cleared again.
+		for outer_defines in [true, false] {
+			let mut outer_now = outer.clone();
+			let mut inner = outer.clone();
+			if outer_defines {
+				put_func(&mut outer_now, func_record(2, TEXT_A));
+				put_func(&mut inner, traced.clone());
+				inner.note_relowered(b"f");
+			} else {
+				put_func(&mut inner, func_record(2, TEXT_A));
+				put_func(&mut outer_now, traced.clone());
+				outer_now.note_relowered(b"f");
+			}
+			let mut merged = adopted(&outer, &outer_now, &inner);
+			assert!(!merged.relowered(b"f"), "the outer fork defines f: {outer_defines}");
+			let noted = merged.relowered(b"f");
+			put_func(&mut merged, func_record(2, TEXT_A));
+			if noted {
+				merged.note_relowered(b"f");
+			}
+			let store = adopted(&base, &later, &merged);
+			assert_eq!(
+				store.record(Key::Func("f".into())),
+				Some(&func_record(2, TEXT_A)),
+				"the outer fork defines f: {outer_defines}"
+			);
+		}
+	}
+
+	/// zsh forks of a session whose store holds a body for `f` no engine
+	/// runs (another IR version's, as an older engine wrote it) while the
+	/// session itself defined `f` again after the forks started. A fork that
+	/// only calls `f` (which lowers the body again from its text), or that
+	/// also sets and clears `f`'s attributes, leaves the session's `f`; a
+	/// fork that defines `f` again carries it, even when the definition
+	/// writes the record the call wrote (zsh `functions[f]=$saved` after
+	/// `unfunction f`).
+	#[test]
+	fn a_zsh_fork_carries_a_function_only_when_it_defines_it() {
+		use crate::{
+			bash::{
+				Budget, Cx, Engine, EngineConfig, ModeId, RestoreOpts, Script, Shell, ShellInit, Step,
+				store::BlobSlot,
+			},
+			testkit::{
+				FakeHost,
+				fault::skeleton_init,
+				run::{Stop, advance},
+			},
+		};
+		// `src` in a new process of the shell `store` holds (restored from its
+		// records alone, as a store an older engine wrote is), or of a new zsh
+		// shell; its output, and the shell's state written out when `out`.
+		let run = |store: &mut MemStore, create: bool, src: &str, out: bool| -> String {
+			let engine = Engine::new(EngineConfig::default());
+			let mut host = FakeHost::new();
+			let cx = &mut Cx { host: &mut host, store: &mut *store };
+			let mut shell = if create {
+				let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+				Shell::create(&engine, cx, init).expect("create")
+			} else {
+				let opts = RestoreOpts { drop_frames: true, ..RestoreOpts::default() };
+				Shell::restore(&engine, cx, opts).expect("restore").0
+			};
+			let id = shell.submit(Script::command(src.as_bytes().to_vec()));
+			let stop = advance(&mut shell, &mut host, &mut *store, id, Budget::default());
+			let printed = String::from_utf8_lossy(&host.stdout.bytes()).into_owned();
+			let err = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+			assert_eq!((stop, err.as_str()), (Stop::Done(0), ""), "{src:?}: {printed:?}");
+			if out {
+				shell.control().request_suspend();
+				let cx = &mut Cx { host: &mut host, store: &mut *store };
+				assert!(matches!(shell.step(cx, Budget::default()), Step::SuspendReady));
+				shell.externalize(cx).expect("externalize");
+			}
+			printed
+		};
+		let f = |store: &MemStore| store.record(Key::Func("f".into())).cloned().expect("f");
+		let mut base = MemStore::new();
+		run(&mut base, true, "f() { print -r -- x; }", true);
+		let mut base = MemStore::from_bytes(&base.to_bytes()).expect("the store image decodes");
+		let Record::Func { unit, .. } = f(&base) else {
+			panic!("f is a function")
+		};
+		base
+			.put_blob(BlobSlot::Unit(unit), b"a body of another IR version")
+			.unwrap();
+		let mut later = base.clone();
+		run(&mut later, false, "f() { print -r -- later; }", false);
+		let mut called = base.clone();
+		assert_eq!(run(&mut called, false, "f", false), "x\n");
+		assert!(called.relowered(b"f"), "the call notes its write");
+		let defined = "f; saved=$functions[f]; unfunction f; functions[f]=$saved";
+		for (src, carried) in [
+			("f", false),
+			("f; functions +t f", false),
+			("f; functions -t f; functions +t f", false),
+			(defined, true),
+		] {
+			let mut fork = base.clone();
+			run(&mut fork, false, src, false);
+			assert_ne!(f(&fork), f(&base), "{src}: the fork's record names the body lowered again");
+			if carried {
+				assert_eq!(f(&fork), f(&called), "{src}: the definition writes the call's record");
+			}
+			assert_eq!(fork.relowered(b"f"), !carried, "{src}");
+			let mut session = adopted(&base, &later, &fork);
+			let want = if carried { "x\n" } else { "later\n" };
+			assert_eq!(run(&mut session, false, "f", false), want, "{src}");
+		}
 	}
 }

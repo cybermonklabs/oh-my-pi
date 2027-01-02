@@ -1031,7 +1031,7 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 				if on == Attrs::NONE && off == Attrs::NONE && !ops.isset(b'X') {
 					print_func(ctx, &n, &r, pflags, expand, &mut out)?;
 				} else {
-					ctx.store_record(KeyBuf::Func(n.clone()), Some(apply(r)));
+					ctx.store_func_attrs(n.clone(), apply(r));
 					if check_autoload(ctx, ops, &n)? != 0 {
 						returnval = 1;
 					}
@@ -1049,7 +1049,7 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 			if flagged == Attrs::NONE {
 				print_func(ctx, a, &r, pflags, expand, &mut out)?;
 			} else {
-				ctx.store_record(KeyBuf::Func(a.clone()), Some(apply(r)));
+				ctx.store_func_attrs(a.clone(), apply(r));
 				if check_autoload(ctx, ops, a)? != 0 {
 					returnval = 1;
 				}
@@ -1064,13 +1064,18 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 			{
 				let name = BString::from(tail(a, s + 1));
 				let attrs = attrs.with(on.without(Attrs::ZSH_UNDEFINED)).without(off);
-				let file = if attrs.contains(Attrs::ZSH_UNDEFINED) {
+				let stub = attrs.contains(Attrs::ZSH_UNDEFINED);
+				let file = if stub {
 					BString::from(head(a, s.max(1)))
 				} else {
 					file
 				};
 				let rec = Record::Func { mode, sticky, source, unit, attrs, file };
-				ctx.store_record(KeyBuf::Func(name.clone()), Some(rec));
+				if stub {
+					ctx.store_record(KeyBuf::Func(name.clone()), Some(rec));
+				} else {
+					ctx.store_func_attrs(name.clone(), rec);
+				}
 				if check_autoload(ctx, ops, &name)? != 0 {
 					returnval = 1;
 				}

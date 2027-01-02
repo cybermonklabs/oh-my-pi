@@ -117,6 +117,20 @@ pub trait StateStore {
 	/// # Errors
 	/// [`StoreError::Backend`] when the backend fails.
 	fn del_blob(&mut self, slot: BlobSlot) -> Result<(), StoreError>;
+	/// Note that function `name`'s record was just written by a call that
+	/// lowered its body again from its text (its stored body was unusable):
+	/// a call, not a definition. A store a session forks (`MemStore`) keeps
+	/// the note until the record is written again, so the session does not
+	/// carry it back from a fork; the default keeps nothing.
+	fn note_relowered(&mut self, name: &[u8]) {
+		let _ = name;
+	}
+	/// Whether function `name`'s record was last written by such a call
+	/// ([`Self::note_relowered`]); the default keeps nothing.
+	fn relowered(&self, name: &[u8]) -> bool {
+		let _ = name;
+		false
+	}
 	/// Generation counter of writes the engine did not make: the embedder
 	/// bumps it on every such write (a TS tool setting a variable, a heap
 	/// restore). Never bumped by [`StateStore::apply`].
