@@ -5757,6 +5757,152 @@ Test #7: '.' at line number 27
 		assert_eq!(on_jq_stack(2 << 20, "length", input), (0, "1\n".into(), String::new()));
 	}
 
+	/// Contract: `sub` and `gsub` give jq's outputs and errors: captures,
+	/// named or not (only named ones reach the replacement as `.`), empty
+	/// matches, the flags `g`, `i` and `x`, a replacement that reads `.`,
+	/// has no output (the input then passes unchanged) or several (one
+	/// result for each, built from the matches that have it), or is not a
+	/// string, characters of more than one byte, and an input with no
+	/// match, and a bad regex. Each expected output is that of jq 1.7 (/usr/bin/jq, the jq on
+	/// the machine that wrote this row); this builtin gave the same before
+	/// `sub` was rewritten, when it ran jq 1.8.2's definition.
+	#[test]
+	fn sub_and_gsub_give_jqs_outputs() {
+		for (input, filter, want) in [
+			(r#""abcabc""#, r#"sub("b"; "X")"#, r#""aXcabc""#),
+			(r#""abcabc""#, r#"gsub("b"; "X")"#, r#""aXcaXc""#),
+			(r#""abcabc""#, r#"gsub("b"; "X"; "g")"#, r#""aXcaXc""#),
+			(r#""foo bar""#, r#"gsub("(?<w>\\w+)"; "<\(.w)>")"#, r#""<foo> <bar>""#),
+			(r#""foo bar""#, r#"sub("(?<w>\\w+)"; "<\(.w)>")"#, r#""<foo> bar""#),
+			(r#""ab""#, r#"gsub("(a)(b)"; "X")"#, r#""X""#),
+			(r#""ab""#, r#"gsub("(a)(?<n>b)"; "[\(.n)]")"#, r#""[b]""#),
+			(r#""abc""#, r#"gsub(""; "-")"#, r#""-a-b-c-""#),
+			(r#""abc""#, r#"gsub("x*"; "-")"#, r#""-a-b-c-""#),
+			(r#""abc""#, r#"sub(""; "-")"#, r#""-abc""#),
+			(r#""aAa""#, r#"gsub("a"; "b"; "i")"#, r#""bbb""#),
+			(r#""aAa""#, r#"sub("A"; "b"; "i")"#, r#""bAa""#),
+			(r#""abc""#, r#"gsub("a b # comment"; "X"; "x")"#, r#""Xc""#),
+			(r#""a1b22""#, r#"gsub("(?<d>\\d+)"; "[\(.d | length)]")"#, r#""a[1]b[2]""#),
+			(r#""ab""#, r#"sub("(?<x>a)"; .x + .x)"#, r#""aab""#),
+			(r#""ab""#, r#"gsub("(?<x>.)"; . | tojson)"#, r#""{\"x\":\"a\"}{\"x\":\"b\"}""#),
+			(r#""abc""#, r#"gsub("z"; "y")"#, r#""abc""#),
+			(r#""abc""#, r#"sub("z"; "y")"#, r#""abc""#),
+			(r#""abc""#, r#"[sub("(?<x>b)"; "1", "2")]"#, r#"["a1c","a2c"]"#),
+			(r#""abab""#, r#"[gsub("b"; "1", "2")]"#, r#"["a1a1","a2a2"]"#),
+			(
+				r#""abab""#,
+				r#"[gsub("(?<x>.)"; if .x == "a" then "1" else "2", "3" end)]"#,
+				r#"["1212","33"]"#,
+			),
+			(
+				r#""abab""#,
+				r#"[gsub("(?<x>.)"; if .x == "b" then "1" else "2", "3" end)]"#,
+				r#"["2121","33"]"#,
+			),
+			(
+				r#""ab""#,
+				r#"try sub("a"; 1) catch ."#,
+				r#""string (\"\") and number (1) cannot be added""#,
+			),
+			(
+				r#""ab""#,
+				r#"try gsub("b"; [1]) catch ."#,
+				r#""string (\"a\") and array ([1]) cannot be added""#,
+			),
+			(r#""äbä""#, r#"gsub("b"; "X")"#, r#""äXä""#),
+			(r#""äbä""#, r#"gsub("ä"; "X")"#, r#""XbX""#),
+			(r#""""#, r#"gsub(""; "-")"#, r#""-""#),
+			(r#""aaa""#, r#"gsub("a"; empty)"#, r#""aaa""#),
+			(r#""aaa""#, r#"[gsub("a"; empty)]"#, r#"["aaa"]"#),
+			(r#""aaa""#, r#"gsub("a"; null)"#, r#""""#),
+			(r#""a.b""#, r#"gsub("\\."; "\\")"#, r#""a\\b""#),
+			(r#""abc""#, r#"try gsub("("; "x") catch "bad regex""#, r#""bad regex""#),
+			(r#""xyx""#, r#"[gsub("x"; "A", "B")] | length"#, r"2"),
+		] {
+			let got = run_jq(&["-c", filter], input);
+			assert_eq!(got, (0, format!("{want}\n"), String::new()), "{input} | {filter}");
+		}
+	}
+
+	/// Contract: a string slice gives jq's characters, whatever its bounds:
+	/// fractions (the start rounds down and the end up), past the end, an
+	/// end before the start, null, negative (from the end), -0, NaN,
+	/// infinite and past `i32::MAX`, on characters of more than one byte and
+	/// on NUL, and chained. jaq-json finds a slice whose bounds are null or
+	/// at least 0 without the string's length (`str_bounds_from_start`) and
+	/// the others as before. Each expected output is that of jq 1.7
+	/// (/usr/bin/jq); this builtin gave the same before the change.
+	#[test]
+	fn string_slices_give_jqs_characters() {
+		for (input, filter, want) in [
+			(r#""abcdef""#, r".[1.5:3.5]", r#""bcd""#),
+			(r#""abcdef""#, r".[:2.5]", r#""abc""#),
+			(r#""abcdef""#, r".[2.5:]", r#""cdef""#),
+			(r#""abcdef""#, r".[2:]", r#""cdef""#),
+			(r#""abcdef""#, r".[10:]", r#""""#),
+			(r#""abcdef""#, r".[2:1]", r#""""#),
+			(r#""abcdef""#, r".[0:1e10]", r#""abcdef""#),
+			(r#""abcdef""#, r".[null:2]", r#""ab""#),
+			(r#""abcdef""#, r".[2:null]", r#""cdef""#),
+			(r#""abcdef""#, r".[-2:]", r#""ef""#),
+			(r#""abcdef""#, r".[1:-1]", r#""bcde""#),
+			(r#""abcdef""#, r".[-0:2]", r#""ab""#),
+			(r#""äbçdé""#, r".[1:3]", r#""bç""#),
+			(r#""äbçdé""#, r".[0.5:1.5]", r#""äb""#),
+			(r#""äbçdé""#, r".[4:]", r#""é""#),
+			(r#""äbçdé""#, r".[5:]", r#""""#),
+			(r#""a\u0000b""#, r".[1:2]", r#""\u0000""#),
+			(r#""""#, r".[0:1]", r#""""#),
+			(r#""abcdef""#, r".[0:0]", r#""""#),
+			(r#""abcdef""#, r".[3:3.2]", r#""d""#),
+			(r#""abcdef""#, r".[nan:2]", r#""ab""#),
+			(r#""abcdef""#, r".[1:nan]", r#""bcdef""#),
+			(r#""abcdef""#, r".[infinite:]", r#""""#),
+			(r#""abcdef""#, r".[:infinite]", r#""abcdef""#),
+			(r#""abcdef""#, r".[1e300:]", r#""""#),
+			(r#""abcdef""#, r".[2147483648:]", r#""""#),
+			(
+				r#""abcdef""#,
+				r#"try .["a":] catch ."#,
+				r#""Array/string slice indices must be integers""#,
+			),
+			(r#""abcdef""#, r".[1:] | .[1:] | .[:2]", r#""cd""#),
+		] {
+			let got = run_jq(&["-c", filter], input);
+			assert_eq!(got, (0, format!("{want}\n"), String::new()), "{input} | {filter}");
+		}
+	}
+
+	/// Contract: `gsub` builds its result once, so what it allocates grows
+	/// with its input, not with the square of it. Of 16 KiB and 64 KiB of
+	/// text with an `x` in each 64 bytes (256 and 1024 matches), the bytes
+	/// `$a | gsub("x"; "y")` asks for beyond `$a | length` grow less than 6
+	/// times (`crate::alloc_count`; about 4 times). Before, `sub` appended
+	/// to its result once for each match, which copied all of it: 8.5 MB
+	/// and 84 MB, 10 times (obash alloc-stats), and of 64 KiB of `x` alone
+	/// the peak was 4.9 GB.
+	#[test]
+	fn gsub_builds_its_result_once() {
+		let dir = tempfile::tempdir().unwrap();
+		let built = |kib: usize| {
+			let text = format!("{}x", "a".repeat(63)).repeat(kib * 16);
+			std::fs::write(dir.path().join("a.txt"), &text).unwrap();
+			let run = |filter: &str| {
+				let args = ["-n", "--rawfile", "a", "a.txt", filter];
+				let before = crate::alloc_count::allocated();
+				let got = run_jq_limited(dir.path(), &args, "", 1 << 30);
+				(got, crate::alloc_count::allocated() - before)
+			};
+			let (got, control) = run("$a | length");
+			assert_eq!(got, (0, format!("{}\n", text.len()), String::new()), "control");
+			let (got, case) = run("$a | gsub(\"x\"; \"y\") | length");
+			assert_eq!(got, (0, format!("{}\n", text.len()), String::new()));
+			case.saturating_sub(control)
+		};
+		let (small, large) = (built(16), built(64));
+		assert!(small > 0 && large < 6 * small, "16 KiB built {small} bytes, 64 KiB {large}");
+	}
+
 	/// A multi-output filter feeding a native stays lazy: `first` must take one
 	/// output without materialising the rest.
 	#[test]

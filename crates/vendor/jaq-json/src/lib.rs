@@ -340,9 +340,93 @@ fn str_offset(b: &[u8], utf8: bool, cp: usize) -> usize {
 
 /// Byte range of the codepoints of a string between slice bounds.
 fn str_bounds(b: &[u8], utf8: bool, start: Option<&Val>, end: Option<&Val>) -> Result<core::ops::Range<usize>, Error> {
+    if utf8 {
+        if let Some(range) = str_bounds_from_start(b, start, end, NULL_END) {
+            return Ok(range);
+        }
+    }
     let (s, e) = parse_slice(str_len(b, utf8), start, end)?;
     let s = str_offset(b, utf8, s);
     Ok(s..str_offset(b, utf8, e).max(s))
+}
+
+/// [`str_bounds`] of a UTF-8 string when each bound is `null` or a number
+/// at least 0, as [`parse_slice`] resolves them, without the string's
+/// length: the offsets walk only the characters before them, so a slice
+/// near the start of a long string (`sub` slices the rest of its input at
+/// each match) does not count all of it. A `null` end takes at most `most`
+/// characters ([`null_end`]). `None` for other bounds.
+fn str_bounds_from_start(
+    b: &[u8],
+    start: Option<&Val>,
+    end: Option<&Val>,
+    most: usize,
+) -> Option<core::ops::Range<usize>> {
+    let bound = |v: Option<&Val>| match v {
+        Some(Val::Null) => Some(None),
+        Some(Val::Num(n)) if n.as_f64() >= 0.0 => Some(Some(n.as_f64())),
+        _ => None,
+    };
+    let (ds, de) = (bound(start)?, bound(end)?);
+    // The start rounds down, and the end up; past the end, either is the
+    // end, which `str_offset` stops at.
+    let s = str_offset(b, true, ds.map_or(0, |ds| ds as usize));
+    let e = match de {
+        None => null_end(b, most),
+        Some(de) => {
+            let mut e = if de > f64::from(i32::MAX) { i32::MAX as usize } else { de as usize };
+            if (e as f64) < de {
+                e += 1;
+            }
+            str_offset(b, true, e)
+        }
+    };
+    Some(s..e.max(s))
+}
+
+/// The most characters a string slice with a `null` end takes: jq's
+/// `parse_slice` takes a `null` end as the string's length and cuts an end
+/// past `INT_MAX` to `INT_MAX`, then rounds it up, to 2,147,483,648.
+const NULL_END: usize = i32::MAX as usize + 1;
+
+/// The byte offset where a slice of the UTF-8 string `b` ends when its end
+/// is `null`: after its first `most` characters ([`NULL_END`]), or at its
+/// end when it has no more. A string of at most `most` bytes has at most
+/// `most` characters, so it is not walked.
+fn null_end(b: &[u8], most: usize) -> usize {
+    if b.len() <= most {
+        b.len()
+    } else {
+        str_offset(b, true, most)
+    }
+}
+
+/// A slice of a UTF-8 string whose end is `null` ends where jq's
+/// `parse_slice` ends it: at the string's end, or after its first
+/// 2,147,483,648 characters in a longer string. A string that long is not
+/// practical in a test, so the bound is a parameter of [`null_end`] and of
+/// [`str_bounds_from_start`], tested here at small values: a string of at
+/// most that many bytes ends at its end, and a longer one after that many
+/// characters, or at its end when it has fewer.
+#[test]
+fn a_null_slice_end_stops_where_jq_stops() {
+    assert_eq!(NULL_END, 1 << 31);
+    for (text, most, end) in [
+        ("", 3, 0),
+        ("abc", 3, 3),
+        ("abcd", 3, 3),
+        ("abcdefgh", 3, 3),
+        ("a\u{e9}", 2, 3),
+        ("a\u{e9}b", 2, 3),
+        ("\u{e9}\u{e9}\u{e9}", 4, 6),
+        ("\u{e9}\u{e9}\u{e9}", 3, 6),
+        ("\u{e9}\u{e9}\u{e9}\u{e9}", 3, 6),
+    ] {
+        let b = text.as_bytes();
+        assert_eq!(null_end(b, most), end, "{text:?} within {most}");
+        let null = Some(&Val::Null);
+        assert_eq!(str_bounds_from_start(b, null, null, most), Some(0..end), "{text:?}[:]");
+    }
 }
 
 /// Resolve slice bounds to `start..end` within `len` elements, as jq's

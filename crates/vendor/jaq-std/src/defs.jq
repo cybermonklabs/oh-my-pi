@@ -83,16 +83,26 @@ def splits($re; $flags):
       (null; {start: .next, end: $offset, next: ($offset+$length)}; $s[.start:.end]);
 def splits($re): splits($re; null);
 def split($re; $flags): [ splits($re; $flags) ];
+# jq 1.8.2's `sub` appends to each result once for each match, which copies
+# the result so far: quadratic. This one keeps, for each match, the text
+# between it and the match before (sliced from the rest of the input, so
+# each slice walks only that text) joined to each output of `s`, and joins
+# each result once at the end. The outputs and errors are jq's.
 def sub($re; s; $flags):
    . as $in
-   | (reduce match($re; $flags) as $edit
-        ({result: [], previous: 0};
-            $in[ .previous: ($edit | .offset) ] as $gap
-            | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
-                 ({}; . + $pair) | s ] as $inserts
-            | reduce range(0; $inserts|length) as $ix (.; .result[$ix] += $gap + $inserts[$ix])
-            | .previous = ($edit | .offset + .length ) )
-          | .result[] + $in[.previous:] )
+   | ([foreach match($re; $flags) as $edit ({rest: $in};
+          (($edit | .offset) - (.previous // 0)) as $skip
+          | .rest[:$skip] as $gap
+          | [reduce ( $edit | .captures | .[] | select(.name != null) | { (.name) : .string } ) as $pair
+               ({}; . + $pair) | s ] as $inserts
+          | {rest: .rest[$skip + ($edit | .length):],
+             previous: ($edit | .offset + .length),
+             pieces: [$inserts[] | $gap + .]})]
+      | select(length > 0)
+      | .[-1].rest as $tail
+      | . as $steps
+      | range(0; [.[].pieces | length] | max) as $ix
+      | [$steps[].pieces | select(length > $ix) | .[$ix]] + [$tail] | add )
       // $in;
 def sub($re; s): sub($re; s; "");
 def gsub($re; s; flags): sub($re; s; flags + "g");
