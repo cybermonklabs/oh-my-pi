@@ -1820,7 +1820,8 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	// and nothing before it runs. The first command's parse stands and its
 	// end is kept; the rest parse again as they come to run.
 	let mut first_end = None;
-	if snapshot
+	if false
+		&& snapshot
 		&& matches!(res, Some(Ok(_)))
 		&& let Some(p) = &mut parser
 	{
