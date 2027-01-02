@@ -9,6 +9,7 @@ import type { MCPToolDetails } from "../tools/details/mcp";
 import type {
 	MCPManagerApi,
 	MCPMountOptions,
+	MCPResourceCatalog,
 	MCPServerDetail,
 	MCPServerSummary,
 	MCPToolGrant,
@@ -120,6 +121,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 
 	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
 		return this.#has(name) ? this.base.getServerResources(name) : undefined;
+	}
+
+	async getResourceCatalogsAsync(): Promise<MCPResourceCatalog[]> {
+		return (await this.base.getResourceCatalogsAsync()).filter(catalog => this.#has(catalog.name));
 	}
 
 	async ensureServerResources(name: string): Promise<void> {
