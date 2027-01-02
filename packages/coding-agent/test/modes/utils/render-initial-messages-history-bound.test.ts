@@ -399,4 +399,21 @@ describe("UiHelpers with a bounded transcript window", () => {
 			expect(firstRun.turnUsage.peek()).toMatchObject({ input: 50_010, output: 1 });
 		},
 	);
+
+	it.each([
+		{ job: true, start: "assignment" },
+		{ job: true, start: "prompt" },
+		{ job: false, start: "assignment" },
+		{ job: false, start: "prompt" },
+	] as const)(
+		"marks no cache miss on the window's first reply against a running job's old reply (job: $job, start: $start)",
+		async ({ job, start }) => {
+			const { chat, call, firstRun } = await replayAfterOldCall(job, start, { "display.cacheMissMarker": true });
+
+			expect(chat.ctx.pendingTools.has(call)).toBe(job);
+			// The old reply read 200,000 tokens from the cache and the run's reply 1,000 while it wrote 50,000: a
+			// miss against the old reply, which the full history does not place here.
+			expect(firstRun.cacheInvalidation.peek()).toBeUndefined();
+		},
+	);
 });
