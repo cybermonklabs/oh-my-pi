@@ -801,6 +801,25 @@ pub struct Kernel {
 	/// ([`exec::jump_out`]); the arm that takes the op's flow reads and
 	/// clears it. Not imaged: set and read within one op.
 	pub top_level_cleanup:  bool,
+	/// The running op applies the redirections of an external zsh forks
+	/// for (`execcmd_fork`, then the redirections in the child): a process
+	/// substitution there starts from that fork, which has no `EXIT` trap
+	/// ([`exec::start_zsh_procsub`]). Not imaged: set and read within one
+	/// op.
+	pub zsh_forked_redirs:  bool,
+	/// The zsh `return` the running op makes was not forced by a trap (zsh
+	/// `retflag` without `TRAP_STATE_FORCE_RETURN`: the end of a `kill`
+	/// whose trap returned, a bare `return` under `POSIX_TRAPS`): inside a
+	/// trap's text it ends that trap alone. The command's end sets it and
+	/// the arm that takes the op's flow reads and clears it
+	/// ([`exec::zsh_return_flow`]). Not imaged: set and read within one op.
+	pub zsh_plain_return:   bool,
+	/// The zsh exit the running op's flow carries is one already pending
+	/// (zsh `exit_pending` with `retflag`): a function that returns, or an
+	/// always-list that ends, passes it on and leaves `$?` as it is. Set by
+	/// that op and read and cleared by the arm that takes its flow
+	/// ([`exec::zsh_exit`]). Not imaged: set and read within one op.
+	pub zsh_exit_resumes:   bool,
 	/// Re-parsed `${ ;}` bodies ([`exec::NoforkUnits`]); not imaged.
 	pub nofork_units:       exec::NoforkUnits,
 	/// The functions each zsh word code digest (`.zwc`) holds, by path,
@@ -1151,6 +1170,9 @@ impl Kernel {
 			forward: crate::bash::SigSet::EMPTY,
 			program_in_place: false,
 			top_level_cleanup: false,
+			zsh_forked_redirs: false,
+			zsh_plain_return: false,
+			zsh_exit_resumes: false,
 			nofork_units: HashMap::new(),
 			zsh_dumps: parking_lot::Mutex::new(HashMap::new()),
 			spare_tree: crate::bash::syntax::Tree::default(),
@@ -4321,7 +4343,10 @@ impl Shell {
 	) -> Result<Option<(Vpid, Option<Signal>)>, StoreError> {
 		let platform = self.k.engine.config().platform;
 		if let Some(ignored) = trap {
-			if !ignored {
+			// A `CHLD` signal runs no trap: bash and zsh run that trap for
+			// the children their handler finds ended (`waitchld`,
+			// `update_job`), which the engine reports itself ([`owe_chld`]).
+			if !ignored && sig != Signal::Chld {
 				trapped(&mut self.k, &mut self.procs[own], sig, platform);
 			}
 			return Ok(None);
@@ -5126,7 +5151,7 @@ pub fn owe_chld(
 	}
 	p.jobs.chld += 1;
 	release_held_chld(p);
-	p.pending_traps = p.pending_traps.with(Signal::Chld);
+	p.owe_trap(Signal::Chld);
 	if zsh {
 		p.zsh_state().chld_jobs.extend(job);
 	}
@@ -5271,7 +5296,7 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 /// `wait` builtin `p` is in ends with 128 + the signal's number (then the
 /// trap runs); `SIGCHLD` ends none.
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
-	p.pending_traps = p.pending_traps.with(sig);
+	p.owe_trap(sig);
 	release_held_chld(p);
 	// bash's `wait_for` runs the `INT` trap itself, the job list frozen,
 	// once the forked foreground command it waits for has ended.
@@ -5983,6 +6008,22 @@ impl Vproc {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
 				z.last_math = parent.last_math;
+				// zsh forks keep `exit_level`. The child has none of the
+				// parent's calls, so the level counts from the fork, and the
+				// parent's trap is not the child's.
+				let depth = self
+					.frames
+					.iter()
+					.filter(|f| matches!(f.kind, proc::FrameKind::Function { .. }))
+					.count();
+				z.exit_origin = parent.exit_origin.map(|o| proc::ExitOrigin {
+					level: o
+						.level
+						.saturating_sub(u32::try_from(depth).unwrap_or(u32::MAX)),
+					trap:  None,
+					traps: 0,
+					ret:   None,
+				});
 			}
 		}
 		// The session's terminal (a `zpty` slave) whatever the mode.
@@ -6463,7 +6504,7 @@ mod cancelled_take_in {
 		assert!(ended, "the run ends ({end:?})");
 		let n = rig.host.stdout.bytes().len();
 		let p = &mut rig.shell().procs[0];
-		p.pending_traps = p.pending_traps.with(Signal::Usr1);
+		p.owe_trap(Signal::Usr1);
 		assert_eq!(rig.run(Script::command(b"echo tail".to_vec()), Fault::None), 0);
 		rig.host.stdout.bytes()[n..].to_vec()
 	}

@@ -117,19 +117,26 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			return done(1);
 		},
 		// bash's `file_error`: a `report_error` (`set -e` exits at once).
-		ProbeResult::Bytes(Err(msg)) => {
-			ctx.diag(Diag::FileError { path: file.clone(), msg });
-			ctx.usage_error = true;
-			return done(1);
-		},
-		_ => {
-			let msg = BString::from("No such file or directory");
-			ctx.diag(Diag::FileError { path: file.clone(), msg });
-			ctx.usage_error = true;
-			return done(1);
-		},
+		ProbeResult::Bytes(Err(msg)) => return source_failed(ctx, file, msg, rest),
+		_ => return source_failed(ctx, file, BString::from("No such file or directory"), rest),
 	};
 	source_text(ctx, file, &shown, &path, rest, &text)
+}
+
+/// bash `source_builtin` cannot read `file` (`_evalfile`'s `file_error`,
+/// a `report_error`). bash installs the arguments `rest` before it opens
+/// the file (`remember_args`), and under `set -e` `report_error` exits with
+/// them still in place: the `EXIT` trap sees them. Else (no `set -e`, or a
+/// condition turned it off for `.`: [`Ctx::errexit_off`]) they come back
+/// and the status is 1.
+fn source_failed(ctx: &mut Ctx<'_, '_>, file: &BString, msg: BString, rest: &[BString]) -> R {
+	let d = Diag::FileError { path: file.clone(), msg };
+	if !ctx.errexit_off && crate::bash::vm::exec::report_error_exits(ctx.k, ctx.cx, ctx.vp, &d) {
+		source_args(ctx, rest, true)?;
+	}
+	ctx.diag(d);
+	ctx.usage_error = true;
+	done(1)
 }
 
 fn source_text(
@@ -500,14 +507,27 @@ pub fn break_(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
 	Ok(Outcome { status: 0, control: Control::Break { n, cont } })
 }
 
+/// zsh `bin_break`'s operands: the arguments after a leading `--`, the
+/// option break `execbuiltin` takes away.
+fn zsh_operands(args: &[BString]) -> &[BString] {
+	match args.first() {
+		Some(a) if a.as_slice() == b"--" => &args[1..],
+		_ => args,
+	}
+}
+
+/// zsh `bin_break`'s `implicit`: no count was given (`return`, `return
+/// --`), which under `POSIX_TRAPS` keeps a `return` from forcing a return
+/// from a trap.
+pub fn zsh_implicit(args: &[BString]) -> bool {
+	zsh_operands(args).is_empty()
+}
+
 /// zsh `bin_break`'s numeric argument (evaluated arithmetically, zsh
 /// `mathevali`), or `None` without one; `Err` is the outcome of a bad one
 /// (reported: an error, which abandons the command line).
 fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Option<i64>, Outcome> {
-	let args = match args.first() {
-		Some(a) if a.as_slice() == b"--" => &args[1..],
-		_ => args,
-	};
+	let args = zsh_operands(args);
 	match args {
 		[] => Ok(None),
 		[a] => match crate::bash::vm::expand::arith_value(ctx.k, ctx.cx, ctx.vp, a) {
@@ -575,6 +595,7 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if let Some(o) = crate::bash::vm::zle::reader::logout_on_exit(ctx, status)? {
 		return Ok(o);
 	}
+	crate::bash::vm::exec::note_zsh_exit(ctx.vp);
 	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }
 
@@ -610,6 +631,24 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 			let keeps = crate::bash::vm::state::UnsetKeeps::OwnLocals;
 			crate::bash::vm::state::unset_var(&mut ctx.k.root, ctx.cx.store, ctx.vp, base, keeps);
+		}
+	}
+	// bash `wait_builtin`: a trap still owed as `wait` starts (one a `WINCH`
+	// trap holds) ends it at once, with 128 + the first such signal; outside
+	// posix mode not a `CHLD` (its trap runs after the wait).
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& ctx.vp.pending_traps != crate::bash::signal::SigSet::EMPTY
+	{
+		let platform = ctx.k.engine.config().platform;
+		let posix = ctx.option(OptId::Posix)?;
+		let first = ctx
+			.vp
+			.pending_traps
+			.iter()
+			.filter(|&sig| posix || sig != crate::bash::signal::Signal::Chld)
+			.min_by_key(|sig| sig.number(platform));
+		if let Some(sig) = first {
+			return done(sig.exit_status(platform));
 		}
 	}
 	let args = o.rest;

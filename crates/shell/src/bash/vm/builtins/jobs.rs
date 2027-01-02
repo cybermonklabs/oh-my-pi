@@ -850,8 +850,11 @@ mod tests {
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			carried: (0, None),
+			held_freed: false,
 			arith_at: None,
 			discard: false,
+			errexit_off: false,
 		};
 		let job = BString::from("%1");
 		let outcome = match name {

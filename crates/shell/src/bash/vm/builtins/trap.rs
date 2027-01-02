@@ -16,10 +16,13 @@ use crate::bash::{
 	diag::Diag,
 	signal::Signal,
 	store::{Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
+	syntax::{
+		CompleteCommand, Features, List, NO_ALIASES, ParseError, Parser, Pos, PrintStyle, print_list,
+	},
 	vm::{
 		Kernel,
-		exec::mode_of,
-		proc::{FrameKind, ScriptKind, Vproc},
+		exec::{self, mode_of},
+		proc::{FrameKind, ParseSnapshot, ScriptKind, Vproc},
 		quote, state, untrapped,
 	},
 };
@@ -159,6 +162,8 @@ pub enum ScopeExit {
 		action: BString,
 		/// The mode it was set in.
 		mode:   crate::bash::ids::ModeId,
+		/// How `trap` parsed it (the record's `parse`).
+		parse:  Option<BString>,
 	},
 	/// A `TRAPEXIT` function (its record, already out of the table).
 	Func(Record),
@@ -269,7 +274,7 @@ pub fn take_scope_exit(
 	clear(&mut k.root, cx.store, vp, TrapKey::Exit);
 	Ok(match rec {
 		Record::Trap { action, .. } if action.is_empty() => None,
-		Record::Trap { action, mode } => Some(ScopeExit::Text { action, mode }),
+		Record::Trap { action, mode, parse, .. } => Some(ScopeExit::Text { action, mode, parse }),
 		rec => Some(ScopeExit::Func(rec)),
 	})
 }
@@ -300,15 +305,34 @@ pub fn end_scope(
 	Ok(())
 }
 
-/// zsh `entersubsh` for `child`, a new zsh subshell. Without
-/// `ESUB_KEEPTRAP` (`keep` false: `( … )`, `&`, `$( )`, `<( )`, a
-/// coproc) it unsets every signal trap but the `TRAPNAL` functions,
-/// ignored ones included unless `posixtraps` is set. With it (`keep`: a
-/// pipeline stage) every trap stays, and a caught signal's trap runs in
-/// the child, where bash's subshells reset it. Every signal's trap goes, as
-/// in zsh after 5.9 (zsh-users/zsh@4616ea398a): zsh 5.9 keeps the trap of
-/// its `SIGCOUNT`, signal 31 (`exec.c:1037` loops `sig < SIGCOUNT`), a
-/// difference `process_signals` pins.
+/// How a zsh subshell starts ([`zsh_enter_subshell`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZshFork {
+	/// A pipeline stage: `execcmd_fork`, whose `entersubsh` has
+	/// `ESUB_KEEPTRAP`.
+	Stage,
+	/// `( … )`, `&`, a coproc: `execcmd_fork`.
+	Command,
+	/// `entersubsh` alone: `$( )`, `=( )`, `<( )`, `>( )` (`getoutput`,
+	/// `getoutputfile`, `getproc`), and the last `( … )` of the code a
+	/// process ends with, which zsh runs without a fork (`execcmd_exec`'s
+	/// `last1`).
+	Enter,
+}
+
+/// zsh `entersubsh` for `child`, a new zsh subshell started as `fork`
+/// says. Without `ESUB_KEEPTRAP` (every fork but a pipeline stage) it
+/// unsets every trap, `EXIT`'s too, but the `TRAPNAL` functions, ignored
+/// ones included unless `posixtraps` is set. With it (a pipeline stage)
+/// every trap stays, and a caught signal's trap runs in the child, where
+/// bash's subshells reset it. Every signal's trap goes, as in zsh after
+/// 5.9 (zsh-users/zsh@4616ea398a): zsh 5.9 keeps the trap of its
+/// `SIGCOUNT`, signal 31 (`exec.c:1037` loops `sig < SIGCOUNT`), a
+/// difference `process_signals` pins. `execcmd_fork` then drops the `EXIT`
+/// trap whatever it was (`sigtrapped[SIGEXIT] = 0`, exec.c 2812): `trap`
+/// lists none there, and a function's trap scope saves none to put back,
+/// so only an `EXIT` trap the child sets runs when it ends. `entersubsh`
+/// alone ([`ZshFork::Enter`]) keeps an ignored one under `posixtraps`.
 ///
 /// # Errors
 ///
@@ -317,17 +341,25 @@ pub fn zsh_enter_subshell(
 	root: &mut state::Root,
 	store: &mut dyn StateStore,
 	child: &mut Vproc,
-	keep: bool,
+	fork: ZshFork,
 ) -> Result<(), StoreError> {
 	let posixtraps = state::zsh_option(root, store, child, crate::bash::zshopt::ZshOpt::Posixtraps)?;
 	for (key, rec) in state::listed_traps(root, store, child)? {
-		let (KeyBuf::Trap(key @ TrapKey::Signal(_)), Record::Trap { action, .. }) = (key, rec) else {
+		let (KeyBuf::Trap(key), Record::Trap { action, .. }) = (key, rec) else {
 			continue;
 		};
-		if keep {
-			child.own_traps = child.own_traps.with(key);
-		} else if !(posixtraps && action.is_empty()) {
-			state::store_record(root, store, child, KeyBuf::Trap(key), None);
+		let ignored_kept = posixtraps && action.is_empty();
+		match key {
+			TrapKey::Exit if fork != ZshFork::Enter || !ignored_kept => {
+				state::store_record(root, store, child, KeyBuf::Trap(key), None);
+			},
+			TrapKey::Signal(_) if fork == ZshFork::Stage => {
+				child.own_traps = child.own_traps.with(key)
+			},
+			TrapKey::Signal(_) if !ignored_kept => {
+				state::store_record(root, store, child, KeyBuf::Trap(key), None);
+			},
+			_ => {},
 		}
 	}
 	Ok(())
@@ -419,8 +451,10 @@ pub fn func_changing(
 
 /// What a zsh trap change sets ([`zsh_settrap`]).
 enum ZshTrap<'a> {
-	/// `trap` sets this action (`Some`) or removes the trap (`None`).
-	Trap(Option<BString>),
+	/// `trap` sets this action (`Some`, with how it parsed it: the
+	/// record's `parse`, and whether under another name: its `alias`) or
+	/// removes the trap (`None`).
+	Trap(Option<(BString, Option<BString>, bool)>),
 	/// The `TRAPNAL` function of this name changes.
 	Func(&'a [u8], FuncChange),
 }
@@ -441,9 +475,10 @@ fn zsh_settrap(
 	key: TrapKey,
 	change: ZshTrap<'_>,
 ) -> Result<Result<(), (Signal, std::io::Error)>, StoreError> {
+	crate::bash::vm::exec::free_held_traps(vp, key);
 	save_local(&mut k.root, cx.store, vp, key)?;
 	let (keep, os_action, defined) = match &change {
-		ZshTrap::Trap(action) => (None, action.as_ref().map(|a| a.as_bstr()), false),
+		ZshTrap::Trap(action) => (None, action.as_ref().map(|(a, ..)| a.as_bstr()), false),
 		ZshTrap::Func(name, how) => {
 			let live = *how != FuncChange::Removed;
 			(live.then_some(*name), live.then(|| BStr::new(*name)), *how == FuncChange::Defined)
@@ -468,14 +503,15 @@ fn zsh_settrap(
 	}
 	let action = match change {
 		// Beside a function too: the signal stays ignored.
-		_ if host_keeps_ignored => Some(BString::default()),
+		_ if host_keeps_ignored => Some((BString::default(), None, false)),
 		ZshTrap::Trap(action) => action,
 		ZshTrap::Func(..) => return Ok(Ok(())),
 	};
-	if action.as_ref().is_some_and(|a| !a.is_empty()) {
+	if action.as_ref().is_some_and(|(a, ..)| !a.is_empty()) {
 		k.pseudo_traps.note(key);
 	}
-	let record = action.map(|action| Record::Trap { mode: mode_of(vp), action });
+	let record =
+		action.map(|(action, parse, alias)| Record::Trap { mode: mode_of(vp), action, parse, alias });
 	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Trap(key), record);
 	Ok(Ok(()))
 }
@@ -499,6 +535,30 @@ fn zsh_key(spec: &[u8], platform: crate::bash::ids::Platform) -> Option<TrapKey>
 		b"DEBUG" => Some(TrapKey::Debug),
 		_ => Signal::from_zsh_name(name, platform, false).map(TrapKey::Signal),
 	}
+}
+
+/// Whether `spec` names `key` by one of its other names (zsh `bin_trap`:
+/// not a number, nor zsh's own name with or without `SIG`), which sets
+/// zsh's `ZSIG_ALIAS` ([`zsh_listed_name`]).
+fn zsh_alias(spec: &[u8], key: TrapKey, platform: crate::bash::ids::Platform) -> bool {
+	if spec.iter().all(u8::is_ascii_digit) {
+		return false;
+	}
+	let name = spec.strip_prefix(b"SIG").unwrap_or(spec);
+	name != zsh_name(key, platform).as_bytes()
+}
+
+/// zsh `getsigname` in listings: a trap set under another name
+/// ([`zsh_alias`]) lists under the signal's first other name (`alt_sigs`:
+/// `CLD`, `IO`, `ERR`), any other under zsh's own ([`zsh_name`]).
+fn zsh_listed_name(key: TrapKey, alias: bool, platform: crate::bash::ids::Platform) -> String {
+	let other = match key {
+		_ if !alias => None,
+		TrapKey::Signal(sig) => sig.zsh_alternates(platform).first().copied(),
+		TrapKey::Err => Some("ERR"),
+		_ => None,
+	};
+	other.map_or_else(|| zsh_name(key, platform), str::to_owned)
 }
 
 /// zsh's name of a trap in listings (`INT`, `EXIT`, `ZERR`, `DEBUG`;
@@ -533,6 +593,70 @@ fn zsh_quote(text: &[u8]) -> Vec<u8> {
 	out
 }
 
+/// zsh `parse_string(text, 1)`, which `trap` runs on the text it sets,
+/// with the grammar switches and aliases of `snapshot`: its commands, or
+/// the first parse error, lines counted from the text's first.
+fn zsh_parse_trap(
+	text: &[u8],
+	snapshot: &ParseSnapshot,
+) -> Result<Vec<CompleteCommand>, ParseError> {
+	let feat = Features::from_bits(snapshot.features);
+	let pos = Pos { offset: 0, line: 1 };
+	let mut parser = match &snapshot.aliases {
+		Some(a) => Parser::new(text, feat, a),
+		None => Parser::new(text, feat, NO_ALIASES),
+	}
+	.with_pos(pos);
+	let mut cmds = Vec::new();
+	while let Some(r) = parser.next_command() {
+		cmds.push(r?);
+	}
+	Ok(cmds)
+}
+
+/// The grammar switches and aliases in effect now.
+fn zsh_parse_now(ctx: &mut Ctx<'_, '_>) -> Result<ParseSnapshot, super::Need> {
+	let features = exec::features(ctx.k, ctx.cx.store, ctx.vp)?.bits();
+	let aliases = super::alias_table(ctx.k, ctx.cx, ctx.vp)?;
+	Ok(ParseSnapshot { features, aliases })
+}
+
+/// What `trap` keeps with a text it set (the record's `parse`), encoded:
+/// the grammar switches it parsed with, and the aliases only when the text
+/// used one (zsh expands them once, there, so none defined later does),
+/// the reserved words `disable -r` turned off always.
+fn zsh_parse_kept(mut snapshot: ParseSnapshot, cmds: &[CompleteCommand]) -> BString {
+	if cmds.iter().all(|c| c.aliases.is_empty()) {
+		snapshot.aliases = snapshot.aliases.and_then(super::Aliases::without_aliases);
+	}
+	BString::from(postcard::to_allocvec(&snapshot).unwrap_or_default())
+}
+
+/// The text `trap` lists for a trap's `action`, parsed as `parse` (the
+/// record's) says: zsh keeps the parsed code and prints it back
+/// (`getpermtext`), one command per line, as `functions` prints a body.
+fn zsh_trap_text(
+	ctx: &mut Ctx<'_, '_>,
+	action: &[u8],
+	parse: Option<&BString>,
+) -> Result<Vec<u8>, super::Need> {
+	let snapshot = match parse.and_then(|p| postcard::from_bytes::<ParseSnapshot>(p).ok()) {
+		Some(s) => s,
+		None => zsh_parse_now(ctx)?,
+	};
+	let Ok(cmds) = zsh_parse_trap(action, &snapshot) else {
+		return Ok(action.to_vec());
+	};
+	let mut out = Vec::new();
+	for cmd in &cmds {
+		if !out.is_empty() {
+			out.push(b'\n');
+		}
+		out.extend(print_list(List::at(&cmd.tree, cmd.root.index()), PrintStyle::Zsh));
+	}
+	Ok(out)
+}
+
 /// Every trap set (records and `TRAPNAL` functions), with zsh's number for
 /// ordering.
 fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Need> {
@@ -561,7 +685,7 @@ fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Nee
 fn zsh_change(
 	ctx: &mut Ctx<'_, '_>,
 	key: TrapKey,
-	action: Option<BString>,
+	action: Option<(BString, Option<BString>, bool)>,
 ) -> Result<bool, super::Need> {
 	match zsh_settrap(ctx.k, ctx.cx, ctx.vp, key, ZshTrap::Trap(action))? {
 		Ok(()) => Ok(true),
@@ -586,11 +710,12 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let Some(first) = args.first() else {
 		for (key, rec) in zsh_traps(ctx)? {
 			match rec {
-				Record::Trap { action, .. } => {
+				Record::Trap { action, parse, alias, .. } => {
+					let action = zsh_trap_text(ctx, &action, parse.as_ref())?;
 					let mut line = b"trap -- ".to_vec();
 					line.extend_from_slice(&zsh_quote(&action));
 					line.push(b' ');
-					line.extend_from_slice(zsh_name(key, platform).as_bytes());
+					line.extend_from_slice(zsh_listed_name(key, alias, platform).as_bytes());
 					line.push(b'\n');
 					ctx.out(&line);
 				},
@@ -626,13 +751,34 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		return done(0);
 	}
+	// zsh parses the text once, here (aliases expand then): a parse error
+	// sets no trap and keeps the ones there were.
+	let parse = if first.is_empty() {
+		None
+	} else {
+		let now = zsh_parse_now(ctx)?;
+		match zsh_parse_trap(first, &now) {
+			Ok(cmds) => Some(zsh_parse_kept(now, &cmds)),
+			Err(e) => {
+				// The parser's warning (`defining function based on alias`)
+				// comes first, as for any zsh parse error.
+				if let Some(w) = e.detail() {
+					ctx.diag(Diag::ZshAtLine { line: w.line, msg: BString::from(w.bash_msg) });
+				}
+				ctx.diag(Diag::ZshAtLine { line: e.line, msg: BString::from(e.bash_msg()) });
+				ctx.usage("couldn't parse trap command");
+				return done(1);
+			},
+		}
+	};
 	let mut status = 0;
 	for spec in &args[1..] {
 		let Some(key) = zsh_key(spec, platform) else {
 			ctx.usage(format!("undefined signal: {}", spec.as_bstr()));
 			return done(1);
 		};
-		if !zsh_change(ctx, key, Some(first.clone()))? {
+		let alias = zsh_alias(spec, key, platform);
+		if !zsh_change(ctx, key, Some((first.clone(), parse.clone(), alias)))? {
 			status = 1;
 		}
 	}
@@ -788,7 +934,12 @@ pub(super) fn trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		{
 			ctx.vp.async_ignored = ctx.vp.async_ignored.without(sig);
 		}
-		let record = effective.map(|action| Record::Trap { mode: mode_of(ctx.vp), action });
+		let record = effective.map(|action| Record::Trap {
+			mode: mode_of(ctx.vp),
+			action,
+			parse: None,
+			alias: false,
+		});
 		// The innermost function (for DEBUG also `.` file) and the vproc
 		// now run it as their own rather than an inherited trap.
 		ctx.vp.own_traps = ctx.vp.own_traps.with(key);
@@ -862,7 +1013,12 @@ pub fn hard_ignore(
 	// subshell `parent` nor its asynchronous ignore.
 	if child.mode.dialect() != crate::bash::ids::Dialect::Zsh {
 		for &sig in &sigs {
-			let record = Record::Trap { mode: mode_of(child), action: BString::default() };
+			let record = Record::Trap {
+				mode:   mode_of(child),
+				action: BString::default(),
+				parse:  None,
+				alias:  false,
+			};
 			state::store_record(
 				&mut k.root,
 				store,

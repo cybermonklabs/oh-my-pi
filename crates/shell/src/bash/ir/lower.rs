@@ -202,9 +202,14 @@ fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 	if p.bang() || p.time().is_some() {
 		return;
 	}
-	let Some(cmd) = p.stages().one() else {
-		return;
-	};
+	if let Some(cmd) = p.stages().one() {
+		zsh_cmd_tails(cmd, out);
+	}
+}
+
+/// zsh's `last1` for `cmd`, the last command of a list zsh runs as code it
+/// exits after ([`zsh_tails`]).
+fn zsh_cmd_tails(cmd: st::Command<'_>, out: &mut Vec<u32>) {
 	match cmd.kind() {
 		st::CommandKind::Simple(_) => out.push(cmd.id().0),
 		st::CommandKind::Brace(body) => zsh_tails(body, out),
@@ -230,6 +235,19 @@ fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 		st::CommandKind::Try(t) => zsh_tails(t.always(), out),
 		st::CommandKind::For(f) => zsh_tails(f.body(), out),
 		_ => {},
+	}
+}
+
+/// zsh's `last1` in the body of `cmd`, a command zsh forks at once (a job's
+/// lone command, a pipeline stage before the last, a coprocess): the child
+/// runs it with `last1` (`execcmd_exec`: `last1 = forked = 1`), so a
+/// compound command passes it on (`do_exec`). A `( … )` there is that fork
+/// itself (`execcmd_fork` resets its traps): only its body's tails go in.
+fn zsh_forked_tails(cmd: st::Command<'_>, out: &mut Vec<u32>) {
+	match cmd.kind() {
+		st::CommandKind::Simple(_) => {},
+		st::CommandKind::Subshell(body) => zsh_tails(body, out),
+		_ => zsh_cmd_tails(cmd, out),
 	}
 }
 
@@ -808,6 +826,15 @@ impl Lower {
 		self.unit.ops[pc as usize].b = target;
 	}
 
+	/// Put node ids `tail` in [`Unit::tails`], which stays sorted.
+	fn add_tails(&mut self, tail: Vec<u32>) {
+		for node in tail {
+			if let Err(at) = self.unit.tails.binary_search(&node) {
+				self.unit.tails.insert(at, node);
+			}
+		}
+	}
+
 	fn str(&mut self, s: &[u8]) -> u32 {
 		self.unit.strs.push(BString::from(s));
 		self.unit.strs.len() as u32 - 1
@@ -868,6 +895,17 @@ impl Lower {
 					self.unit.ops[at as usize].flags |= Op::NEGATED;
 				}
 				let exit_trap = self.job_exit_trap(ao);
+				// zsh forks a job's lone command at once ([`zsh_forked_tails`]),
+				// with `last1` set back in the fork after a `!` (exec.c 2910).
+				if zsh
+					&& ao.rest().len() == 0
+					&& first.time().is_none()
+					&& let Some(cmd) = first.stages().one()
+				{
+					let mut tail = Vec::new();
+					zsh_forked_tails(cmd, &mut tail);
+					self.add_tails(tail);
+				}
 				self.async_job = true;
 				let res = self.and_or(ao);
 				self.async_job = false;
@@ -958,7 +996,14 @@ impl Lower {
 			});
 			self.emit(Opcode::Spawn, spawn, 0, pid);
 			let mut irs = Vec::with_capacity(stages.len());
-			for stage in stages {
+			let count = stages.len();
+			for (i, stage) in stages.into_iter().enumerate() {
+				// zsh forks each stage but the last at once ([`zsh_forked_tails`]).
+				if i + 1 < count && self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					let mut tail = Vec::new();
+					zsh_forked_tails(stage, &mut tail);
+					self.add_tails(tail);
+				}
 				irs.push(StageIr {
 					entry:       self.here(),
 					pipe_stderr: stage.pipe_stderr(),
@@ -1076,11 +1121,14 @@ impl Lower {
 				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash {
 					let mut tail = Vec::new();
 					bash_tails(body, &mut tail);
-					for node in tail {
-						if let Err(at) = self.unit.tails.binary_search(&node) {
-							self.unit.tails.insert(at, node);
-						}
-					}
+					self.add_tails(tail);
+				} else {
+					// zsh runs a subshell's body as code it exits after
+					// (`execlist(state, 0, 1)`), forked or not: its last
+					// `( … )` runs without another fork.
+					let mut tail = Vec::new();
+					zsh_tails(body, &mut tail);
+					self.add_tails(tail);
 				}
 				self.emit(Opcode::Enter, 0, 0, id);
 				let spawn = self.unit.spawns.len() as u32;
@@ -1369,6 +1417,11 @@ impl Lower {
 				});
 				self.emit(Opcode::Spawn, spawn, 0, id);
 				let entry = self.here();
+				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					let mut tail = Vec::new();
+					zsh_forked_tails(c.body(), &mut tail);
+					self.add_tails(tail);
+				}
 				self.command(c.body())?;
 				self.emit(Opcode::SubExit, 0, 0, id);
 				let end = self.here();
