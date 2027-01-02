@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -242,6 +243,57 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CARD_AFTER_POLL");
 		expect(runEvents).toEqual(["pause", "end"]);
 	});
+
+	// A broadcast starts no agent: a broadcast leg stranded after the run's last aside poll goes into the conversation
+	// without a turn, and that run ends. A peer's direct message stranded the same way keeps its turn, and its run
+	// pauses for it.
+	it.each([
+		{ address: "all", calls: 1, carrying: 0, events: ["end"] },
+		{ address: "StrandedChild", calls: 2, carrying: 1, events: ["pause", "end"] },
+	])(
+		"a message to $address that lands after a run's last aside poll makes $calls model call(s)",
+		async ({ address, calls, carrying, events }) => {
+			const registry = AgentRegistry.global();
+			const body = `stranded-after-poll-${address}`;
+			let sent = false;
+			const harness = await createHarness(async () => {
+				if (sent) return;
+				sent = true;
+				expect(harness.session.isStreaming).toBe(true);
+				const result = await executeSend({ registry, senderId: "StrandedMain" }, { to: address, message: body });
+				expect(result.details?.receipts).toEqual([{ to: "StrandedChild", outcome: "injected" }]);
+				expect(harness.session.hasQueuedIrcFrom("StrandedMain")).toBe(true);
+			});
+			registry.register({ id: "StrandedMain", displayName: "StrandedMain", kind: "main", session: null });
+			// Its parent is another agent, so the direct message waits in the IRC queue as a broadcast leg does.
+			registry.register({
+				id: "StrandedChild",
+				displayName: "StrandedChild",
+				kind: "sub",
+				parentId: "OtherParent",
+				status: "running",
+				session: harness.session,
+			});
+			try {
+				await harness.session.prompt("finish this turn");
+				await settle(harness.session);
+				expect(sent).toBe(true);
+				const records = harness.session.agent.state.messages.filter(
+					message =>
+						message.role === "custom" &&
+						message.customType === "irc:incoming" &&
+						JSON.stringify(message.details).includes(body),
+				);
+				expect(records).toHaveLength(1);
+				expect(harness.mock.calls).toHaveLength(calls);
+				expect(requestsContaining(harness.mock, body)).toBe(carrying);
+				expect(harness.runEvents).toEqual([...events]);
+			} finally {
+				registry.unregister("StrandedChild");
+				registry.unregister("StrandedMain");
+			}
+		},
+	);
 
 	it("in plan mode, an aside without triggerTurn stranded after a run's last aside poll folds, and that run ends", async () => {
 		let sent = false;

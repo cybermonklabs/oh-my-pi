@@ -414,6 +414,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
+		holdUntil: (bus, agentId, untilMs, messages) => bus.holdUntil(agentId, untilMs, messages),
 		// A dead worker's receiver must not keep refusing (or swallowing) its agent's messages, and the agent its
 		// extension drove there must not stay `running` or `idle` with nothing left to run, end or answer it.
 		attachReceiver: (bus, agentId, receive) => {

@@ -515,6 +515,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	/**
+	 * The park of `id` in flight, or the worker retirement fence that holds it, as a promise that settles when it ends;
+	 * undefined when none is in flight, or when the retirement it waits on passed its deadline (the worker's exit then
+	 * detaches the session, as {@link ensureLive} reads it). A cancelled park counts until it returns: a fence can
+	 * replace it meanwhile, and {@link ensureLive} would follow that fence. Waiting on it cancels nothing and revives
+	 * nothing. A caller that waits asks again after the wait.
+	 */
+	parkInFlight(id: string): Promise<void> | undefined {
+		const park = this.#parks.get(id);
+		if (!park) return undefined;
+		const deadline = park.retirement?.deadline;
+		if (deadline?.aborted) return undefined;
+		return untilAborted(deadline, park.promise).then(
+			() => {},
+			() => {},
+		);
+	}
+
+	/**
 	 * True while a {@link release} of the agent `id` is in flight: from the step in which it drops the agent's
 	 * adoption, if there is one, until it has called that adoption's release hook and ended. A release that took no
 	 * adoption calls no hook. Matched by id, not by the registered ref, which the released session's dispose may

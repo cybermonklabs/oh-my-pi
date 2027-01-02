@@ -12,7 +12,7 @@ import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { IrcMessage } from "../irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
@@ -209,8 +209,8 @@ export interface AgentSessionHandle {
 	hasIrcInterrupts(): boolean;
 	/** Emit a display-only IRC relay observation on this session's UI. */
 	emitIrcRelayObservation(record: CustomMessage): void;
-	/** Deliver an IRC message into this recipient session. */
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
+	/** Deliver an IRC message into this recipient session; `stopped`: it refused a broadcast leg, its agent stopped. */
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery>;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */

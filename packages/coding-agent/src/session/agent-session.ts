@@ -294,7 +294,8 @@ import {
 	sessionLocalProtocolOptions,
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
-import type { IrcMessage } from "../irc/irc-types";
+import { IrcBus } from "../irc/bus";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
@@ -3144,7 +3145,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
-	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
+	 *  the agent responds to the peer; a broadcast leg goes into context without one
+	 *  (#strandedRecordWakes). Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
 		try {
@@ -3178,6 +3180,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Folding the last record removes a wake source without starting another loop.
 			this.#scheduleRunCheck();
 		}
+	}
+
+	/**
+	 * A subagent's run that a model cooldown stopped before its first request took IRC messages that no turn answered,
+	 * and its transcript may hold more since its last reply: messages a prompt or a wake folded in without a turn of
+	 * their own, or that the run before took at its last turn boundary. They are in its transcript, but nothing wakes
+	 * the subagent when the cooldown ends, and it parks meanwhile. The bus takes them back and delivers each again once
+	 * the cooldown ends ({@link IrcBus.holdUntil}), which revives the subagent. A parent's message reached the run as
+	 * a steer; it goes back as the message the parent sent, with its id. The main session never parks, and its next
+	 * prompt reads the messages its transcript keeps.
+	 */
+	#holdIrcAfterRouteStop(runMessages: readonly AgentMessage[], stop: AgentRouteStop): void {
+		const agentId = this.#agentId;
+		if (this.#agentKind !== "sub" || agentId === undefined || !stop.retryable || stop.retryAtMs === undefined) return;
+		// Back to the last reply before this run: what follows it reached no request. An earlier stop's reply ends the
+		// scan too, as that stop handed back what came before it.
+		const own = new Set(runMessages);
+		const transcript = this.agent.state.messages;
+		let start = transcript.length;
+		while (start > 0) {
+			const prior = transcript[start - 1]!;
+			if (prior.role === "assistant" && !own.has(prior)) break;
+			start--;
+		}
+		const held: IrcMessage[] = [];
+		const seen = new Set<AgentMessage>();
+		for (const message of [...transcript.slice(start), ...runMessages]) {
+			if (seen.has(message)) continue;
+			seen.add(message);
+			const ircMessage = this.#unansweredIrcMessage(message, agentId);
+			if (ircMessage && !held.some(kept => kept.id === ircMessage.id)) held.push(ircMessage);
+		}
+		if (held.length === 0) return;
+		try {
+			IrcBus.global().holdUntil(agentId, stop.retryAtMs, held);
+		} catch (error) {
+			logger.warn("IRC messages a route stop left unanswered could not be handed back", {
+				agentId,
+				count: held.length,
+				error: String(error),
+			});
+		}
+	}
+
+	/** The bus message `message` delivered to this subagent: an incoming IRC record, or a parent's steer. */
+	#unansweredIrcMessage(message: AgentMessage, agentId: string): IrcMessage | undefined {
+		if (message.role === "user" && message.parentIrc) {
+			const source = this.#irc.parentSteerSource(message);
+			if (source) return source;
+			// A steer this bridge did not make keeps no id: the bus holds it under a new one of the time it came, which
+			// places it among the bus's own ids in send order.
+			const { from, body } = message.parentIrc;
+			return { id: Snowflake.next(message.timestamp), from, to: agentId, body, ts: message.timestamp };
+		}
+		if (message.role !== "custom" || message.customType !== "irc:incoming" || !isRecord(message.details)) {
+			return undefined;
+		}
+		const { id, from, fromLabel, message: body, replyTo } = message.details;
+		if (typeof id !== "string" || typeof from !== "string" || typeof body !== "string") return undefined;
+		return {
+			id,
+			from,
+			to: agentId,
+			body,
+			ts: message.timestamp,
+			...(typeof fromLabel === "string" ? { fromLabel } : {}),
+			...(typeof replyTo === "string" ? { replyTo } : {}),
+			...(message.details.wakeRelay === true ? { wakeRelay: true } : {}),
+			...(message.details.broadcast === true ? { broadcast: true } : {}),
+			...(message.details.progress === true ? { progress: true } : {}),
+		};
 	}
 
 	/** Whether an ACP client's next prompt must own a new agent-initiated turn. */
@@ -3232,6 +3305,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with `triggerTurn` does, so neither plan mode nor a user interrupt, before or after the
 		// send, folds it: a user who does not want that turn interrupts it once it runs.
 		if (this.#turnRequestingAsides.has(record)) return true;
+		// A broadcast starts no agent. A broadcast leg still queued when the run ends (it came after the
+		// run's last aside poll, or a kill or stop skipped that poll) goes into the conversation without a
+		// turn, also when the agent finished or was killed. A direct message stranded the same way keeps
+		// its turn.
+		if (record.role === "custom" && record.customType === "irc:incoming" && isRecord(record.details)) {
+			if (record.details.broadcast === true) return false;
+		}
 		// Plan mode: fold stranded IRC asides into context without waking an
 		// autonomous turn. Convergence to ask/resolve stays user-driven.
 		if (this.#planModeState?.enabled) return false;
@@ -9509,7 +9589,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			if (event.stop) {
-				// The route hook sent nothing and said why: nothing of this turn is retried, compacted or continued.
+				// The route hook sent nothing and said why: nothing of this turn is retried, compacted or continued. The
+				// IRC messages no request answered since the last reply wait for the cooldown's end on the bus.
+				this.#holdIrcAfterRouteStop(settledMessages, event.stop);
 				await this.#recovery.endTurnOnRouteStop(msg, event.stop);
 				maintenanceRoute("route-stop", { code: event.stop.code });
 				await endRun(true);
@@ -23867,10 +23949,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Delivers an IRC message into this recipient session. */
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	/**
+	 * Delivers an IRC message into this recipient session. A broadcast leg is refused (`"stopped"`) once this
+	 * session's agent stopped running ({@link #stoppedForBroadcast}), checked in the step that would queue it.
+	 */
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
+		// A broadcast starts no agent. The bus checks the recipient before it calls here, but this call can
+		// wait for admission (a worker's RPC) while an Agent Hub kill or a park stops the agent.
+		if (msg.broadcast === true && this.#stoppedForBroadcast()) {
+			logger.debug("IRC broadcast leg refused: its agent stopped running", {
+				from: msg.from,
+				to: msg.to,
+				id: msg.id,
+			});
+			return Promise.resolve("stopped");
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Whether this session's agent stopped running, as its registry records it: killed (`aborted`), parked, or no
+	 * longer registered. A park still in flight is not a stop here: a park decides only after a yield whether it takes
+	 * the agent, and the bus waits it out once the session admits the leg. A session with no agent id or registry has
+	 * no such record and never reads as stopped.
+	 */
+	#stoppedForBroadcast(): boolean {
+		const registry = this.#agentRegistry;
+		const agentId = this.#agentId;
+		if (!registry || !agentId) return false;
+		const ref = registry.get(agentId);
+		return !ref || ref.status === "aborted" || ref.status === "parked";
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */

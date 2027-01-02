@@ -24,7 +24,7 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { IrcMessage } from "../irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -435,7 +435,7 @@ export type SessionHostProtocol = {
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
-	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
+	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[], void>;
 	/** The session's `ircWakesPending` read now; its state is published first, so main's copy agrees on arrival. */
 	ircWakesPendingNow: RpcMethod<[], boolean>;
@@ -545,7 +545,7 @@ export type SessionBridgeProtocol = {
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
-	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
+	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;

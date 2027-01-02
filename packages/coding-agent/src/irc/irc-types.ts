@@ -24,9 +24,10 @@ export interface IrcMessage {
 	 */
 	wakeRelay?: boolean;
 	/**
-	 * One leg of an `all` broadcast. Like relays, broadcasts never draw an
-	 * automatic wake-turn reply: every woken idle peer would otherwise answer
-	 * the broadcaster, mostly to say the message was not for it.
+	 * One leg of an `all` broadcast. A broadcast goes only to the agents that run a
+	 * turn when it is sent, and it starts no turn: it wakes no idle agent and
+	 * revives no parked or killed one. Like relays, broadcasts never draw an
+	 * automatic wake-turn reply.
 	 */
 	broadcast?: boolean;
 	/**
@@ -35,13 +36,36 @@ export interface IrcMessage {
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/**
+	 * Delivered again by the bus after a model cooldown: the recipient took it during the cooldown, and the run that
+	 * took it ended before any request, so no turn answered it (see `IrcBusApi.holdUntil`).
+	 */
+	resent?: boolean;
 }
+
+/**
+ * Why a broadcast leg reached nobody: its recipient stopped running after the broadcast chose it. It parked or began
+ * to park (`parked`), it was killed (`stopped`), or its registry record is gone (`removed`). A broadcast starts no
+ * agent, so the leg is not delivered and the agent is not revived.
+ */
+export type BroadcastStopReason = "parked" | "stopped" | "removed";
+
+/**
+ * What a recipient session did with a message: queued it for its running turn (`injected`), woke for it (`woken`), or
+ * refused a broadcast leg because its agent stopped running (`stopped`).
+ */
+export type IrcSessionDelivery = "injected" | "woken" | "stopped";
 
 /** Delivery outcome for one peer recipient. */
 export interface IrcDeliveryReceipt {
 	to: string;
 	outcome: "injected" | "woken" | "revived" | "failed";
 	error?: string;
+	/**
+	 * Set on a `failed` broadcast leg whose recipient stopped running before the leg reached it, for this reason. The
+	 * broadcast left that peer out; it is not a failure of the send.
+	 */
+	stopReason?: BroadcastStopReason;
 }
 
 /**
