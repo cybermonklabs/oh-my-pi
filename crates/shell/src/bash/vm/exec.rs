@@ -3221,9 +3221,7 @@ fn leave_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, held: Option<Pend
 		return false;
 	}
 	if exit {
-		if let Some(held) = held {
-			vp.pending_break = Some(Box::new(held));
-		}
+		let _ = held;
 		report_jump(k, vp, cx, 0, Jump::Errexit);
 		exit_shell(k, vp, cx, status, Jump::Errexit);
 		return false;
