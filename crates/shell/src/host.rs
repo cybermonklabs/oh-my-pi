@@ -62,11 +62,34 @@ pub const TERM_GRACE: Duration = Duration::from_secs(1);
 pub trait SpawnObserver: Send + Sync {
 	/// `pid` was spawned; it leads its own session and process group, so
 	/// its process group id is `pid` too (Unix). `detached`: it runs in a
-	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]).
-	fn spawned(&self, pid: u32, lineage: Lineage);
+	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]). Returns
+	/// what to call once this process is gone ([`ExtProc::on_reaped`]), if
+	/// anything: from the thread that reaped it, after [`Self::released`];
+	/// the call names this spawn, not its pid, which the OS may reuse by
+	/// then.
+	fn spawned(&self, pid: u32, lineage: Lineage) -> Option<crate::bash::ReapHook>;
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
+	/// A launch in `lineage` is in flight: the host resolves the URLs the
+	/// program is spawned with first, or retries a busy program. Returns what
+	/// to call once it is over, if anything: after [`Self::spawned`] when it
+	/// started the program, else once it failed or was dropped.
+	fn launching(&self, _lineage: Lineage) -> Option<crate::bash::ReapHook> {
+		None
+	}
+}
+
+/// Calls its hook as it drops: the end of a launch in flight
+/// ([`SpawnObserver::launching`]).
+struct OnDrop(Option<crate::bash::ReapHook>);
+
+impl Drop for OnDrop {
+	fn drop(&mut self) {
+		if let Some(hook) = self.0.take() {
+			hook();
+		}
+	}
 }
 
 /// The shell's standard streams, replaced for each run.
@@ -547,6 +570,9 @@ pub struct PiHost {
 	fs:                   Box<dyn Fs + Send>,
 	pub(crate) units:     Units,
 	pub(crate) observing: Option<Admission>,
+	/// A unit ended since the driver last pruned the lineages
+	/// ([`Units::prune`]).
+	pub(crate) prune_due: bool,
 	/// Forwarding ends with the destination: the run (`None`) or a
 	/// published parent job. Each pump also drains its own job's stream.
 	capture_cuts:         HashMap<Option<JobToken>, Vec<Cut>>,
@@ -747,9 +773,10 @@ impl Launcher {
 		child = self.spawns.track(lineage, child);
 		match &self.observer {
 			Some(observer) => {
-				let pid = child.pid();
-				observer.spawned(pid, lineage);
-				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
+				let unreaped = observer
+					.spawned(child.pid(), lineage)
+					.and_then(|hook| child.on_reaped(hook));
+				Box::new(Observed { child, observer: Arc::clone(observer), released: false, unreaped })
 			},
 			None => child,
 		}
@@ -815,6 +842,7 @@ impl PiHost {
 			vfs: None,
 			units: Units::default(),
 			observing: None,
+			prune_due: false,
 			capture_cuts: HashMap::new(),
 			unit_pumps: HashMap::new(),
 			runs: HashMap::new(),
@@ -1115,6 +1143,15 @@ impl crate::bash::Host for PiHost {
 			Some(log) => child.map(|child| log.watch(child)),
 			None => child,
 		};
+		// The launch counts among the unit's processes until it started the
+		// program (which counts then) or failed: the program can come later.
+		let launching = OnDrop(
+			self
+				.launcher
+				.observer
+				.as_ref()
+				.and_then(|observer| observer.launching(spec.lineage)),
+		);
 		let Some(fs) = self
 			.vfs
 			.as_ref()
@@ -1122,18 +1159,24 @@ impl crate::bash::Host for PiHost {
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
 			let pending = self.launcher.launch(spec, changes, &self.runtime);
-			return Box::pin(async move { logged(pending.await) });
+			return Box::pin(async move {
+				let child = logged(pending.await);
+				drop(launching);
+				child
+			});
 		};
 		let launcher = self.launcher.clone();
 		let runtime = self.runtime.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			logged(
+			let child = logged(
 				rest
 					.launch(&hosted, |spec| launcher.launch(spec, changes, &runtime))
 					.await,
-			)
+			);
+			drop(launching);
+			child
 		})
 	}
 
@@ -1276,6 +1319,10 @@ impl crate::bash::Host for PiHost {
 		self.units.identify(token, number, pid, detached);
 	}
 
+	fn unit_deciding(&mut self, token: JobToken, deciding: bool) {
+		self.units.deciding(token, deciding);
+	}
+
 	fn poll_unit_output(&mut self, token: JobToken, cx: &mut Context<'_>) -> Poll<()> {
 		let Some(unit) = self.unit_pumps.get_mut(&token) else {
 			return Poll::Ready(());
@@ -1302,6 +1349,7 @@ impl crate::bash::Host for PiHost {
 
 	fn unit_ended(&mut self, token: JobToken, status: i32) {
 		self.unit_pumps.remove(&token);
+		self.prune_due = true;
 		let published = self.units.ended(token, status);
 		// An unpublished group's pipe can still carry a live descendant's
 		// output to the enclosing job. Only cut at a public job boundary.
@@ -1586,6 +1634,9 @@ struct Observed {
 	child:    Box<dyn ExtProc>,
 	observer: Arc<dyn SpawnObserver>,
 	released: bool,
+	/// The observer's reap hook, where the child cannot tell its reap: called
+	/// as this handle drops.
+	unreaped: Option<crate::bash::ReapHook>,
 }
 
 impl Observed {
@@ -1631,11 +1682,18 @@ impl ExtProc for Observed {
 	fn release(&mut self) {
 		self.child.release();
 	}
+
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.child.on_reaped(hook)
+	}
 }
 
 impl Drop for Observed {
 	fn drop(&mut self) {
 		self.release();
+		if let Some(reaped) = self.unreaped.take() {
+			reaped();
+		}
 	}
 }
 

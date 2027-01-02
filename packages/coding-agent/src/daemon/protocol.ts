@@ -284,7 +284,15 @@ export interface DaemonCompletionUnregisterOptions {
  */
 export interface DaemonClient {
 	readonly welcome: DaemonWelcome;
-	request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>>;
+	/**
+	 * `beforeSend` runs synchronously right before the request is written to a connection (after any connect); a
+	 * throw sends nothing and rejects with the error.
+	 */
+	request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		beforeSend?: () => void,
+	): Promise<DaemonResult<O["op"]>>;
 	/** Find-or-start; the returned lease dies with this client's connection. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult>;
 	release(lease: string): Promise<void>;

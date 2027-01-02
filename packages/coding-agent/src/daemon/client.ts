@@ -492,32 +492,48 @@ class DaemonConnection implements DaemonClient {
 		return this.#ensureConnected();
 	}
 
-	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	/**
+	 * Send `operation` and resolve with its result. `beforeSend` runs synchronously right before the request is
+	 * written to a connection (after any connect, and again before a retry): a throw sends nothing and rejects with
+	 * the error, so a check it makes holds until the daemon has the request.
+	 */
+	async request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		beforeSend?: () => void,
+	): Promise<DaemonResult<O["op"]>> {
 		try {
-			return await this.#request(operation, signal);
+			return await this.#request(operation, signal, beforeSend);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRestartingError) || !this.#options.awaitRestart) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
-			return this.#request(operation, signal);
+			return this.#request(operation, signal, beforeSend);
 		}
 	}
 
-	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async #request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		beforeSend?: () => void,
+	): Promise<DaemonResult<O["op"]>> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
-		return this.#sendRequest(this.#link?.conn, operation, signal);
+		return this.#sendRequest(this.#link?.conn, operation, signal, beforeSend);
 	}
 
 	async #sendRequest<O extends DaemonOp>(
 		conn: IpcConnection | undefined,
 		operation: O,
 		signal?: AbortSignal,
+		beforeSend?: () => void,
 	): Promise<DaemonResult<O["op"]>> {
 		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
+		// No await between this and the send below.
+		beforeSend?.();
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		const timeoutMs = requestTimeoutMs(operation);

@@ -40,6 +40,9 @@ const bodies = new Map<string, Body>();
 const deliveries: unknown[] = [];
 const events: unknown[] = [];
 const waitStarts = new Map<string, PromiseWithResolvers<void>>();
+/** What the `registerGone` job's process answers, and the timeouts it was asked with. */
+let goneAnswer = true;
+const goneCalls: number[] = [];
 
 function waitStart(id: string): PromiseWithResolvers<void> {
 	let started = waitStarts.get(id);
@@ -204,6 +207,17 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			const job = manager(args[0]).getJob(String(args[1]));
 			return { hasWidgetInputs: job?.widgetInputs !== undefined, pids: job?.process?.pids() ?? null };
 		}
+		case "registerGone":
+			return registerGone(manager(args[0]), String(args[1]));
+		case "setGone":
+			goneAnswer = args[0] === true;
+			return true;
+		case "goneCalls":
+			return goneCalls.splice(0);
+		case "waitGone": {
+			const job = manager(args[0]).getJob(String(args[1]));
+			return job?.process?.waitGone ? await job.process.waitGone(Number(args[2])) : null;
+		}
 		case "cancelAllShutdown":
 			manager(args[0]).cancelAll(undefined, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 			return true;
@@ -266,6 +280,36 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			throw new Error(`unknown probe ${op}`);
 	}
 };
+
+/** A shell job row whose process tells when its programs are gone, as a worker's shell job controller publishes. */
+function registerGone(jobs: AsyncJobManagerApi, ownerId: string): string {
+	const entry: Body = { finish: Promise.withResolvers() };
+	const id = jobs.register(
+		"bash",
+		"fixture shell job",
+		async ({ signal }) => {
+			entry.signal = signal;
+			const aborted = Promise.withResolvers<never>();
+			signal.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
+			return await Promise.race([entry.finish.promise, aborted.promise]);
+		},
+		{
+			ownerId,
+			origin: "shellChild",
+			process: {
+				command: "fixture --shell",
+				cwd: "/fixture",
+				pids: () => [4242],
+				waitGone: async timeoutMs => {
+					goneCalls.push(timeoutMs);
+					return goneAnswer;
+				},
+			},
+		},
+	);
+	bodies.set(id, entry);
+	return id;
+}
 
 function costGate(value: unknown): CostGateApi {
 	if (!(value instanceof RemoteCostGate)) throw new Error("expected a remote cost gate");

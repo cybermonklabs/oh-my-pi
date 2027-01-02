@@ -281,15 +281,17 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 	session.registerSessionChangeCallback?.(detach);
 }
 
+/** `beforeSend`: see `DaemonClient.request`. */
 async function request<O extends DaemonOp>(
 	session: ToolSession,
 	operation: O,
 	signal?: AbortSignal,
+	beforeSend?: () => void,
 ): Promise<DaemonResult<O["op"]>> {
 	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
 	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
-	return client.request(operation, signal);
+	return client.request(operation, signal, beforeSend);
 }
 
 async function serviceRef(
@@ -547,17 +549,18 @@ export async function adoptService(
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(name)) throw new ToolError(SERVICE_NAME_RULE);
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
-	const retire =
+	const adoption =
 		session.asyncJobManager &&
-		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+		(await shellJobController(session.asyncJobManager).prepareAdoption(pid, {
 			ownerId: session.getAgentId?.() ?? undefined,
-		});
+		}));
 	const persist = cfgLaunchPersist.get(session.settings);
+	const ref = await serviceRef(session, name);
 	const { unit } = await request(
 		session,
 		{
 			op: "open",
-			...(await serviceRef(session, name)),
+			...ref,
 			label: name,
 			adopt: pid,
 			// Held like a started service: on this process's lease, or until stopped.
@@ -567,8 +570,10 @@ export async function adoptService(
 			lease: !persist,
 		},
 		signal,
+		// The job can end or change hands during the awaits (the connect too): look again as the request goes out.
+		adoption ? () => adoption.confirm() : undefined,
 	);
-	const retiredJobId = retire?.();
+	const retiredJobId = adoption?.retire();
 	track(session, unit);
 	trackUnownedLease(session, unit);
 	return { unit, retiredJobId };

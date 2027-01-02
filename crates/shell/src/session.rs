@@ -67,7 +67,7 @@ use std::{
 	pin::Pin,
 	sync::{
 		Arc, Weak,
-		atomic::{AtomicBool, AtomicU8, Ordering},
+		atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 	},
 	task::{Context, Wake, Waker},
 	time::{Duration, Instant},
@@ -104,9 +104,22 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// ([`Driver::settle`]): about 8 ms.
 const SETTLE_STEPS: u32 = 4;
 
+/// Longest a command's end steps and parks on while a background job it
+/// started has its program's launch in flight ([`Driver::settle`]).
+const SETTLE_LAUNCH_WAIT: Duration = Duration::from_secs(1);
+
 /// Longest suspension of the driver: every wake it waits for is delivered by
 /// a waker, so this only bounds the cost of a lost one.
 const MAX_PARK: Duration = Duration::from_secs(1);
+
+/// How often [`units_gone`] looks whether the units it waits for ended; a
+/// reap wakes it at once.
+const UNITS_GONE_POLL: Duration = Duration::from_millis(5);
+
+/// Most unit requests the driver takes in one go within a command
+/// ([`Driver::serve_units_in_run`]): a large batch is served a slice at a
+/// time, with the deadline and the escalations due looked at in between.
+const UNIT_BATCH: usize = 64;
 
 /// Test only: the most one read keeps in the sessions this process starts,
 /// in place of [`EngineConfig::input_limit`]'s default (0 keeps it). Only a
@@ -311,19 +324,56 @@ pub enum SessionError {
 
 /// The live externals of the run in flight (pi's `Shell::pids()`). Cheap to
 /// clone; clones share the list.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Children(Arc<ChildrenState>);
 
 #[derive(Default)]
 struct ChildrenState {
 	/// A run is in flight.
-	active: AtomicBool,
+	active:  AtomicBool,
 	/// Live pids in spawn order, each with whether it runs in a detached
 	/// (`nohup`) tree.
-	pids:   Mutex<Vec<(u32, Lineage)>>,
+	pids:    Mutex<Vec<(u32, Lineage)>>,
+	/// The session's tracked units.
+	units:   Units,
+	/// What tracked units have running outside the shell: each external not
+	/// gone yet (also those the engine let go of, which the spawner still
+	/// ends, TERM then KILL after the grace, and reaps) and each launch in
+	/// flight, by an id of its own (a pid can name another process once its
+	/// process is reaped), with its unit and the units that one was started
+	/// in ([`Units::lineage`]).
+	running: Mutex<Vec<(u64, Vec<JobToken>)>>,
+	/// The next id of [`Self::running`].
+	next:    AtomicU64,
+	/// Rings as one of [`Self::running`] ends.
+	ended:   tokio::sync::Notify,
+}
+
+impl ChildrenState {
+	/// Count something unit `unit` runs outside the shell among
+	/// [`Self::running`] until the returned hook is called.
+	fn track(self: &Arc<Self>, unit: JobToken) -> crate::bash::ReapHook {
+		let id = self.next.fetch_add(1, Ordering::Relaxed);
+		let units = self.units.lineage(unit);
+		self.running.lock().push((id, units));
+		let state = Arc::clone(self);
+		Box::new(move || {
+			{
+				let mut running = state.running.lock();
+				if let Some(i) = running.iter().position(|&(at, _)| at == id) {
+					running.swap_remove(i);
+				}
+			}
+			state.ended.notify_waiters();
+		})
+	}
 }
 
 impl Children {
+	fn new(units: Units) -> Self {
+		Self(Arc::new(ChildrenState { units, ..ChildrenState::default() }))
+	}
+
 	/// Pids of the live externals spawned by the run in flight, in spawn
 	/// order; empty while no run is in flight.
 	pub fn pids(&self) -> Vec<i32> {
@@ -358,11 +408,53 @@ impl Children {
 	fn set_active(&self, active: bool) {
 		self.0.active.store(active, Ordering::Release);
 	}
+
+	/// Whether a unit of `tokens`, or a unit started in one of them, has not
+	/// ended, or has an external not gone yet or a launch in flight.
+	fn run_in(&self, tokens: &[JobToken]) -> bool {
+		self.0.units.run_in(tokens)
+			|| self
+				.0
+				.running
+				.lock()
+				.iter()
+				.any(|(_, units)| units.iter().any(|unit| tokens.contains(unit)))
+	}
+}
+
+/// Wait until each unit of `tokens`, and each unit started in one of them,
+/// has ended and every external they started is gone (reaped: its pid free),
+/// with no launch of theirs in flight, for up to `timeout`: whether they all
+/// are. A unit `children`'s units do not record counts as ended. A unit ends
+/// as its shell is done with its programs, which can be before they are
+/// gone: a cancel's TERM ends the shell of a `nohup` job while the program
+/// lives on to the KILL after the grace, and a program the engine let go of
+/// is ended and reaped by the spawner.
+pub(crate) async fn units_gone(
+	children: &Children,
+	tokens: &[JobToken],
+	timeout: Duration,
+) -> bool {
+	let deadline = tokio::time::Instant::now() + timeout;
+	loop {
+		// Taken before the check: an end after it still wakes this wait.
+		let ended = children.0.ended.notified();
+		if !children.run_in(tokens) {
+			return true;
+		}
+		let now = tokio::time::Instant::now();
+		if now >= deadline {
+			return false;
+		}
+		// A unit's end rings nothing here: look again after a while.
+		let _ = tokio::time::timeout_at(deadline.min(now + UNITS_GONE_POLL), ended).await;
+	}
 }
 
 impl SpawnObserver for Children {
-	fn spawned(&self, pid: u32, lineage: Lineage) {
+	fn spawned(&self, pid: u32, lineage: Lineage) -> Option<crate::bash::ReapHook> {
 		self.0.pids.lock().push((pid, lineage));
+		Some(self.0.track(lineage.unit?))
 	}
 
 	fn released(&self, pid: u32) {
@@ -370,6 +462,10 @@ impl SpawnObserver for Children {
 		if let Some(i) = pids.iter().position(|&(p, _)| p == pid) {
 			pids.remove(i);
 		}
+	}
+
+	fn launching(&self, lineage: Lineage) -> Option<crate::bash::ReapHook> {
+		Some(self.0.track(lineage.unit?))
 	}
 }
 
@@ -697,7 +793,7 @@ impl Session {
 		let SessionConfig { env, cwd, fs, vfs, runtime, extras, output_decoding, term_grace } =
 			config;
 		let (jobs, rx) = flume::unbounded();
-		let children = Children::default();
+		let children = Children::new(units.clone());
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
 		let extras = extras.unwrap_or_else(|| runtime.clone());
@@ -1008,6 +1104,18 @@ impl UnitControl {
 		self.units.exit(token)
 	}
 
+	/// How the unit is known by pid now ([`crate::units::UnitPid`]), also
+	/// after the command that reported it returned; `None` when unknown or
+	/// released.
+	pub fn pid(&self, token: JobToken) -> Option<crate::units::UnitPid> {
+		self.units.pid(token)
+	}
+
+	/// Whether the unit is recorded and has not ended.
+	pub fn live(&self, token: JobToken) -> bool {
+		self.units.live(token)
+	}
+
 	pub fn streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> {
 		self.units.streams(token)
 	}
@@ -1212,10 +1320,11 @@ impl Driver {
 			UnitRequest::Release(token) => {
 				// Observation was removed synchronously. An earlier explicit cancel
 				// still owns its escalation, even after the caller released the
-				// row.
+				// row, while the unit runs (a `nohup` program can outlive the
+				// unit's settling).
 				self
 					.escalations
-					.retain(|&(t, _)| t != token || self.shell.unit_live(t));
+					.retain(|&(t, _)| t != token || self.shell.unit_running(t));
 			},
 		}
 	}
@@ -1230,6 +1339,24 @@ impl Driver {
 				false
 			}
 		});
+	}
+
+	/// Within a command: act on up to [`UNIT_BATCH`] of the unit requests
+	/// that came (a cancel, a release), and on the escalations due; other
+	/// requests wait for the command to end. Only requests queued as it
+	/// starts: a caller that keeps sending cannot hold the command (or
+	/// [`Self::settle`]'s deadline) here. Whether requests are left: their
+	/// bell rang as they came, so the caller serves them before it parks.
+	fn serve_units_in_run(&mut self) -> bool {
+		let jobs = self.jobs.clone();
+		for request in queued(&jobs, UNIT_BATCH) {
+			match request {
+				Request::Unit(unit) => self.unit_request(unit),
+				other => self.pending.push_back(other),
+			}
+		}
+		self.service_units();
+		!jobs.is_empty()
 	}
 
 	fn discard_units(&mut self, run: RunId) {
@@ -1320,13 +1447,7 @@ impl Driver {
 		let mut stopping = Stopping::default();
 		let mut root_status = None;
 		let status = loop {
-			while let Ok(request) = self.jobs.try_recv() {
-				match request {
-					Request::Unit(unit) => self.unit_request(unit),
-					other => self.pending.push_back(other),
-				}
-			}
-			self.service_units();
+			let more = self.serve_units_in_run();
 			let wanted = cancel.get();
 			if wanted > applied {
 				let sig = if wanted >= CancelLevel::KILL {
@@ -1380,7 +1501,11 @@ impl Driver {
 			{
 				break status;
 			}
-			if blocked {
+			if more {
+				// Serve the rest first: parking would wait for a bell that
+				// rang already.
+				tokio::task::yield_now().await;
+			} else if blocked {
 				self.wait().await;
 			} else if idle {
 				// Only `stopping` is left. `wait` would return at once: an idle
@@ -1399,7 +1524,7 @@ impl Driver {
 			}
 		}
 		let exited = self.shell.ended_by_exit(run);
-		self.settle().await;
+		self.settle(run).await;
 		self.host.finish_unit_capture().await;
 		// A job that ended awaiting its output's flush to the run is reaped
 		// now, not published as a job this run left running: a step without
@@ -1453,17 +1578,67 @@ impl Driver {
 	/// external spawned, a pipe read) before the command reports, so the
 	/// caller's next look at the session (`live_external_jobs`) sees what the
 	/// command left running. Bounded: a busy background loop never waits.
-	async fn settle(&mut self) {
-		for _ in 0..SETTLE_STEPS {
+	///
+	/// While a job run `run` started has its program's launch in flight
+	/// ([`Shell::unit_launching`]: the host resolving the URLs the program is
+	/// spawned with, as for a `REDIS_URL=redis://…` in its environment), it
+	/// steps and parks on until no launch is left, for at most
+	/// [`SETTLE_LAUNCH_WAIT`] from the first it saw, so the command reports
+	/// that job by its program's pid (`UnitInfo::pid`). It waits for nothing
+	/// else a job does before its launch. A pid decided after the command
+	/// reported is read by the job's token ([`UnitControl::pid`]). The unit
+	/// requests that come and the escalations due are served meanwhile, as
+	/// while the command ran, a slice at a time, the deadline looked at
+	/// after each.
+	async fn settle(&mut self, run: RunId) {
+		let mut steps = 0;
+		let mut deadline = None;
+		loop {
+			let more = self.serve_units_in_run();
+			match self.launch_deadline(run, &mut deadline) {
+				Some(at) if Instant::now() >= at => break,
+				None if steps >= SETTLE_STEPS => break,
+				_ => {},
+			}
 			self.poll_tools();
 			match self.step(Budget::default()) {
-				Step::Done { run, status } => self.on_done(run, status),
+				Step::Done { run: done, status } => self.on_done(done, status),
 				Step::Call { id, call } => self.on_call(id, call),
 				Step::Yield => tokio::task::yield_now().await,
 				Step::SuspendReady => {},
-				Step::Blocked | Step::Paused | Step::Idle => break,
+				Step::Blocked => {
+					let Some(at) = self.launch_deadline(run, &mut deadline) else {
+						break;
+					};
+					if more {
+						// Serve the rest first: parking would wait for a bell
+						// that rang already.
+						tokio::task::yield_now().await;
+						continue;
+					}
+					// The deadline first: wakes that keep coming past it end
+					// the wait all the same.
+					tokio::select! {
+						biased;
+						() = tokio::time::sleep_until(at.into()) => break,
+						() = self.wait() => {},
+					}
+					// A park is no step of the background work.
+					continue;
+				},
+				Step::Paused | Step::Idle => break,
 			}
+			steps += 1;
 		}
+	}
+
+	/// The end of [`Self::settle`]'s wait while a job run `run` started has
+	/// its program's launch in flight: fixed at the first it sees.
+	fn launch_deadline(&self, run: RunId, deadline: &mut Option<Instant>) -> Option<Instant> {
+		self
+			.shell
+			.unit_launching(run)
+			.then(|| *deadline.get_or_insert_with(|| Instant::now() + SETTLE_LAUNCH_WAIT))
 	}
 
 	/// The current records of the variables `names`.
@@ -1519,9 +1694,14 @@ impl Driver {
 				.source_job_ended(&mut self.store, job.vpid, status, died_of);
 			false
 		});
-		self
+		let step = self
 			.shell
-			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget)
+			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget);
+		// Drop the lineages of ended units that nothing can ask for now.
+		if std::mem::take(&mut self.host.prune_due) {
+			self.host.units.prune(&self.shell.units_of_vprocs());
+		}
+		step
 	}
 
 	/// Suspend until the shell may make progress, a job or cancel request
@@ -1564,6 +1744,12 @@ impl Driver {
 			}
 		}
 	}
+}
+
+/// At most `max` of the items queued on `rx` as this is called, in order;
+/// the rest, and those sent after, wait for the next call.
+fn queued<T>(rx: &flume::Receiver<T>, max: usize) -> impl Iterator<Item = T> + '_ {
+	rx.try_iter().take(rx.len().min(max))
 }
 
 /// Test support: seeing a session's shell wait on output that a writer thread
@@ -2017,6 +2203,676 @@ mod tests {
 	fn alive(pid: i32) -> bool {
 		// SAFETY: signal 0 only probes existence.
 		unsafe { libc::kill(pid, 0) == 0 }
+	}
+
+	/// A provider over the host filesystem whose URLs alias nothing and that
+	/// answers once the test opens `gate`: a spawn that names one of its URLs
+	/// awaits that.
+	#[derive(Debug)]
+	struct GatedUrls {
+		/// A lookup reached the gate.
+		entered: tokio::sync::Notify,
+		/// Grants no permit: closing it lets every lookup through.
+		gate:    tokio::sync::Semaphore,
+	}
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for GatedUrls {
+		fn is_native_local(&self, path: &std::path::Path) -> bool {
+			!omp_vfs::is_virtual_path(path)
+		}
+
+		async fn backing_path(
+			&self,
+			_path: &std::path::Path,
+		) -> io::Result<Option<std::path::PathBuf>> {
+			self.entered.notify_one();
+			let _closed = self.gate.acquire().await;
+			Ok(None)
+		}
+
+		async fn open(
+			&self,
+			_path: &std::path::Path,
+			_options: &omp_vfs::OpenOptions,
+		) -> io::Result<omp_vfs::File> {
+			Err(io::ErrorKind::NotFound.into())
+		}
+
+		async fn metadata(&self, _path: &std::path::Path) -> io::Result<omp_vfs::Metadata> {
+			Err(io::ErrorKind::NotFound.into())
+		}
+
+		async fn read_dir(&self, _path: &std::path::Path) -> io::Result<omp_vfs::ReadDir> {
+			Err(io::ErrorKind::NotFound.into())
+		}
+	}
+
+	/// A session whose whole environment is one URL, `ROW_URL`, over a
+	/// [`GatedUrls`] whose gate is shut.
+	fn gated_session() -> (Session, Arc<GatedUrls>) {
+		let urls = Arc::new(GatedUrls {
+			entered: tokio::sync::Notify::new(),
+			gate:    tokio::sync::Semaphore::new(0),
+		});
+		let runtime = tokio::runtime::Handle::current();
+		let vfs = crate::vfs::VfsFs::new(omp_vfs::Fs::new(urls.clone()), runtime.clone());
+		let cwd = std::env::current_dir().unwrap();
+		let session = Session::new(SessionConfig {
+			env: std::iter::once((BString::from("ROW_URL"), BString::from("redis://127.0.0.1:6379")))
+				.collect(),
+			cwd: BString::from(cwd.as_os_str().as_bytes()),
+			fs: Box::new(vfs.clone()),
+			vfs: Some(vfs),
+			runtime,
+			extras: None,
+			output_decoding: None,
+			term_grace: crate::host::TERM_GRACE,
+		})
+		.unwrap();
+		(session, urls)
+	}
+
+	/// How unit `token` is known by pid once it is no longer deciding, or
+	/// `Deciding` still after 5 s.
+	async fn decided(u: &UnitControl, token: JobToken) -> Option<crate::units::UnitPid> {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				match u.pid(token) {
+					Some(crate::units::UnitPid::Deciding) => {
+						tokio::time::sleep(Duration::from_millis(5)).await;
+					},
+					known => break known,
+				}
+			}
+		})
+		.await
+		.unwrap_or(Some(crate::units::UnitPid::Deciding))
+	}
+
+	/// Cancel each of `jobs`, wait for it to settle, then for every program
+	/// it started to be gone (reaped, [`units_gone`]): a job can settle
+	/// before its programs are gone (a `nohup` program outlives the TERM that
+	/// ends its job's shell). No program a test started outlives it, whatever
+	/// it asserts next.
+	async fn reap(
+		u: &UnitControl,
+		children: &Children,
+		rx: &flume::Receiver<crate::units::UnitEvent>,
+		jobs: &[UnitInfo],
+	) {
+		for job in jobs {
+			if u.cancel(job.token) {
+				let (ended, ..) = settled(rx).await;
+				assert_eq!(ended, job.token, "another unit settled first");
+			}
+		}
+		let tokens: Vec<_> = jobs.iter().map(|job| job.token).collect();
+		assert!(
+			units_gone(children, &tokens, TERM_GRACE + Duration::from_secs(5)).await,
+			"a program of {tokens:?} outlived the cancel"
+		);
+	}
+
+	/// A drain takes at most `UNIT_BATCH` of what was queued as it started:
+	/// a sender that refills the queue as each item is handled cannot keep
+	/// it going, and a queue of many requests is served in slices, between
+	/// which the driver looks at its deadline and its escalations.
+	#[test]
+	fn a_drain_takes_a_slice_of_what_was_queued() {
+		let (tx, rx) = flume::unbounded();
+		for i in 0..3 * UNIT_BATCH {
+			tx.send(i).unwrap();
+		}
+		let mut handled = 0;
+		for item in queued(&rx, UNIT_BATCH) {
+			handled += 1;
+			assert!(handled <= 10 * UNIT_BATCH, "the drain takes what was sent during it");
+			tx.send(item).unwrap();
+		}
+		assert_eq!(handled, UNIT_BATCH, "the drain is not one slice");
+		assert_eq!(rx.len(), 3 * UNIT_BATCH, "what was sent during the drain waits for the next");
+	}
+
+	/// A released job is no longer observed: its token reads no pid, also
+	/// while its program runs on.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_released_job_reads_no_pid() {
+		use crate::units::UnitPid;
+		let (mut s, urls) = gated_session();
+		urls.gate.close();
+		let u = s.units();
+		let children = s.children();
+		let jobs = capture(&mut s, observed("/bin/sleep 30 >/dev/null 2>&1 &"))
+			.await
+			.outcome
+			.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let known = decided(&u, job.token).await;
+		u.release(job.token);
+		let released = u.pid(job.token);
+		let running = u.live(job.token);
+		// Through the job table, which still holds the job.
+		sh(&mut s, "kill -KILL %1; wait %1").await;
+		let gone = units_gone(&children, &[job.token], Duration::from_secs(5)).await;
+		assert!(matches!(known, Some(UnitPid::Program(_))), "{known:?}");
+		assert!(running, "the program ended before the release");
+		assert_eq!(released, None, "the released job reads {released:?}");
+		assert!(gone, "the program outlived its kill");
+	}
+
+	/// A cancel settles a job once its shell is done with its programs,
+	/// which can be before they are gone: the TERM ends the job's shell, and
+	/// its program that ignores TERM runs on to the KILL after the grace.
+	/// [`units_gone`] waits for that program to be reaped: it is a wait for
+	/// the processes, not for the settle or for the shell to let go of them.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cancelled_job_is_gone_once_its_programs_are_reaped() {
+		let dir = tempfile::tempdir().unwrap();
+		let ready = dir.path().join("ready");
+		let (mut s, urls) = gated_session();
+		urls.gate.close();
+		let u = s.units();
+		let children = s.children();
+		let rx = listener(&u);
+		let command = format!(
+			"{{ /bin/sh -c 'trap \"\" TERM; echo $$ >\"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec \
+			 /bin/sleep 30' sh '{}'; }} >/dev/null 2>&1 &",
+			ready.display()
+		);
+		let jobs = capture(&mut s, observed(command)).await.outcome.units;
+		let tokens: Vec<_> = jobs.iter().map(|job| job.token).collect();
+		// The program writes its pid once its trap is set; the file appears
+		// whole (`mv`).
+		let pid = tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				if let Ok(pid) = std::fs::read_to_string(&ready) {
+					break pid.trim().parse::<i32>().ok();
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.ok()
+		.flatten();
+		let mut ended = Vec::new();
+		for job in &jobs {
+			if u.cancel(job.token) {
+				ended.push(settled(&rx).await.0);
+			}
+		}
+		let early = units_gone(&children, &tokens, Duration::from_millis(200)).await;
+		let ran = pid.is_some_and(alive);
+		let start = Instant::now();
+		let gone = units_gone(&children, &tokens, TERM_GRACE + Duration::from_secs(5)).await;
+		let waited = start.elapsed();
+		let after = pid.is_some_and(alive);
+		assert!(pid.is_some(), "the program never wrote its pid");
+		assert_eq!(ended, tokens, "the cancel did not settle the job");
+		assert!(ran, "the program did not outlive the settle");
+		assert!(!early, "the job read as gone while its program ran");
+		assert!(gone, "the program was not reaped {waited:?} after the settle");
+		assert!(!after, "the job read as gone while its program was not reaped");
+	}
+
+	/// Queue `4 * UNIT_BATCH` requests that change nothing (releases of
+	/// tokens no unit holds), then the cancel of `target`, which the driver
+	/// reaches only after the slices before it.
+	fn flood(u: &UnitControl, target: JobToken) {
+		for i in 0..4 * UNIT_BATCH as u64 {
+			u.release(JobToken(u64::MAX - i));
+		}
+		assert!(u.cancel(target), "the cancel was not sent");
+	}
+
+	/// The FIFO `dir/name`.
+	fn fifo(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+		let path = dir.path().join(name);
+		let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+		assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+		path
+	}
+
+	/// Writes a line to the FIFO at `path` through a descriptor that also
+	/// reads: the open does not wait for the reader, and the line waits in
+	/// the FIFO for it while the returned descriptor stays open.
+	fn release(path: &std::path::Path) -> std::fs::File {
+		let mut end = std::fs::File::options()
+			.read(true)
+			.write(true)
+			.open(path)
+			.unwrap();
+		io::Write::write_all(&mut end, b"go\n").unwrap();
+		end
+	}
+
+	/// Whether unit `token` settles within `bound`; what else comes on `rx`
+	/// is skipped.
+	async fn settles_within(
+		rx: &flume::Receiver<crate::units::UnitEvent>,
+		token: JobToken,
+		bound: Duration,
+	) -> bool {
+		tokio::time::timeout(bound, async {
+			while let Ok(event) = rx.recv_async().await {
+				if matches!(event, crate::units::UnitEvent::Settled { token: t, .. } if t == token) {
+					return true;
+				}
+			}
+			false
+		})
+		.await
+		.unwrap_or(false)
+	}
+
+	/// A cancel queued behind several slices of requests is served while a
+	/// command runs, slice after slice: the driver parks only once the queue
+	/// is empty, as the bell of the requests left rang already (a park there
+	/// waits `MAX_PARK` a slice). Served: the job settles, as its shell ends
+	/// by the TERM. The job is compound, so that is not its program's end,
+	/// which a slow disk can hold back for seconds after the TERM: a program
+	/// that just started can be in an uninterruptible wait on the disk,
+	/// which no signal ends.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cancel_behind_many_requests_is_served_while_a_command_runs() {
+		let mut s = session();
+		let u = s.units();
+		let rx = listener(&u);
+		let children = s.children();
+		let jobs = capture(&mut s, observed("{ :; /bin/sleep 30; } >/dev/null 2>&1 &"))
+			.await
+			.outcome
+			.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let flooded = async {
+			// The next command runs once the session lists its externals.
+			let running = tokio::time::timeout(Duration::from_secs(5), async {
+				while children.pids().is_empty() {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			})
+			.await
+			.is_ok();
+			flood(&u, job.token);
+			let start = Instant::now();
+			let served = settles_within(&rx, job.token, Duration::from_millis(1500)).await;
+			(running, served, start.elapsed())
+		};
+		let (_, (running, served, waited)) = tokio::join!(sh(&mut s, "/bin/sleep 4"), flooded);
+		u.cancel(job.token);
+		let cleaned = units_gone(&children, &[job.token], TERM_GRACE + Duration::from_secs(5)).await;
+		assert!(running, "the command did not start");
+		assert!(served, "the cancel was not served within {waited:?} while the command ran");
+		assert!(cleaned, "the job outlived its cancel");
+	}
+
+	/// As above while a command settles: the wait for a job's launch serves
+	/// the requests that come slice after slice, and parks only once none
+	/// are left. A cancel served only once that wait ran out
+	/// (`SETTLE_LAUNCH_WAIT`) is late.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cancel_behind_many_requests_is_served_while_a_command_settles() {
+		let (mut s, urls) = gated_session();
+		let u = s.units();
+		let rx = listener(&u);
+		let children = s.children();
+		// A compound job, as above, whose program's spawn names no URL: it
+		// starts at once.
+		let jobs = capture(&mut s, observed("{ unset ROW_URL; /bin/sleep 30; } >/dev/null 2>&1 &"))
+			.await
+			.outcome
+			.units;
+		let [target]: [_; 1] = jobs.try_into().unwrap();
+		let flooded = async {
+			// The next command settles: its job's launch waits at the gate.
+			let entered = tokio::time::timeout(Duration::from_secs(5), urls.entered.notified())
+				.await
+				.is_ok();
+			flood(&u, target.token);
+			let start = Instant::now();
+			let served = settles_within(&rx, target.token, SETTLE_LAUNCH_WAIT * 3 / 4).await;
+			(entered, served, start.elapsed())
+		};
+		let (settling, (entered, served, waited)) = tokio::join!(
+			capture(
+				&mut s,
+				observed("ROW_OWN_URL=redis://127.0.0.1:6380 /bin/sleep 30 >/dev/null 2>&1 &")
+			),
+			flooded
+		);
+		urls.gate.close();
+		let mut tokens = vec![target.token];
+		tokens.extend(settling.outcome.units.iter().map(|job| job.token));
+		for &token in &tokens {
+			u.cancel(token);
+		}
+		let cleaned = units_gone(&children, &tokens, TERM_GRACE + Duration::from_secs(5)).await;
+		assert!(entered, "the launch never reached the gate");
+		assert!(served, "the cancel was not served within {waited:?} while the command settled");
+		assert!(cleaned, "a job outlived its cancel");
+	}
+
+	/// A job's work is also what its nested jobs run once it ended: a
+	/// nested job that outlives its job stays in that job's wait while it
+	/// runs shell code and while its program runs, although its record's
+	/// parent moves out as its job ends.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_nested_job_that_outlives_its_job_is_still_its_work() {
+		let dir = tempfile::tempdir().unwrap();
+		let (gate, hold) = (fifo(&dir, "gate"), fifo(&dir, "hold"));
+		let mut s = session();
+		let u = s.units();
+		let children = s.children();
+		let rx = listener(&u);
+		// The nested job waits in the open of `gate`, in shell code. The job
+		// waits in the open of `hold` until the command returned: a job that
+		// ended before that is not reported, and its nested job is reported
+		// in its place.
+		let command = format!(
+			"( ( read -r x <'{}'; /bin/sleep 30 ) & read -r y <'{}' ) >/dev/null 2>&1 &",
+			gate.display(),
+			hold.display()
+		);
+		let jobs = capture(&mut s, observed(command)).await.outcome.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let _held = release(&hold);
+		let (ended, _, nested) = settled(&rx).await;
+		let [nested]: [UnitInfo; 1] = nested.try_into().unwrap();
+		let in_shell = units_gone(&children, &[job.token], Duration::from_millis(100)).await;
+		let _released = release(&gate);
+		let spawned = tokio::time::timeout(Duration::from_secs(5), async {
+			while !children
+				.held()
+				.iter()
+				.any(|&(_, _, unit)| unit == Some(nested.token))
+			{
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.is_ok();
+		let in_program = units_gone(&children, &[job.token], Duration::from_millis(100)).await;
+		u.cancel(nested.token);
+		let gone = units_gone(&children, &[job.token], TERM_GRACE + Duration::from_secs(5)).await;
+		assert_eq!(ended, job.token, "another unit settled first");
+		assert!(!in_shell, "the job read as gone while its nested job ran shell code");
+		assert!(spawned, "the nested job's program never started");
+		assert!(!in_program, "the job read as gone while its nested job's program ran");
+		assert!(gone, "the nested job outlived its cancel");
+	}
+
+	/// A launch in flight counts as its job's work: a program whose spawn
+	/// waits for its URLs can start after the job that launched it ended.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_launch_in_flight_counts_as_its_jobs_work() {
+		let dir = tempfile::tempdir().unwrap();
+		let hold = fifo(&dir, "hold");
+		let (mut s, urls) = gated_session();
+		let u = s.units();
+		let children = s.children();
+		let rx = listener(&u);
+		// The process substitution's spawn names `ROW_URL`: it waits at the
+		// gate, and the job does not wait for it. The job waits in the open
+		// of `hold` until the command returned: a job that ended before that
+		// is not reported.
+		let command =
+			format!("{{ : <(/bin/sleep 1); read -r y <'{}'; }} >/dev/null 2>&1 &", hold.display());
+		let jobs = capture(&mut s, observed(command)).await.outcome.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let entered = tokio::time::timeout(Duration::from_secs(5), urls.entered.notified())
+			.await
+			.is_ok();
+		let _held = release(&hold);
+		let (ended, ..) = settled(&rx).await;
+		let early = units_gone(&children, &[job.token], Duration::from_millis(100)).await;
+		urls.gate.close();
+		let gone = units_gone(&children, &[job.token], Duration::from_secs(5)).await;
+		assert!(entered, "the launch never reached the gate");
+		assert_eq!(ended, job.token, "another unit settled first");
+		assert!(!early, "the job read as gone while its launch was in flight");
+		assert!(gone, "the launched program was not reaped");
+	}
+
+	/// A nested job's lineage is kept while something can still ask for it,
+	/// not for the session: a job that starts and waits for one nested job
+	/// at a time keeps no lineage of the nested jobs that ended.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn nested_jobs_that_ended_leave_no_lineage_behind() {
+		let dir = tempfile::tempdir().unwrap();
+		let (hold, done) = (fifo(&dir, "hold"), fifo(&dir, "done"));
+		let mark = dir.path().join("mark");
+		let mut s = session();
+		let u = s.units();
+		let rx = listener(&u);
+		// The job waits in the open of `hold` until the command returned (a
+		// job that ends before that is not reported), runs 40 nested jobs one
+		// at a time, makes `mark`, and waits in the open of `done`.
+		let command = format!(
+			"{{ read -r x <'{}'; i=0; while [ $i -lt 40 ]; do {{ :; }} & wait; i=$((i + 1)); done; : \
+			 >'{}'; read -r y <'{}'; }} >/dev/null 2>&1 &",
+			hold.display(),
+			mark.display(),
+			done.display()
+		);
+		let jobs = capture(&mut s, observed(command)).await.outcome.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let _held = release(&hold);
+		let looped = tokio::time::timeout(Duration::from_secs(20), async {
+			while !mark.exists() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.is_ok();
+		// The driver prunes after each shell step, and the mark can show
+		// while the step that made it still runs: the entries go once it
+		// ended, as the job waits in the open of `done`.
+		let pruned = tokio::time::timeout(Duration::from_secs(30), async {
+			while u.units.ancestry_len() > 1 {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.is_ok();
+		let kept = u.units.ancestry_len();
+		let _done = release(&done);
+		let ended = settles_within(&rx, job.token, Duration::from_secs(5)).await;
+		assert!(looped, "the job did not run its nested jobs");
+		assert!(pruned, "{kept} lineages kept for 40 nested jobs that ended");
+		assert!(ended, "the job did not end");
+	}
+
+	/// A spawn is counted until its own process is gone, by an id of its own:
+	/// a pid the OS reused names two spawns, and the end of the first leaves
+	/// the second counted.
+	#[test]
+	fn the_end_of_a_spawn_leaves_a_spawn_of_its_reused_pid_counted() {
+		let children = Children::new(Units::default());
+		let lineage = |unit| Lineage { unit: Some(unit), ..Lineage::default() };
+		let (z, a, b) = (JobToken(1), JobToken(2), JobToken(3));
+		let z_gone = children.spawned(200, lineage(z)).unwrap();
+		let a_gone = children.spawned(100, lineage(a)).unwrap();
+		let _b_gone = children.spawned(100, lineage(b)).unwrap();
+		z_gone();
+		a_gone();
+		assert!(!children.run_in(&[z]), "a spawn that is gone is counted");
+		assert!(!children.run_in(&[a]), "the first spawn of the reused pid is counted");
+		assert!(children.run_in(&[b]), "the end of the first spawn ended the second");
+	}
+
+	/// A lone background program whose spawn names a URL (an environment
+	/// value such as `REDIS_URL=redis://…`: the session's, the command's own,
+	/// or one `nohup` passes on) launches once the host has resolved the
+	/// URL. A launch that ends within the command's wait for it
+	/// (`SETTLE_LAUNCH_WAIT`) has the command report the job by its
+	/// program's pid, which an adoption of the pid (`service start pid=N`)
+	/// needs.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_background_program_spawned_with_a_url_is_reported_by_its_pid() {
+		use crate::units::UnitPid;
+		for command in [
+			"/bin/sleep 120 >/dev/null 2>&1 &",
+			"unset ROW_URL; ROW_OWN_URL=redis://127.0.0.1:6380 /bin/sleep 120 >/dev/null 2>&1 &",
+			"nohup /bin/sleep 120 >/dev/null 2>&1 &",
+		] {
+			let (mut s, urls) = gated_session();
+			let u = s.units();
+			let rx = listener(&u);
+			// The gate opens a while after the spawn reached it: after the
+			// command's own end, well within the wait for the launch.
+			let opener = tokio::spawn({
+				let urls = Arc::clone(&urls);
+				async move {
+					urls.entered.notified().await;
+					tokio::time::sleep(Duration::from_millis(100)).await;
+					urls.gate.close();
+				}
+			});
+			let jobs = capture(&mut s, observed(command)).await.outcome.units;
+			let looked_up = tokio::time::timeout(Duration::from_secs(5), opener).await;
+			let seen: Vec<_> = jobs
+				.iter()
+				.map(|job| {
+					let live = job
+						.pid
+						.is_some_and(|pid| alive(i32::try_from(pid).unwrap()));
+					(job.pid, u.pid(job.token), live)
+				})
+				.collect();
+			reap(&u, &s.children(), &rx, &jobs).await;
+			assert!(matches!(looked_up, Ok(Ok(()))), "{command}: the spawn never looked up its URL");
+			let [(pid, now, live)]: [_; 1] = seen.try_into().unwrap();
+			let pid = pid.unwrap_or_else(|| panic!("{command}: the job has no pid"));
+			assert!(live, "{command}: pid {pid}");
+			assert_eq!(now, Some(UnitPid::Program(pid)), "{command}");
+		}
+	}
+
+	/// A job reported before its program's launch ended (the host still
+	/// resolving the URL the program is spawned with when the command's wait
+	/// for it ran out) is pending, not known by its virtual pid, and its
+	/// token reads the program's pid once the launch ends. Later commands do
+	/// not wait on that launch.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_pid_decided_after_its_job_was_reported_is_read_by_its_token() {
+		use crate::units::UnitPid;
+		let (mut s, urls) = gated_session();
+		let u = s.units();
+		let rx = listener(&u);
+		let start = Instant::now();
+		let jobs = capture(&mut s, observed("/bin/sleep 120 >/dev/null 2>&1 &"))
+			.await
+			.outcome
+			.units;
+		let waited = start.elapsed();
+		let pending: Vec<_> = jobs.iter().map(|job| (job.pid, u.pid(job.token))).collect();
+		let start = Instant::now();
+		sh(&mut s, "true").await;
+		let later = start.elapsed();
+		urls.gate.close();
+		let mut known = Vec::new();
+		for job in &jobs {
+			let pid = decided(&u, job.token).await;
+			let live =
+				matches!(pid, Some(UnitPid::Program(pid)) if alive(i32::try_from(pid).unwrap()));
+			known.push((pid, live));
+		}
+		reap(&u, &s.children(), &rx, &jobs).await;
+		let [(reported, pending)]: [_; 1] = pending.try_into().unwrap();
+		assert_eq!(reported, None, "the job was reported before its launch ended");
+		assert_eq!(pending, Some(UnitPid::Deciding));
+		assert!(
+			waited < SETTLE_LAUNCH_WAIT + Duration::from_secs(2),
+			"the command waited {waited:?}"
+		);
+		assert!(later < SETTLE_LAUNCH_WAIT / 2, "a later command waited {later:?} on that launch");
+		let [(pid, live)]: [_; 1] = known.try_into().unwrap();
+		assert!(matches!(pid, Some(UnitPid::Program(_))) && live, "{pid:?}");
+	}
+
+	/// A compound job is known by its virtual pid, at once or once its lone
+	/// command runs another program first: it is not left pending, so an
+	/// adoption of a pid of one of its programs is refused, not awaited.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_compound_job_is_known_by_its_virtual_pid() {
+		let mut s = session();
+		let u = s.units();
+		let rx = listener(&u);
+		for command in [
+			"{ /bin/sleep 120; } >/dev/null 2>&1 &",
+			"/bin/sleep 120 | /bin/cat >/dev/null 2>&1 &",
+			"X=$(/bin/true) /bin/sleep 120 >/dev/null 2>&1 &",
+		] {
+			let jobs = capture(&mut s, observed(command)).await.outcome.units;
+			let mut known = Vec::new();
+			for job in &jobs {
+				known.push(decided(&u, job.token).await);
+			}
+			reap(&u, &s.children(), &rx, &jobs).await;
+			let [known]: [_; 1] = known.try_into().unwrap();
+			assert_eq!(known, Some(crate::units::UnitPid::Virtual), "{command}");
+		}
+	}
+
+	/// A cancel settles a `nohup` job once its TERM ended the job's shell,
+	/// which can be before the program `nohup` runs is gone. A program that
+	/// ignores TERM still gets KILL once the grace ran out, as the program
+	/// of a plain `cmd &` does, also when the caller released the job once
+	/// it settled. It makes `ready` after it set its trap, and the cancel
+	/// comes after that.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cancelled_nohup_program_that_ignores_term_is_killed_after_the_grace() {
+		use crate::units::UnitPid;
+		let dir = tempfile::tempdir().unwrap();
+		let ready = dir.path().join("ready");
+		let (mut s, urls) = gated_session();
+		urls.gate.close();
+		let u = s.units();
+		let rx = listener(&u);
+		let command = format!(
+			"nohup /bin/sh -c 'trap \"\" TERM; : >\"$1\"; exec /bin/sleep 120' sh '{}' >/dev/null \
+			 2>&1 &",
+			ready.display()
+		);
+		let jobs = capture(&mut s, observed(command)).await.outcome.units;
+		let [job]: [_; 1] = jobs.try_into().unwrap();
+		let Some(UnitPid::Program(pid)) = decided(&u, job.token).await else {
+			reap(&u, &s.children(), &rx, &[job]).await;
+			panic!("the nohup job is not known by its program's pid");
+		};
+		let pid = i32::try_from(pid).unwrap();
+		let trapped = tokio::time::timeout(Duration::from_secs(5), async {
+			while !ready.exists() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.is_ok();
+		let start = Instant::now();
+		let cancelled = u.cancel(job.token);
+		let ended = if cancelled {
+			Some(settled(&rx).await.0)
+		} else {
+			None
+		};
+		// As a caller does once the job settled: the cancel's KILL stays due.
+		u.release(job.token);
+		let gone = tokio::time::timeout(TERM_GRACE + Duration::from_secs(2), async {
+			while alive(pid) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.is_ok();
+		let waited = start.elapsed();
+		if !gone {
+			// SAFETY: the program this test started; it still runs.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+		}
+		assert!(trapped, "the program never set its trap");
+		assert_eq!(ended, Some(job.token), "the cancel did not settle the job");
+		assert!(gone, "pid {pid} still ran {waited:?} after the cancel");
 	}
 
 	/// A shell loop that ends once `go` exists, looking every 10 ms. The

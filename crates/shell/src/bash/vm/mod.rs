@@ -887,8 +887,11 @@ pub struct Kernel {
 	/// ([`stage_spawned`]), written into the job tables and `$!` of every
 	/// vproc, and into the records of the processes of a job and of a
 	/// pipeline a vproc waits for ([`proc::JobProc`]), by the scheduler after
-	/// it (`Shell::adopt`); empty between turns, not imaged.
-	pub settled:            Vec<(Vpid, u32)>,
+	/// it (`Shell::adopt`); `None` for an observed job that settled on its
+	/// virtual pid, which only its host hears of
+	/// ([`crate::bash::Host::unit_deciding`]). Empty between turns, not
+	/// imaged.
+	pub settled:            Vec<(Vpid, Option<u32>)>,
 	/// `(OS pid, vproc, job)`: a job's `$!` names a program a vproc other
 	/// than the job's own runs (a background pipeline's last stage), so
 	/// `kill` of that pid signals that vproc, and finds no process once it
@@ -1355,10 +1358,12 @@ impl Kernel {
 			self.bang_kin.retain(|&(_, decider)| decider != bang.vproc);
 		}
 		if let Some(pid) = os {
-			self.settled.push((bang.job, pid));
+			self.settled.push((bang.job, Some(pid)));
 			if bang.vproc != bang.job {
 				self.pid_owners.push((pid, bang.vproc, bang.job));
 			}
+		} else if self.units.contains_key(&bang.job) {
+			self.settled.push((bang.job, None));
 		}
 		jobctl::bang_settled(self, bang.vproc, os);
 		self.ctl.notify();
@@ -2940,6 +2945,32 @@ impl Shell {
 		}
 	}
 
+	/// Whether an observed job that run `run` started, of those a command
+	/// reports by their program's pid (top-level, no pipeline:
+	/// [`Self::apply_settled`]), has the launch of that program in flight:
+	/// the vproc that decides its pid ([`proc::Bang`]; after a `nohup`
+	/// handoff, the callout's subshell) is parked on the spawn
+	/// ([`WaitKey::Spawn`]), as while the host resolves the URLs the program
+	/// is spawned with. A job that is still to reach its launch, or waits on
+	/// anything else first, does not count.
+	pub fn unit_launching(&self, run: RunId) -> bool {
+		self.k.bangs.iter().any(|bang| {
+			bang.stage != proc::BangStage::Pipeline
+				&& self
+					.k
+					.units
+					.get(&bang.job)
+					.is_some_and(|u| u.run == run && u.parent.is_none() && !u.pipeline)
+				&& self.procs.iter().any(|p| {
+					p.vpid == bang.vproc
+						&& p
+							.blocked
+							.as_ref()
+							.is_some_and(|b| matches!(b.key, WaitKey::Spawn { .. }))
+				})
+		})
+	}
+
 	/// Ops run since this shell was made or restored, over every step: a
 	/// host that acts at every K ops ([`Budget::max_ops`] is per step) counts
 	/// on across the steps that end before their budget, as one ends when
@@ -3172,12 +3203,19 @@ impl Shell {
 	/// its end comes as the host reaps it. A job that `kill` sent `KILL` is
 	/// the exception ([`proc::Job::held_kill`]): its program dies of the
 	/// `KILL`, and bash's process of it died at that `kill`, so the job stays
-	/// unreaped until a point where bash would have reaped it.
+	/// unreaped until a point where bash would have reaped it. The host
+	/// hears how each observed job that is no pipeline settled: by its
+	/// program's pid, or by its virtual pid.
 	fn apply_settled(&mut self, host: &mut dyn Host) {
 		for (job, pid) in std::mem::take(&mut self.k.settled) {
-			if let Some(unit) = self.k.units.get(&job)
-				&& !unit.pipeline
-			{
+			let unit = self.k.units.get(&job).filter(|unit| !unit.pipeline);
+			let Some(pid) = pid else {
+				if let Some(unit) = unit {
+					host.unit_deciding(unit.token, false);
+				}
+				continue;
+			};
+			if let Some(unit) = unit {
 				host.unit_identified(unit.token, None, Some(pid), false);
 			}
 			for p in &mut self.procs {
@@ -4673,6 +4711,36 @@ impl Shell {
 		self.k.units.values().any(|u| u.token == token)
 	}
 
+	/// Whether unit `token` still runs: its command, or a program one of its
+	/// vprocs waits for once the command ended. A cancel's TERM ends the
+	/// shell of a `nohup` job, and with it the unit, while the program
+	/// `nohup` runs, in a detached subshell of the unit, may live on.
+	pub(crate) fn unit_running(&self, token: JobToken) -> bool {
+		self.unit_live(token)
+			|| self
+				.procs
+				.iter()
+				.chain(&self.k.spawned)
+				.filter(|p| p.lineage.unit == Some(token))
+				.flat_map(|p| &p.frames)
+				.any(|f| matches!(f.scratch.as_deref().map(|s| &s.live), Some(Live::Ext(_))))
+	}
+
+	/// The units the vprocs run for ([`proc::Vproc::lineage`]), also of
+	/// those that outlive their unit: each can still spawn or launch a
+	/// program in that unit.
+	pub(crate) fn units_of_vprocs(&self) -> Vec<JobToken> {
+		let mut units: Vec<JobToken> = self
+			.procs
+			.iter()
+			.chain(&self.k.spawned)
+			.filter_map(|p| p.lineage.unit)
+			.collect();
+		units.sort_unstable();
+		units.dedup();
+		units
+	}
+
 	/// Take over everything this run started, before its process shell stops:
 	/// hand out the running programs, so that cancellation unwinding their
 	/// frames does not arm the spawner's independent TERM-to-KILL timer, and
@@ -4739,17 +4807,19 @@ impl Shell {
 	}
 
 	/// Signal one unit only. Session control queues each nested unit with its
-	/// own KILL deadline, so escalation survives a parent's earlier exit.
+	/// own KILL deadline, so escalation survives a parent's earlier exit. Once
+	/// the unit ended, the programs its vprocs still wait for get the signal
+	/// themselves ([`Self::unit_running`]), so the KILL after a cancel's grace
+	/// reaches the program of a `nohup` job that ignores TERM. Whether it
+	/// reached anything.
 	pub(crate) fn signal_unit(&mut self, token: JobToken, sig: Signal) -> bool {
-		let Some(job) = self
+		let job = self
 			.k
 			.units
 			.values()
 			.find(|u| u.token == token)
-			.map(|u| u.job)
-		else {
-			return false;
-		};
+			.map(|u| u.job);
+		let mut programs = false;
 		for p in self
 			.procs
 			.iter_mut()
@@ -4759,11 +4829,21 @@ impl Shell {
 			for frame in &mut p.frames {
 				if let Some(Live::Ext(ext)) = frame.scratch.as_mut().map(|s| &mut s.live) {
 					ext.take_custody();
+					if job.is_none() {
+						let _ = ext.signal(sig);
+						let _ = ext.cont();
+						programs = true;
+					}
 				}
 			}
 		}
-		self.control().signal(SigTarget::Job(job), sig);
-		true
+		match job {
+			Some(job) => {
+				self.control().signal(SigTarget::Job(job), sig);
+				true
+			},
+			None => programs,
+		}
 	}
 
 	/// Whether root run `run` (a [`VprocSel::Root`] script) ended through
@@ -5592,7 +5672,7 @@ pub(super) fn stage_spawned(k: &mut Kernel, vp: &Vproc, pid: u32) {
 				.is_some_and(|(s, _)| s.kind == ir::SpawnKind::Pipeline)
 		});
 	if stage {
-		k.settled.push((vp.vpid, pid));
+		k.settled.push((vp.vpid, Some(pid)));
 	}
 }
 
