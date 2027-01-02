@@ -353,4 +353,43 @@ describe("an accepted credential-file bearer in a provider request, with credent
 			expect(ring[0]).toBe(`note ${BEARER}`);
 		});
 	});
+
+	test("is masked in the field names of tool schemas and tool-call arguments after a rotation; names that mask alike stay apart", async () => {
+		await acceptFileBearer();
+		const dispatched = Promise.withResolvers<Context>();
+		registerCustomApi(CAPTURE_API, (_model, context) => {
+			dispatched.resolve(context);
+			return new AssistantMessageEventStream();
+		});
+		const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+		const marker = Symbol("schema-marker");
+		const properties = {
+			[BEARER]: { type: "string" },
+			[ROTATED]: { type: "number" },
+			plain: { type: "boolean" },
+			[marker]: "kept",
+		};
+		const tool = {
+			name: "deploy",
+			description: "Deploys",
+			parameters: { type: "object", properties },
+		} as unknown as Tool;
+		const call = turn([{ type: "toolCall", id: "call_keys", name: "deploy", arguments: { [ROTATED]: "value" } }]);
+		await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: ROTATED }), { mode: 0o600 });
+		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+			void streamSimple(capture, { messages: [user("go"), call], tools: [tool] });
+			await dispatched.promise;
+		});
+		const sent = await dispatched.promise;
+		const sentSchema = sent.tools?.[0]?.parameters as { properties?: Record<PropertyKey, unknown> } | undefined;
+		const sentProperties = sentSchema?.properties ?? {};
+		expect(Object.keys(sentProperties)).toEqual([MASKED, `${MASKED}#2`, "plain"]);
+		expect([sentProperties[MASKED], sentProperties[`${MASKED}#2`]]).toEqual([{ type: "string" }, { type: "number" }]);
+		expect(sentProperties[marker]).toBe("kept");
+		const sentCall = (sent.messages[1] as AssistantMessage).content[0];
+		expect(sentCall.type === "toolCall" ? sentCall.arguments : undefined).toEqual({ [MASKED]: "value" });
+		const wire = JSON.stringify([sent.tools, sent.messages]);
+		expect(wire).not.toContain(BEARER);
+		expect(wire).not.toContain(ROTATED);
+	});
 });

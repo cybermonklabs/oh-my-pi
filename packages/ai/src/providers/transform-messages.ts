@@ -985,12 +985,14 @@ export function redactSensitiveInObject(val: unknown): { result: unknown; change
 	return mapStrings(val, redactSensitiveCredentials);
 }
 
-/** One array or object {@link mapStrings} reached: its entries, its strings `redact` changed, and whether it is copied. */
+/** One array or object {@link mapStrings} reached: its entries, what `redact` changed in it, and whether it is copied. */
 interface StringWalkNode {
 	readonly node: object;
 	readonly entries: ReadonlyArray<readonly [string, unknown]>;
-	/** Each string of `entries` that `redact` changed, by its index in `entries`. */
+	/** Each string value of `entries` that `redact` changed, by its index in `entries`. */
 	readonly redacted: Map<number, string>;
+	/** An object's field names in `entries` order, once `redact` changed one of them ({@link redactedKeys}). */
+	keys: readonly string[] | undefined;
 	/** Whether the node, or an array or object it reaches, holds a changed string: the result holds a copy of it. */
 	changed: boolean;
 }
@@ -1001,13 +1003,41 @@ function holdsStrings(val: unknown): val is object {
 }
 
 /**
- * `val` with `redact` applied to each string it holds. Copy-on-write: history is re-redacted on every request and
- * almost never contains a credential, so unchanged subtrees are returned as-is. The walk keeps its own stack: tool
- * arguments can nest deeper than a recursive walk reaches. Each array or object is visited once, so a tool result's
- * cyclic or shared details cost one visit per node: a node that reaches a changed string, through any path or cycle,
- * becomes one copy, and every reference to it, a cycle's own included, points to that copy; a node that reaches none
- * is kept by reference. A sparse array stays sparse (`forEach` skips its holes), and an object's copy is a spread,
- * which keeps its enumerable symbol keys, such as a schema library's markers.
+ * The field names of an object whose `entries` have the names `renamed` gives by index changed by a redaction. A
+ * name the redaction left alone keeps it. A changed name takes its redacted form, or, where another field already
+ * has that name (one left alone, or an earlier changed one), the first free `<redacted>#2`, `<redacted>#3`, … in
+ * field order, so two fields never merge into one.
+ */
+function redactedKeys(entries: ReadonlyArray<readonly [string, unknown]>, renamed: Map<number, string>): string[] {
+	const taken = new Set<string>();
+	entries.forEach(([key], index) => {
+		if (!renamed.has(index)) taken.add(key);
+	});
+	return entries.map(([key], index) => {
+		const redacted = renamed.get(index);
+		if (redacted === undefined) return key;
+		let name = redacted;
+		for (let suffix = 2; taken.has(name); suffix++) name = `${redacted}#${suffix}`;
+		taken.add(name);
+		return name;
+	});
+}
+
+/** Set `key` of `target` to `value` as an own enumerable data property, also for a name such as `__proto__`. */
+function defineEntry(target: object, key: PropertyKey, value: unknown): void {
+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * `val` with `redact` applied to each string it holds, an object's field names included: a tool schema's property
+ * names and a tool call's argument names are text the provider receives. Copy-on-write: history is re-redacted on
+ * every request and almost never contains a credential, so unchanged subtrees are returned as-is. The walk keeps its
+ * own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object is visited once, so
+ * a tool result's cyclic or shared details cost one visit per node: a node that reaches a changed string, through
+ * any path or cycle, becomes one copy, and every reference to it, a cycle's own included, points to that copy; a
+ * node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips its holes). An object's
+ * copy keeps its field order and its enumerable symbol keys, such as a schema library's markers; where redaction
+ * makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}).
  */
 function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
@@ -1025,7 +1055,7 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 				entries.push([String(i), item]);
 			});
 		}
-		const walked: StringWalkNode = { node, entries, redacted: new Map(), changed: false };
+		const walked: StringWalkNode = { node, entries, redacted: new Map(), keys: undefined, changed: false };
 		reached.set(node, walked);
 		pending.push(walked);
 		return walked;
@@ -1033,8 +1063,13 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 	const root = reach(val);
 	const dirty: StringWalkNode[] = [];
 	for (let walked = pending.pop(); walked !== undefined; walked = pending.pop()) {
+		let renamed: Map<number, string> | undefined;
 		for (let index = 0; index < walked.entries.length; index++) {
-			const child = walked.entries[index][1];
+			const [key, child] = walked.entries[index];
+			if (!Array.isArray(walked.node)) {
+				const redactedKey = redact(key);
+				if (redactedKey !== key) (renamed ??= new Map()).set(index, redactedKey);
+			}
 			if (typeof child === "string") {
 				const redacted = redact(child);
 				if (redacted !== child) walked.redacted.set(index, redacted);
@@ -1045,7 +1080,8 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 				else holders.set(child, [walked]);
 			}
 		}
-		if (walked.redacted.size > 0) dirty.push(walked);
+		if (renamed) walked.keys = redactedKeys(walked.entries, renamed);
+		if (walked.redacted.size > 0 || walked.keys) dirty.push(walked);
 	}
 	for (let walked = dirty.pop(); walked !== undefined; walked = dirty.pop()) {
 		if (walked.changed) continue;
@@ -1057,17 +1093,29 @@ function mapStrings(val: unknown, redact: (text: string) => string): { result: u
 	for (const walked of reached.values()) {
 		if (!walked.changed) continue;
 		const node = walked.node;
-		copies.set(node, Array.isArray(node) ? node.slice() : { ...(node as Record<string, unknown>) });
+		if (Array.isArray(node)) copies.set(node, node.slice());
+		else copies.set(node, walked.keys ? {} : { ...(node as Record<string, unknown>) });
 	}
 	for (const walked of reached.values()) {
 		const copy = copies.get(walked.node);
 		if (copy === undefined) continue;
+		const keys = walked.keys;
 		walked.entries.forEach(([key, child], index) => {
 			const value = walked.redacted.get(index) ?? (holdsStrings(child) ? copies.get(child) : undefined);
+			if (keys) {
+				defineEntry(copy, keys[index], value ?? child);
+				return;
+			}
 			if (value === undefined) return;
 			if (Array.isArray(copy)) copy[Number(key)] = value;
 			else copy[key] = value;
 		});
+		if (!keys) continue;
+		for (const symbol of Object.getOwnPropertySymbols(walked.node)) {
+			if (Object.prototype.propertyIsEnumerable.call(walked.node, symbol)) {
+				defineEntry(copy, symbol, (walked.node as Record<symbol, unknown>)[symbol]);
+			}
+		}
 	}
 	return { result: copies.get(val), changed: true };
 }
