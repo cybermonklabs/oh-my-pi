@@ -20,7 +20,7 @@ import {
 import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { logger, removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: string[] = [];
 const isWindows = process.platform === "win32";
@@ -720,6 +720,21 @@ describe("applyNestedPatches", () => {
 		expect(await runGit(nestedDir, ["stash", "list"])).toContain("omp-isolation-");
 	});
 
+	it("names the nested repo and its kept stash entry in the warning when the stash pop conflicts", async () => {
+		// If this regresses, the warning says a stash entry was kept but not which one, or in which repository.
+		await writeFiles(nestedDir, { "file.txt": "user wip\n" });
+
+		const warnings = await apply(PATCH);
+		const label = warnings[0]?.match(/stash entry `(omp-isolation-[^`]+)`/)?.[1];
+		const stashes = await runGit(nestedDir, ["stash", "list"]);
+
+		expect({
+			warnings: warnings.length,
+			where: warnings[0]?.includes(`(git stash list in \`${nestedDir}\`)`),
+			listed: label !== undefined && stashes.includes(label),
+		}).toEqual({ warnings: 1, where: true, listed: true });
+	});
+
 	it("commits nested edits and renames of spaced pathnames", async () => {
 		const spaced = "my file.txt";
 		const source = "docs b/guide.txt";
@@ -753,6 +768,53 @@ describe("applyNestedPatches", () => {
 		expect(await runGit(nestedDir, ["show", `HEAD:${crName}`])).toBe("v2");
 		expect(await runGit(nestedDir, ["show", "HEAD:my notes.txt"])).toBe("unrelated");
 		expect(await nestedStatus()).toBe("");
+	});
+
+	it("fails the apply and names the nested repo when its target is not a git repository", async () => {
+		await fs.rm(path.join(nestedDir, ".git"), { recursive: true, force: true });
+
+		await expect(apply(PATCH)).rejects.toThrow(`Nested repo \`${nestedRel}\` is not a git repository`);
+		expect(await fs.readFile(path.join(nestedDir, "file.txt"), "utf8")).toBe("v1\n");
+	});
+
+	it("commits the nested patch with the fallback message when the message generator fails", async () => {
+		const generate = vi.fn(async (): Promise<string | null> => {
+			throw new Error("model registry down");
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const patches = [{ relativePath: nestedRel, patch: PATCH }];
+			await expect(applyNestedPatches(parentRepo, patches, generate)).resolves.toEqual([]);
+
+			expect(generate).toHaveBeenCalledTimes(1);
+			expect(await runGit(nestedDir, ["log", "-1", "--pretty=%s"])).toBe("changes from isolated task(s)");
+			expect(await runGit(nestedDir, ["show", "HEAD:file.txt"])).toBe("v2");
+			expect(warn).toHaveBeenCalledWith("Isolation commit message generation failed; the fallback message is used", {
+				error: "Error: model registry down",
+			});
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("uses the fallback message when the nested commit's generator rejects with an unprintable value", async () => {
+		// The warning's formatter must not throw: a throw there would fail the commit the fallback message exists for.
+		const generate = vi.fn(async (): Promise<string | null> => {
+			throw Object.create(null);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const patches = [{ relativePath: nestedRel, patch: PATCH }];
+			await expect(applyNestedPatches(parentRepo, patches, generate)).resolves.toEqual([]);
+
+			expect(await runGit(nestedDir, ["log", "-1", "--pretty=%s"])).toBe("changes from isolated task(s)");
+			expect(await runGit(nestedDir, ["show", "HEAD:file.txt"])).toBe("v2");
+			expect(warn).toHaveBeenCalledWith("Isolation commit message generation failed; the fallback message is used", {
+				error: "[unprintable thrown value]",
+			});
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
 
@@ -813,6 +875,27 @@ describe("commitToBranch preserves agent commits", () => {
 		const branch = await commitTask(baseline, `leftover-${agentCommits}`, aiMessage);
 		expect(aiMessage).toHaveBeenCalledTimes(1);
 		expect(await subjects(branch, expected.length)).toEqual([...expected]);
+	});
+
+	it("commits with the fallback message when the message generator fails", async () => {
+		const baseline = await captureBaseline(parent);
+		await writeFiles(isolation, { "b.txt": "beta\n" });
+		const aiMessage = vi.fn(async (): Promise<string | null> => {
+			throw new Error("model registry down");
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const committed = commitToBranch(isolation, baseline, "message-fails", undefined, aiMessage);
+			await expect(committed).resolves.toMatchObject({ branchName: "omp/task/message-fails" });
+
+			expect(aiMessage).toHaveBeenCalledTimes(1);
+			expect(await subjects("omp/task/message-fails", 1)).toEqual(["message-fails"]);
+			expect(warn).toHaveBeenCalledWith("Isolation commit message generation failed; the fallback message is used", {
+				error: "Error: model registry down",
+			});
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("returns null when nothing changed in isolation", async () => {

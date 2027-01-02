@@ -189,6 +189,9 @@ export class SubagentWorker implements WorkerPeer {
 		this.link = new RpcLink(
 			{
 				send: frame => worker.postMessage(frame),
+				// The worker would wait forever for a reply no form of which could be sent: end it. The link is already
+				// closed here, so main's calls to it have failed, and the worker's own calls end with it.
+				abandon: reason => this.terminate(`main could not send a reply: ${reason}`),
 				listen: handler => {
 					frames = handler;
 					return () => {

@@ -32,6 +32,7 @@ import {
 } from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
 import { THREAD_SERVICES } from "./services/index";
+import { subagentWorkerEndpoint } from "./subagent-worker-endpoint";
 import { warmUpSubagentWorker } from "./worker-warm-up";
 
 // Extensions can temporarily replace process.exit while the worker is serving messages.
@@ -74,15 +75,16 @@ let started = false;
 function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
 	const link: WorkerThreadLink = new RpcLink(
-		{
-			send: frame => port.postMessage(frame),
+		subagentWorkerEndpoint({
+			post: frame => port.postMessage(frame),
 			listen: handler => {
 				frameHandler = handler;
 				return () => {
 					if (frameHandler === handler) frameHandler = undefined;
 				};
 			},
-		},
+			exit: exitWorker,
+		}),
 		{ name: `${init.threadId}↔main`, sync: { port: init.replyPort, counter: new Int32Array(init.counter) } },
 	);
 	for (const service of THREAD_SERVICES) service.installWorker?.(link);

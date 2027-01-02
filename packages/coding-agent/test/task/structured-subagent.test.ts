@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -22,11 +23,17 @@ import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import * as registryHelpers from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -43,7 +50,7 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { errorText, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -124,6 +131,13 @@ function result(): SingleResult {
 		tokens: 0,
 		requests: 1,
 	};
+}
+
+/** A thrown value no check can inspect: `instanceof` and `String()` both throw on a revoked proxy. */
+function uninspectable(): unknown {
+	const { proxy, revoke } = Proxy.revocable({}, {});
+	revoke();
+	return proxy;
 }
 
 function mockDiscovery(agent: AgentDefinition = AGENT): void {
@@ -1300,6 +1314,72 @@ describe("structured subagent artifacts and results", () => {
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		await expect(fs.stat(artifactsDir() ?? "")).resolves.toBeDefined();
 	});
+
+	const LEASE_KEPT = "Temporary subagent artifacts kept: they hold work captured after the run's result";
+	it.each([{ captured: true }, { captured: false }])(
+		"keeps a temporary lease that a release captured work into after the result (captured $captured)",
+		async ({ captured }) => {
+			// If this regresses, the result's release behind the run's deferred cleanup removes the lease, and with it
+			// the patch of work the agent wrote after its result: for a nested repository, its only copy.
+			const warn = vi.spyOn(logger, "warn");
+			const deferred = Promise.withResolvers<void>();
+			let isolatedRun: isolationRunner.IsolatedRunOptions | undefined;
+			mockDiscovery();
+			vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+			vi.spyOn(isolationRunner, "mergeIsolatedChanges").mockResolvedValue({
+				summary: "",
+				changesApplied: true,
+				hadAnyChanges: true,
+				mergedBranchForNestedPatches: true,
+			});
+			vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async options => {
+				isolatedRun = options;
+				// The release of the run's worktree goes on after the result.
+				options.baseOptions.onCleanupDeferred?.(deferred.promise);
+				// What `finalizeSubagentLifecycle` does for a run it does not keep.
+				options.baseOptions.onReleaseAdopted?.();
+				await options.baseOptions.onRelease?.();
+				return { ...result(), id: options.agentId };
+			});
+			const realRm = fs.rm;
+			let removed = 0;
+			const removal = Promise.withResolvers<void>();
+			let artifactsDir = "";
+			vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+				await realRm(target, options);
+				if (target !== artifactsDir) return;
+				removed++;
+				removal.resolve();
+			});
+
+			const settled = await runStructuredSubagent(request(isolated()));
+			artifactsDir = settled.artifactsDir;
+			leased.push(artifactsDir);
+			const releasePatch = path.join(artifactsDir, `${settled.result.id}.release.patch`);
+			// The release writes work the result does not hold into the lease, says so, and ends.
+			await Bun.write(releasePatch, "diff --git a/late.txt b/late.txt\n");
+			if (captured) isolatedRun?.onReleaseCapture?.({ patchPath: releasePatch, nestedPatchPaths: [] });
+			deferred.resolve();
+			// A kept lease is never removed: what would remove it starts as soon as the deferred cleanup ends.
+			if (captured) await scheduler.wait(50);
+			else await removal.promise;
+
+			expect({
+				merged: settled.changesApplied,
+				removed,
+				patchKept: await fs.stat(releasePatch).then(
+					() => true,
+					() => false,
+				),
+				logged: warn.mock.calls.filter(([message]) => message === LEASE_KEPT).map(([, context]) => context),
+			}).toEqual({
+				merged: true,
+				removed: captured ? 0 : 1,
+				patchKept: captured,
+				logged: captured ? [{ artifactsDir, patchPath: releasePatch, nestedPatchPaths: [] }] : [],
+			});
+		},
+	);
 });
 
 describe("a spawn that inherits its model", () => {
@@ -1487,5 +1567,377 @@ describe("session upstream routing inheritance", () => {
 		} finally {
 			await parentSession.dispose();
 		}
+	});
+});
+
+describe("a structured run's cleanup steps never replace its outcome", () => {
+	type Step = "inline hold release" | "prompt cache leave" | "result hold release" | "retained artifacts handoff";
+
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	/** A thrown value `String()` cannot convert: a step that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	/**
+	 * Runs one structured subagent whose child settles through `child`, and records each phase in order: the child's
+	 * start and end, then each cleanup step it reaches. The step named `fault` throws an unprintable value when
+	 * reached. With `handoff`, the run is detached and hands its artifacts to the caller; otherwise it is inline and
+	 * removes its temporary artifacts itself.
+	 */
+	async function runRecorded(options: { fault?: Step; handoff: boolean; child?: () => Promise<SingleResult> }) {
+		AgentRegistry.resetGlobalForTests();
+		mockDiscovery();
+		const phases: string[] = [];
+		const reach = (step: Step) => {
+			phases.push(step);
+			if (options.fault === step) throw unprintable();
+		};
+		const child = options.child ?? (async () => result());
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			phases.push("child started");
+			try {
+				return await child();
+			} finally {
+				phases.push("child settled");
+			}
+		});
+		const awaits = AgentRegistry.global().awaits;
+		const hold = awaits.hold.bind(awaits);
+		vi.spyOn(awaits, "hold").mockImplementation((waiter, awaited, holdOptions) => {
+			const release = hold(waiter, awaited, holdOptions);
+			return () => {
+				release();
+				reach("inline hold release");
+			};
+		});
+		const register = registryHelpers.registerArtifactsDir;
+		vi.spyOn(registryHelpers, "registerArtifactsDir").mockImplementation(dir => {
+			const unregister = register(dir);
+			return () => {
+				unregister();
+				reach("result hold release");
+			};
+		});
+		const retained: Array<() => Promise<void>> = [];
+		const onArtifactsRetained = (cleanup: () => Promise<void>) => {
+			retained.push(cleanup);
+			reach("retained artifacts handoff");
+		};
+		const fanout = { join: () => ({ leave: () => reach("prompt cache leave") }) };
+		const outcome = await runStructuredSubagent(
+			request({
+				session: { ...session(), promptCacheFanout: fanout } as unknown as ToolSession,
+				...(options.handoff ? { detached: true, onArtifactsRetained } : { detached: false }),
+			}),
+		).then(
+			settled => {
+				leased.push(settled.artifactsDir);
+				return { settled: "resolved", exitCode: settled.result.exitCode, output: settled.result.output };
+			},
+			(error: unknown) => {
+				const kind = error instanceof StructuredSubagentError ? error.kind : undefined;
+				return { settled: "rejected", kind, message: error instanceof Error ? error.message : errorText(error) };
+			},
+		);
+		const seen = [...phases];
+		for (const cleanup of retained) await cleanup();
+		return { outcome, phases: seen };
+	}
+
+	const INLINE_PHASES = [
+		"child started",
+		"child settled",
+		"inline hold release",
+		"prompt cache leave",
+		"result hold release",
+	];
+	const HANDOFF_PHASES = ["child started", "child settled", "prompt cache leave", "retained artifacts handoff"];
+
+	it.each<{ fault?: Step; handoff: boolean }>([
+		{ fault: "inline hold release", handoff: false },
+		{ fault: "prompt cache leave", handoff: false },
+		{ fault: "result hold release", handoff: false },
+		{ fault: undefined, handoff: false },
+		{ fault: "retained artifacts handoff", handoff: true },
+		{ fault: undefined, handoff: true },
+	])("a child's result stands when cleanup step $fault fails (handoff $handoff)", async ({ fault, handoff }) => {
+		const { outcome, phases } = await runRecorded({ fault, handoff });
+
+		expect({ outcome, phases }).toEqual({
+			outcome: { settled: "resolved", exitCode: 0, output: '{"ok":true}' },
+			// Every step ran, each after the child settled, the failing one included.
+			phases: handoff ? HANDOFF_PHASES : INLINE_PHASES,
+		});
+	});
+
+	it.each<{ fault?: Step }>([{ fault: "inline hold release" }, { fault: undefined }])(
+		"a child's own failure stays the run's error when cleanup step $fault fails",
+		async ({ fault }) => {
+			const { outcome, phases } = await runRecorded({
+				fault,
+				handoff: false,
+				child: async () => {
+					throw new Error("child crashed");
+				},
+			});
+
+			expect({ outcome, phases }).toEqual({
+				outcome: { settled: "rejected", kind: "execution", message: "Subagent execution failed: child crashed" },
+				phases: INLINE_PHASES,
+			});
+		},
+	);
+
+	it.each<{ thrown: string; value: () => unknown }>([
+		{ thrown: "a revoked proxy", value: uninspectable },
+		{
+			thrown: "an Error whose message cannot be read",
+			value: () => {
+				const failure = new Error("unread");
+				Object.defineProperty(failure, "message", {
+					get: () => {
+						throw new Error("no message");
+					},
+				});
+				return failure;
+			},
+		},
+		{
+			thrown: "an Error whose message has no string form",
+			value: () => {
+				const failure = new Error("formless");
+				Object.defineProperty(failure, "message", { get: () => Object.create(null) });
+				return failure;
+			},
+		},
+	])("a child that throws $thrown fails the run with text that never throws", async ({ value }) => {
+		const { outcome, phases } = await runRecorded({
+			handoff: false,
+			child: async () => {
+				throw value();
+			},
+		});
+
+		expect({ outcome, phases }).toEqual({
+			outcome: {
+				settled: "rejected",
+				kind: "execution",
+				message: "Subagent execution failed: [unprintable thrown value]",
+			},
+			phases: INLINE_PHASES,
+		});
+	});
+
+	type WarnSpy = { mock: { calls: unknown[][] } };
+
+	/** The fields `pick` names of each warning logged under `message`, in order. */
+	function warned(warn: WarnSpy, message: string, pick: readonly string[]): Array<Record<string, unknown>> {
+		return warn.mock.calls
+			.filter(([logged]) => logged === message)
+			.map(([, context]) => {
+				const fields = (context ?? {}) as Record<string, unknown>;
+				return Object.fromEntries(pick.map(key => [key, fields[key]]));
+			});
+	}
+
+	/** Whether `dir` exists. */
+	async function exists(dir: string): Promise<boolean> {
+		return fs.stat(dir).then(
+			() => true,
+			() => false,
+		);
+	}
+
+	/**
+	 * Records the removal of the run's temporary artifacts directory: the registry entry goes last, once the directory
+	 * is removed. Returns a promise that resolves then.
+	 */
+	function watchRemoval(): Promise<void> {
+		const removed = Promise.withResolvers<void>();
+		const register = registryHelpers.registerArtifactsDir;
+		vi.spyOn(registryHelpers, "registerArtifactsDir").mockImplementation(dir => {
+			const unregister = register(dir);
+			return () => {
+				unregister();
+				removed.resolve();
+			};
+		});
+		return removed.promise;
+	}
+
+	it.each([{ leave: "rejects" }, { leave: "resolves" }])(
+		"a prompt cache leave whose promise $leave leaves the child's result, and its failure is logged",
+		async ({ leave }) => {
+			const warn = vi.spyOn(logger, "warn");
+			mockDiscovery();
+			captureDispatch();
+			// A member imported over the thread link answers with a promise, which rejects when the call fails.
+			const fanout = {
+				join: () => ({
+					leave: () => (leave === "rejects" ? Promise.reject(unprintable()) : Promise.resolve()),
+				}),
+			};
+
+			const parent = { ...session(), promptCacheFanout: fanout } as unknown as ToolSession;
+			const settled = await runStructuredSubagent(request({ session: parent, detached: false }));
+			leased.push(settled.artifactsDir);
+			await scheduler.yield();
+
+			expect({
+				exitCode: settled.result.exitCode,
+				failures: warned(warn, "Subagent cleanup step failed", ["step", "error"]),
+			}).toEqual({
+				exitCode: 0,
+				failures: leave === "rejects" ? [{ step: "prompt cache leave", error: "[unprintable thrown value]" }] : [],
+			});
+		},
+	);
+
+	/** A session store whose `load` waits for `gate`: the lease removal reads it before it removes anything. */
+	class GatedStorage extends FileSessionStorage {
+		constructor(private readonly gate: Promise<void>) {
+			super();
+		}
+
+		load(): Promise<void> {
+			return this.gate;
+		}
+	}
+
+	it.each([{ removal: "finishes" }, { removal: "fails" }])(
+		"returns the child's result while the removal of its artifacts outlasts the cleanup grace, which then $removal",
+		async ({ removal }) => {
+			const warn = vi.spyOn(logger, "warn");
+			mockDiscovery();
+			captureDispatch();
+			const removed = watchRemoval();
+			const gate = Promise.withResolvers<void>();
+			const previous = defaultSessionStorage();
+			setDefaultSessionStorage(new GatedStorage(gate.promise));
+			try {
+				const settled = await runStructuredSubagent(request({ detached: false, cleanupGraceMs: 0 }));
+				leased.push(settled.artifactsDir);
+				const atReturn = {
+					exists: await exists(settled.artifactsDir),
+					late: warned(warn, "Deferred cleanup failed", []),
+				};
+				if (removal === "fails") gate.reject(new Error("store closed"));
+				else gate.resolve();
+				if (removal === "finishes") await removed;
+				await scheduler.yield();
+
+				expect({
+					exitCode: settled.result.exitCode,
+					atReturn,
+					exists: await exists(settled.artifactsDir),
+					late: warned(warn, "Deferred cleanup failed", ["step", "error"]),
+					failures: warned(warn, "Subagent cleanup step failed", ["step"]),
+				}).toEqual({
+					exitCode: 0,
+					// The run waited for the removal only for its grace; it was still under way, and nothing had failed.
+					atReturn: { exists: true, late: [] },
+					exists: removal === "fails",
+					// Past the grace the removal goes on as late cleanup, whose failure is logged when it comes.
+					late: removal === "fails" ? [{ step: "result hold release", error: "store closed" }] : [],
+					failures: [],
+				});
+			} finally {
+				setDefaultSessionStorage(previous);
+			}
+		},
+	);
+
+	it.each([{ callback: "throws" }, { callback: "rejects" }])(
+		"removes the artifacts a retained-artifacts callback that $callback did not take",
+		async ({ callback }) => {
+			const warn = vi.spyOn(logger, "warn");
+			mockDiscovery();
+			captureDispatch();
+			const removed = watchRemoval();
+
+			const settled = await runStructuredSubagent(
+				request({
+					detached: true,
+					onArtifactsRetained: () => {
+						if (callback === "throws") throw unprintable();
+						return Promise.reject(unprintable());
+					},
+				}),
+			);
+			leased.push(settled.artifactsDir);
+			await removed;
+
+			expect({
+				exitCode: settled.result.exitCode,
+				exists: await exists(settled.artifactsDir),
+				failures: warned(warn, "Subagent cleanup step failed", ["step", "error"]),
+			}).toEqual({
+				exitCode: 0,
+				exists: false,
+				failures: [{ step: "retained artifacts handoff", error: "[unprintable thrown value]" }],
+			});
+		},
+	);
+});
+
+describe("a structured run's catches keep what they build when the value they caught cannot be inspected", () => {
+	it("fails an isolated run whose setup throws a revoked proxy with the isolation error", async () => {
+		mockDiscovery();
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockImplementation(async () => {
+			throw uninspectable();
+		});
+
+		const outcome = await runStructuredSubagent(request(isolated())).then(
+			() => ({ settled: "resolved" }),
+			(error: unknown) => ({
+				settled: "rejected",
+				kind: error instanceof StructuredSubagentError ? error.kind : undefined,
+				message: error instanceof Error ? error.message : errorText(error),
+			}),
+		);
+
+		expect(outcome).toEqual({
+			settled: "rejected",
+			kind: "isolation",
+			message: "Isolated subagent execution could not be prepared: [unprintable thrown value]",
+		});
+	});
+
+	it("builds an isolated run's failure result from a revoked proxy", async () => {
+		mockDiscovery();
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ buildFailureResult }) => {
+			return buildFailureResult(uninspectable());
+		});
+
+		const settled = await settle(isolated());
+
+		expect({
+			exitCode: settled.result.exitCode,
+			error: settled.result.error,
+			stderr: settled.result.stderr,
+		}).toEqual({
+			exitCode: 1,
+			error: "[unprintable thrown value]",
+			stderr: "[unprintable thrown value]",
+		});
+	});
+
+	it("names a nested patch write that failed with a revoked proxy in the recovery hint", async () => {
+		using dir = TempDir.createSync("omp-structured-nested-uninspectable-");
+		vi.spyOn(isolationRunner, "persistNestedPatches").mockImplementation(async () => {
+			throw uninspectable();
+		});
+		const nestedPatches = [{ relativePath: "inner", patch: "diff --git a/file b/file\n" }];
+
+		const hint = await buildStructuredSubagentRecoveryHint({ ...result(), nestedPatches }, dir.path()).catch(
+			(error: unknown) => `rejected: ${errorText(error)}`,
+		);
+
+		expect(hint).toContain("Nested patches could not be written: [unprintable thrown value]");
 	});
 });

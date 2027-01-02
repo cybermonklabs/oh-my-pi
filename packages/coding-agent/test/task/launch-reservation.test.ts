@@ -337,3 +337,62 @@ describe("a launch refused for an id a live agent holds", () => {
 		expect(openWorkspace).not.toHaveBeenCalled();
 	});
 });
+
+describe("an isolated launch whose workspace open is stopped", () => {
+	const id = "OpenWaitCancelled";
+	/**
+	 * Runs an isolated launch whose workspace open waits, as a start waits for another start's repository lock, until
+	 * the run's signal stops it (`stop`: the caller cancels), or fails on its own (`fail`: no cancel).
+	 */
+	async function launchWithOpenWait(end: "stop" | "fail") {
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers<void>();
+		const openFailure = new Error("The workspace could not be opened.");
+		const openWorkspace = (
+			_repoRoot: string,
+			_agentId: string,
+			signal?: AbortSignal,
+		): Promise<IsolationWorkspace> => {
+			const { promise, reject } = Promise.withResolvers<IsolationWorkspace>();
+			signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+			if (end === "fail") reject(openFailure);
+			waiting.resolve();
+			return promise;
+		};
+		const pending = runIsolatedSubprocess({
+			baseOptions: executorOptions({ id, cwd: "/repo", artifactsDir, signal: controller.signal }),
+			context: { repoRoot: "/repo" },
+			openWorkspace,
+			agentId: id,
+			mergeMode: "patch",
+			artifactsDir,
+			buildFailureResult: error => ({
+				...taskResult(id, "task", { output: "", durationMs: 0, requests: 0 }),
+				exitCode: 1,
+				error: String(error),
+			}),
+		});
+		await waiting.promise;
+		if (end === "stop") controller.abort(new Error("The caller stopped the task."));
+		return pending;
+	}
+
+	it("ends as cancelled before start when the run's signal stops the wait, as a run cancelled at its start does", async () => {
+		const result = await launchWithOpenWait("stop");
+
+		expect(result).toMatchObject({
+			exitCode: 1,
+			aborted: true,
+			abortReason: "Cancelled before start",
+			error: "Cancelled before start",
+		});
+	});
+
+	it("control: an open that fails with no cancel is the run's failure", async () => {
+		const result = await launchWithOpenWait("fail");
+
+		expect(result.exitCode).toBe(1);
+		expect(result.aborted).toBeUndefined();
+		expect(result.error).toContain("The workspace could not be opened.");
+	});
+});
