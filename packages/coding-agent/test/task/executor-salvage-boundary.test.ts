@@ -12,8 +12,9 @@
  * leaving it unbounded passes every row. A follow-up whose first prompt an IRC wake's turn refused has
  * rows of its own: the wake's reply is no more the follow-up's than an earlier drive's is. So does one
  * whose prompt waits another run out with no refusal: the run its prompt claims is its own, and the one
- * before it is not. The rows whose prompt moves the session's tree, or takes in another writer's reply,
- * are in `salvage-tree-navigation.test.ts`, on a real file-backed session.
+ * before it is not. Nor are the wake's requests and yield the follow-up's: the last block's rows. The rows
+ * whose prompt moves the session's tree, or takes in another writer's reply, are in
+ * `salvage-tree-navigation.test.ts`, on a real file-backed session.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -27,9 +28,11 @@ import {
 	PromptDroppedError,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { MAX_YIELD_TOOL_ERRORS } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { childSessionDefaults, executorOptions, mockCreateAgentSession, sessionEvents } from "../helpers/Ucodingagen10";
-import { fakeSession, taskAgent } from "../helpers/ucodingagen9";
+import { type FakeSession, fakeSession, taskAgent } from "../helpers/ucodingagen9";
 
 /** Text the reply an earlier drive ended with carries: a drive that sends nothing must not report it. */
 const PREVIOUS_DRIVE_TEXT = "TEXT of the reply the drive before this one ended with";
@@ -793,5 +796,203 @@ describe("a cancelled follow-up's last activity after an IRC wake won its prompt
 				}),
 			}),
 		).toEqual({ ...nothingFromTheOtherRun, lastActivity: true, own: true });
+	}, 30_000);
+});
+
+describe("a follow-up's requests and yield while its prompt waits an IRC wake out", () => {
+	const FOLLOW_UP_ID = "salvage-boundary-wake-accounting";
+	const SUMMARY_SCHEMA = { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] };
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	/** A reply whose one call is a `yield` of `summary`. */
+	const yieldReply = (id: string, summary: string): AssistantMessage =>
+		assistantMessage({
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id, name: "yield", arguments: { data: { summary } } }],
+		});
+
+	/** A run's reply as the monitor sees it: it starts, a `read` runs while it streams, and it ends. */
+	const emitReply = (handle: FakeSession, transcript: AssistantMessage[], reply: AssistantMessage): void => {
+		transcript.push(reply);
+		handle.emit({ type: "message_start", message: reply });
+		const readId = `read-${transcript.length}`;
+		handle.emit({ type: "tool_execution_start", toolCallId: readId, toolName: "read", args: { path: "notes.txt" } });
+		handle.emit({
+			type: "tool_execution_end",
+			toolCallId: readId,
+			toolName: "read",
+			isError: false,
+			result: { content: [{ type: "text", text: "notes" }] },
+		});
+		handle.emit({ type: "message_end", message: reply });
+	};
+
+	/** A reply that calls `yield`, then that call running: the yield tool accepts `summary`, or rejects it. */
+	const emitYield = (
+		handle: FakeSession,
+		transcript: AssistantMessage[],
+		id: string,
+		summary: string,
+		accepted: boolean,
+	): void => {
+		emitReply(handle, transcript, yieldReply(id, summary));
+		handle.emit({ type: "tool_execution_start", toolCallId: id, toolName: "yield", args: { data: { summary } } });
+		handle.emit(
+			accepted
+				? {
+						type: "tool_execution_end",
+						toolCallId: id,
+						toolName: "yield",
+						isError: false,
+						result: {
+							content: [{ type: "text", text: "Result submitted." }],
+							details: { status: "success", data: { summary } },
+						},
+					}
+				: {
+						type: "tool_execution_end",
+						toolCallId: id,
+						toolName: "yield",
+						isError: true,
+						result: { content: [{ type: "text", text: "data does not match the output schema" }] },
+					},
+		);
+	};
+
+	/**
+	 * A follow-up whose one prompt waits an IRC wake's run out, with the monitor attached: the wake's run starts,
+	 * replies as `wake` says, and ends. Then the follow-up is cancelled while it waits, or, with `own`, its prompt
+	 * claims the session and its own run replies as `own` says and ends. Each reply runs a `read` while it
+	 * streams. `wake`: `report` ends on prose; `yield` submits a yield the yield tool accepts; `rejectedYields`
+	 * submits as many as the drive stops at, each rejected. `own`: `report` ends on prose; `yield` submits a yield.
+	 */
+	const followUp = async (options: {
+		wake: "report" | "yield" | "rejectedYields";
+		own?: "report" | "yield";
+		requestBudget?: number;
+	}): Promise<SingleResult> => {
+		const cancel = new AbortController();
+		const transcript: AssistantMessage[] = [previousDriveReply()];
+		const fake = fakeSession({
+			onPrompt: async (handle, index) => {
+				// A prompt after the first (a reminder) finds the session idle and sends nothing.
+				if (index > 1) return;
+				handle.emit({ type: "agent_start" });
+				if (options.wake === "report") {
+					emitReply(
+						handle,
+						transcript,
+						assistantMessage({ stopReason: "stop", content: [{ type: "text", text: WAKE_TEXT }] }),
+					);
+				} else {
+					const attempts = options.wake === "yield" ? 1 : MAX_YIELD_TOOL_ERRORS;
+					for (let attempt = 1; attempt <= attempts; attempt++) {
+						emitYield(handle, transcript, `wake-yield-${attempt}`, WAKE_TEXT, options.wake === "yield");
+					}
+				}
+				handle.emit({ type: "agent_end", messages: transcript.slice(1) });
+				if (!options.own) {
+					cancel.abort();
+					await new Promise<never>(() => {});
+				}
+				// The wake's run has ended: the prompt claims the session, and its own run starts.
+				handle.prompts[index - 1]?.options?.onRunClaim?.();
+				handle.emit({ type: "agent_start" });
+				const before = transcript.length;
+				if (options.own === "yield") emitYield(handle, transcript, "own-yield", OWN_REPLY_TEXT, true);
+				else {
+					emitReply(
+						handle,
+						transcript,
+						assistantMessage({ stopReason: "stop", content: [{ type: "text", text: OWN_REPLY_TEXT }] }),
+					);
+				}
+				handle.emit({ type: "agent_end", messages: transcript.slice(before) });
+			},
+			extra: {
+				state: { messages: transcript },
+				getLastAssistantMessage: () => transcript[transcript.length - 1],
+				setWorkPoolYieldItems: () => {},
+				getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
+				trackIrcReply: () => {},
+				hasIrcInterrupts: () => false,
+			},
+		});
+		AgentRegistry.global().register({
+			id: FOLLOW_UP_ID,
+			displayName: FOLLOW_UP_ID,
+			kind: "sub",
+			session: fake.session,
+			status: "running",
+		});
+		return runSubagentFollowUpTurn({
+			id: FOLLOW_UP_ID,
+			agent: taskAgent,
+			message: "continue",
+			signal: cancel.signal,
+			// A run that ends on prose answers without a yield: no schema asks it for one.
+			outputSchema: options.own === "report" ? undefined : SUMMARY_SCHEMA,
+			softRequestBudget: options.requestBudget,
+		});
+	};
+
+	/** What a result spent and took: its requests, the budget it crossed, its structured data and its yields. */
+	const accounting = (result: SingleResult) => ({
+		requests: result.requests,
+		crossedBudget: result.crossedBudget,
+		data: result.structuredOutput?.data,
+		yields: result.extractedToolData?.yield?.length,
+		stoppedOnYields: `${result.error ?? ""}\n${result.stderr}`.includes("invalid yield results"),
+	});
+
+	const nothingTaken = {
+		requests: 0,
+		crossedBudget: undefined,
+		data: undefined,
+		yields: undefined,
+		stoppedOnYields: false,
+	};
+
+	it("spends none of its requests or budget on the wake's replies when it is cancelled waiting", async () => {
+		// The wake's reply and the call it runs while it streams are two requests at the budget, had they been the
+		// follow-up's.
+		expect(accounting(await followUp({ wake: "report", requestBudget: 2 }))).toEqual(nothingTaken);
+	}, 30_000);
+
+	it("returns none of the wake's yield as its structured result when it is cancelled waiting", async () => {
+		expect(accounting(await followUp({ wake: "yield", requestBudget: 20 }))).toEqual(nothingTaken);
+	}, 30_000);
+
+	it("stops on none of the wake's rejected yields when it is cancelled waiting", async () => {
+		expect(accounting(await followUp({ wake: "rejectedYields", requestBudget: 20 }))).toEqual(nothingTaken);
+	}, 30_000);
+
+	it("spends its own run's requests and reaches its budget after waiting out a wake that yielded", async () => {
+		// The positive half of the rows above: its own reply and the call it runs are its two requests, at its
+		// budget. The wake's yield started no check the follow-up's own run would defer to.
+		expect(accounting(await followUp({ wake: "yield", own: "report", requestBudget: 2 }))).toEqual({
+			...nothingTaken,
+			requests: 2,
+			crossedBudget: 2,
+		});
+	}, 30_000);
+
+	it("takes the yield its own run submits, and none of the wake's, after waiting the wake out", async () => {
+		expect(accounting(await followUp({ wake: "yield", own: "yield", requestBudget: 20 }))).toEqual({
+			...nothingTaken,
+			requests: 2,
+			data: { summary: OWN_REPLY_TEXT },
+			yields: 1,
+		});
 	}, 30_000);
 });
