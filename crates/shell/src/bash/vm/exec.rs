@@ -8674,7 +8674,7 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 	// bash: a `( … )` or pipeline the shell waits for has in its job the
 	// stages a trap's `break` left running ([`takes_left_stages`]), which its
 	// `make_child` joined: first in `PIPESTATUS`, and in its status.
-	let left = if takes_left_stages(vp) {
+	let left = if false && takes_left_stages(vp) {
 		match collect_left_stages(k, vp, cx) {
 			Ok(left) => left,
 			Err(flow) => return flow,
