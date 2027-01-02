@@ -10657,7 +10657,7 @@ pub fn set_try_block_flag(vp: &mut Vproc, value: i64, interrupt: bool) -> bool {
 			FlagSet::Gone
 		},
 		(true, false, true) => FlagSet::Both,
-		(true, false, false) if pending.is_none() || returning => {
+		(true, false, false) if pending.is_none() || (returning && false) => {
 			*pending = Some(TryEnd::Error);
 			FlagSet::New { returning }
 		},
