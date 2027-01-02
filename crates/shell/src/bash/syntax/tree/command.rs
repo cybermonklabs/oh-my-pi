@@ -62,6 +62,9 @@ const ARITH_TEXT: usize = 0;
 
 const PIPE_STDERR: u8 = 1;
 const TYPESET: u8 = 1;
+/// On a `Simple`, `FuncDef` or `AnonFunc` payload: a bit none of their own
+/// flags use.
+const NOCORRECT: u8 = 4;
 const HAS_ELSE: u8 = 1;
 const UNTIL: u8 = 1;
 pub(super) const HAS_WORDS: u8 = 1;
@@ -229,6 +232,14 @@ impl Tree {
 	/// Mark command `cmd` as followed by `|&`.
 	pub fn set_pipe_stderr(&mut self, cmd: Id<CommandS>) {
 		self.nodes[cmd.index() as usize].flags |= PIPE_STDERR;
+	}
+
+	/// zsh: mark payload `p` of `par_simple` (a simple command, definition
+	/// or anonymous function) as led by `nocorrect`, which zsh's parser
+	/// drops but which makes the pipeline complex (`par_simple`).
+	pub fn set_nocorrect(&mut self, p: Payload) {
+		let (_, i) = p.split();
+		self.nodes[i as usize].flags |= NOCORRECT;
 	}
 
 	/// `if` over `cond, body, …` lists collected since `mark`, then the
@@ -516,6 +527,11 @@ impl<'t> Simple<'t> {
 	pub fn typeset(self) -> bool {
 		self.0.flag(TYPESET)
 	}
+
+	/// zsh: `nocorrect` led the command ([`Tree::set_nocorrect`]).
+	pub fn nocorrect(self) -> bool {
+		self.0.flag(NOCORRECT)
+	}
 }
 
 /// One `if`/`elif` condition with its body.
@@ -658,6 +674,11 @@ impl<'t> FuncDef<'t> {
 		self.0.flag(TRACED)
 	}
 
+	/// zsh: `nocorrect` led the definition ([`Tree::set_nocorrect`]).
+	pub fn nocorrect(self) -> bool {
+		self.0.flag(NOCORRECT)
+	}
+
 	pub fn body(self) -> Command<'t> {
 		Command(self.0.must(FUNC_BODY, "body"))
 	}
@@ -704,6 +725,11 @@ impl<'t> AnonFunc<'t> {
 
 	pub fn traced(self) -> bool {
 		self.0.flag(TRACED)
+	}
+
+	/// zsh: `nocorrect` led the call ([`Tree::set_nocorrect`]).
+	pub fn nocorrect(self) -> bool {
+		self.0.flag(NOCORRECT)
 	}
 }
 

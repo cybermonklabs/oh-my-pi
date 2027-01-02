@@ -135,7 +135,16 @@ pub fn disasm(unit: &Unit) -> String {
 			(Op::CAT, " cat"),
 			(Op::NEGATED, " negated"),
 			(Op::MULTI, " multi"),
-			(Op::DISOWN, " disown"),
+			// One bit: `disown` on a background `Spawn`, `nojob` on the ops
+			// that take [`Op::NO_JOB`] and on an and-or list's branches.
+			(
+				Op::DISOWN,
+				if op.code.takes_no_job() || matches!(op.code, Opcode::BrFail | Opcode::BrOk) {
+					" nojob"
+				} else {
+					" disown"
+				},
+			),
 		] {
 			if op.flags & flag != 0 {
 				out.push_str(name);
@@ -220,6 +229,7 @@ pub fn asm(text: &str) -> Result<Unit, AsmError> {
 							"negated" => Op::NEGATED,
 							"multi" => Op::MULTI,
 							"disown" => Op::DISOWN,
+							"nojob" => Op::NO_JOB,
 							_ => return Err(err("bad op field")),
 						};
 					}

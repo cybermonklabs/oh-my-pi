@@ -38,11 +38,11 @@ use crate::bash::{
 			zsh_mod_pcre, zsh_mod_regex, zsh_module,
 		},
 		exec::{self, Flow, expanding},
-		expand::Stop,
+		expand::{Expander, Stop, X},
 		probe::{self, absolute},
-		proc::{PendingWrite, Probe, ProbeResult, Slot, Vproc},
+		proc::{Atom, PendingWrite, Probe, ProbeResult, Slot, Vproc},
 		xtrace,
-		zsh::{arith, math::Number, subscript, zglob, zpattern},
+		zsh::{arith, math::Number, subscript, subst, zglob, zpattern},
 	},
 	zshopt::ZshOpt,
 };
@@ -138,6 +138,10 @@ enum Res {
 	St(i32),
 	/// A zsh `zerr` (a math or parameter error): the command is abandoned.
 	Zerr(Diag),
+	/// A zsh `zerr` in an arithmetic operand, and the status the primary
+	/// comes to once it is set (the math code gives 0 for the failing
+	/// operand and each one after it).
+	ZerrSt(Diag, i32),
 }
 
 /// zsh `zwarnnam(fromtest, …)`: under the builtin's name for `test`/`[`,
@@ -360,16 +364,24 @@ fn run_module_cond(
 
 /// `[[ l = pat ]]` (`=`, `==`, `!=`): `pat` is the tokenized, metafied
 /// pattern (a literal for `test`); `(#b)`/`(#m)` set the match variables.
+///
+/// `errflag`: zsh's `errflag` is set (the rest of a `[[ ]]` after an error):
+/// the pattern matches only as [`zpattern::matches_errflag`] says, and a bad
+/// one gives 2 with no message (`zwarn` is silent then).
 fn pattern_match(
 	ctx: &mut Ctx<'_, '_>,
 	fromtest: bool,
 	op: CondOp,
 	l: &[u8],
 	pat: &[u8],
+	errflag: bool,
 ) -> Result<Res, Need> {
 	let subject = tok::metafy(l);
 	let r = with_ex(ctx, |ex| {
 		let p = zpattern::compile(ex, pat, PatFlags::NONE)?;
+		if errflag {
+			return zpattern::matches_errflag(ex, &p, l);
+		}
 		let env = zpattern::char_env(ex)?;
 		let mut caps = Captures::default();
 		let hit = p.try_match(&subject, &env.env(), Some(&mut caps)).is_some();
@@ -381,7 +393,9 @@ fn pattern_match(
 	Ok(match r {
 		Ok(hit) => Res::St(i32::from(hit == (op == CondOp::StrNeq))),
 		Err(d @ Diag::BadPattern { .. }) => {
-			warn(ctx, fromtest, d);
+			if !errflag {
+				warn(ctx, fromtest, d);
+			}
 			Res::St(2)
 		},
 		Err(d) => Res::Zerr(d),
@@ -400,7 +414,26 @@ fn float_cmp(op: CondOp, a: f64, b: f64) -> bool {
 	}
 }
 
+/// An arithmetic comparison of `a` and `b`.
+fn num_cmp(op: CondOp, a: Number, b: Number) -> bool {
+	if let (Number::Int(a), Number::Int(b)) = (a, b) {
+		return match op {
+			CondOp::Eq => a == b,
+			CondOp::Ne => a != b,
+			CondOp::Lt => a < b,
+			CondOp::Gt => a > b,
+			CondOp::Le => a <= b,
+			_ => a >= b,
+		};
+	}
+	// Mixed operands are promoted to floats.
+	float_cmp(op, a.to_float(), b.to_float())
+}
+
 /// zsh `evalcond` for one primary `l op r` (`r` empty for unary ones).
+/// `errflag`: zsh's `errflag` is set (the rest of a `[[ ]]` after an
+/// error): arithmetic gives 0 (`mathevall`), patterns match only plain
+/// strings, and warnings are left out.
 #[expect(clippy::too_many_lines, reason = "one switch, as zsh's evalcond")]
 fn primary(
 	ctx: &mut Ctx<'_, '_>,
@@ -408,6 +441,7 @@ fn primary(
 	op: CondOp,
 	l: &[u8],
 	r: &[u8],
+	errflag: bool,
 ) -> Result<Res, Need> {
 	use CondOp as C;
 	let st = |b: bool| -> Result<Res, Need> { Ok(Res::St(i32::from(!b))) };
@@ -427,31 +461,39 @@ fn primary(
 					return Ok(Res::St(2));
 				};
 				(Number::Int(a), Number::Int(b))
+			} else if errflag {
+				(Number::Int(0), Number::Int(0))
 			} else {
-				// `[[ ]]` operands are arithmetic expressions.
+				// `[[ ]]` operands are arithmetic expressions. An error in
+				// one leaves 0 for it and the one after it.
 				let (lt, rt) = (tok::metafy(l), tok::metafy(r));
-				let v = with_ex(ctx, |ex| Ok((arith::matheval(ex, &lt)?, arith::matheval(ex, &rt)?)))?;
+				let v = with_ex(ctx, |ex| {
+					let a = arith::matheval(ex, &lt)?;
+					Ok(match arith::matheval(ex, &rt) {
+						Ok(b) => Ok((a, b)),
+						Err(
+							crate::bash::vm::expand::Stop::Fail(d)
+							| crate::bash::vm::expand::Stop::Fatal(d),
+						) => Err((d, a)),
+						Err(stop) => return Err(stop),
+					})
+				})?;
 				match v {
-					Ok(v) => v,
-					Err(d) => return Ok(Res::Zerr(d)),
+					Ok(Ok(v)) => v,
+					Ok(Err((d, a))) => {
+						return Ok(Res::ZerrSt(d, i32::from(!num_cmp(op, a, Number::Int(0)))));
+					},
+					Err(d) => {
+						let s = i32::from(!num_cmp(op, Number::Int(0), Number::Int(0)));
+						return Ok(Res::ZerrSt(d, s));
+					},
 				}
 			};
-			if let (Number::Int(a), Number::Int(b)) = (a, b) {
-				return st(match op {
-					C::Eq => a == b,
-					C::Ne => a != b,
-					C::Lt => a < b,
-					C::Gt => a > b,
-					C::Le => a <= b,
-					_ => a >= b,
-				});
-			}
-			// Mixed operands are promoted to floats.
-			st(float_cmp(op, a.to_float(), b.to_float()))
+			st(num_cmp(op, a, b))
 		},
 		C::StrEq | C::StrDeq | C::StrNeq => {
 			let pat = if fromtest { tok::metafy(r) } else { r.to_vec() };
-			pattern_match(ctx, fromtest, op, l, &pat)
+			pattern_match(ctx, fromtest, op, l, &pat, errflag)
 		},
 		C::StrLt => st(l < r),
 		C::StrGt => st(l > r),
@@ -528,14 +570,20 @@ fn primary(
 				},
 				b't' => {
 					let text = tok::metafy(l);
+					let tty = |ctx: &Ctx<'_, '_>, fd: i64| {
+						i32::try_from(fd)
+							.ok()
+							.and_then(|fd| ctx.vp.fds.get(fd).and_then(crate::bash::fd::FdRef::kind))
+							== Some(FileKind::Tty)
+					};
+					if errflag {
+						return st(tty(ctx, 0));
+					}
 					let fd = match with_ex(ctx, |ex| arith::mathevali(ex, &text))? {
 						Ok(fd) => fd,
-						Err(d) => return Ok(Res::Zerr(d)),
+						Err(d) => return Ok(Res::ZerrSt(d, i32::from(!tty(ctx, 0)))),
 					};
-					st(i32::try_from(fd)
-						.ok()
-						.and_then(|fd| ctx.vp.fds.get(fd).and_then(crate::bash::fd::FdRef::kind))
-						== Some(FileKind::Tty))
+					st(tty(ctx, fd))
 				},
 				_ => {
 					warn(ctx, fromtest, Diag::Usage { msg: "bad cond code".into() });
@@ -562,60 +610,55 @@ pub fn cond_test(
 	let Some(c) = unit.conds.get(op.a as usize) else {
 		return Flow::Discard(2);
 	};
-	let pair: [u32; 2];
-	let (prim, words): (Result<CondOp, ModCond<'_>>, &[u32]) = match c {
-		CondIr::Unary { op, arg } => {
-			// A word of other than one part is `par_cond_multi`'s operand
-			// list: a module condition even when named like `-f`.
-			let single = unit
-				.words
-				.get(*arg as usize)
-				.is_some_and(|w| w.parts.len() == 1);
-			let prim = match unary_op(op) {
-				Some(cop) if single => Ok(cop),
-				_ => Err(ModCond::Prefix(op.as_slice())),
-			};
-			(prim, std::slice::from_ref(arg))
-		},
-		CondIr::Binary { op, lhs, rhs } => {
-			pair = [*lhs, *rhs];
-			(binary_op(op).ok_or(ModCond::Infix(op.as_slice())), &pair)
-		},
-		CondIr::Word(w) => (Ok(CondOp::Unary(b'n')), std::slice::from_ref(w)),
-	};
+	let pc = vp.frames.last().map_or(0, |f| f.pc as usize);
+	let (prim, pair, n) = prim_of(unit, c);
+	let words = &pair[..n];
 	let record = words
 		.iter()
 		.any(|&w| unit.words.get(w as usize).is_some_and(|w| w.parks));
+	// zsh's `errflag`: an operand's substitution failed (its index and
+	// message). zsh goes on with the condition; the rest of it substitutes
+	// nothing ([`errflag_rest`]).
+	let mut failed = None;
 	let cop = match prim {
 		Ok(cop) => cop,
 		Err(m) => {
 			// zsh `cond_str`: each operand is substituted, no more.
 			let vals = match expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+				failed = None;
 				let mut vals = Vec::new();
-				for &w in words {
+				for (i, &w) in words.iter().enumerate() {
 					let Some(word) = unit.words.get(w as usize) else {
 						continue;
 					};
-					if let ModCond::Prefix(n) = &m {
-						// zsh/complete's conditions take their operands
-						// with `cond_str(…, raw)`: patterns keep their tokens.
-						let raw = matches!(*n, b"-prefix" | b"-suffix" | b"-after" | b"-between");
-						for p in &word.parts {
-							let one = Word { parts: vec![p.clone()], kind: word.kind, ..Word::default() };
-							vals.push(if raw {
-								ex.pattern(unit, &one)?
-							} else {
-								ex.scalar(unit, &one)?
-							});
-						}
-					} else {
-						vals.push(ex.scalar(unit, word)?);
+					let at = vals.len();
+					match mod_operand(ex, unit, &m, word, &mut vals) {
+						Ok(()) => {},
+						Err(Stop::Fail(d)) => {
+							failed = Some((at, i, d));
+							break;
+						},
+						Err(stop) => return Err(stop),
 					}
 				}
 				Ok(vals)
 			}) {
 				Ok(v) => v,
 				Err(flow) => return flow,
+			};
+			let (vals, errflag) = match failed.take() {
+				Some((at, i, d)) => {
+					if let Some(flow) = errflag_diag(k, vp, cx, line, d) {
+						return flow;
+					}
+					let mut vals = vals;
+					vals.truncate(at);
+					for (j, &w) in words.iter().enumerate().skip(i) {
+						vals.push(errflag_operand(unit, w, j == i, mod_raw(&m)));
+					}
+					(vals, true)
+				},
+				None => (vals, false),
 			};
 			// zsh `tracemodcond`: the operands as written.
 			let regex_name = regex_cond_name(k, vp, cx);
@@ -643,43 +686,47 @@ pub fn cond_test(
 					out.extend_from_slice(exec::word_source(unit, words[1]));
 				},
 			});
-			return eval_primary(k, vp, cx, line, |ctx| module_cond(ctx, false, m, &vals));
+			mark_reported(vp);
+			return eval_primary(k, vp, cx, line, unit, pc, errflag, |ctx| {
+				module_cond(ctx, false, m, &vals)
+			});
 		},
 	};
 	let pattern = matches!(cop, CondOp::StrEq | CondOp::StrDeq | CondOp::StrNeq);
 	// zsh `cond_subst`: an operand ending in `(#q…)` (the left one, the
 	// right one of a non-pattern binary) is filename-generated; `=~` is a
 	// module condition, whose operands are only substituted.
+	let mut failed = None;
 	let (mut vals, globbed) = match expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+		failed = None;
 		let mut vals = Vec::with_capacity(2);
 		let mut globbed = Vec::new();
 		for (i, &w) in words.iter().enumerate() {
-			let Some(word) = unit.words.get(w as usize) else {
-				vals.push(BString::default());
-				continue;
-			};
-			if cop != CondOp::Regex
-				&& (i == 0 || !pattern)
-				&& let [Part::Zsh(t)] = word.parts.as_slice()
-				&& zglob::cond_globqual(ex, t)?
-			{
-				let mut fields = Vec::new();
-				let mut globs = Vec::new();
-				ex.fields_glob(unit, word, &mut fields, &mut globs)?;
-				globbed.push((i, fields, globs));
-				vals.push(BString::default());
-				continue;
+			match operand(ex, unit, cop, pattern, i, w, &mut vals, &mut globbed) {
+				Ok(()) => {},
+				Err(Stop::Fail(d)) => {
+					failed = Some((i, d));
+					break;
+				},
+				Err(stop) => return Err(stop),
 			}
-			vals.push(if i == 1 && pattern {
-				ex.pattern(unit, word)?
-			} else {
-				ex.scalar(unit, word)?
-			});
 		}
 		Ok((vals, globbed))
 	}) {
 		Ok(v) => v,
 		Err(flow) => return flow,
+	};
+	let errflag = if let Some((i, d)) = failed.take() {
+		if let Some(flow) = errflag_diag(k, vp, cx, line, d) {
+			return flow;
+		}
+		vals.truncate(i);
+		for (j, &w) in words.iter().enumerate().skip(i) {
+			vals.push(errflag_operand(unit, w, j == i, j == 1 && pattern));
+		}
+		true
+	} else {
+		false
 	};
 	for (i, mut fields, globs) in globbed {
 		if !globs.is_empty()
@@ -725,7 +772,156 @@ pub fn cond_test(
 		},
 		_ => {},
 	});
-	eval_primary(k, vp, cx, line, |ctx| primary(ctx, false, cop, lhs, rhs))
+	mark_reported(vp);
+	eval_primary(k, vp, cx, line, unit, pc, errflag, |ctx| {
+		primary(ctx, false, cop, lhs, rhs, errflag)
+	})
+}
+
+/// The primary condition `c` and its operand words (the first `n` of the
+/// pair).
+fn prim_of<'a>(unit: &Unit, c: &'a CondIr) -> (Result<CondOp, ModCond<'a>>, [u32; 2], usize) {
+	match c {
+		CondIr::Unary { op, arg } => {
+			// A word of other than one part is `par_cond_multi`'s operand
+			// list: a module condition even when named like `-f`.
+			let single = unit
+				.words
+				.get(*arg as usize)
+				.is_some_and(|w| w.parts.len() == 1);
+			let prim = match unary_op(op) {
+				Some(cop) if single => Ok(cop),
+				_ => Err(ModCond::Prefix(op.as_slice())),
+			};
+			(prim, [*arg, 0], 1)
+		},
+		CondIr::Binary { op, lhs, rhs } => {
+			(binary_op(op).ok_or(ModCond::Infix(op.as_slice())), [*lhs, *rhs], 2)
+		},
+		CondIr::Word(w) => (Ok(CondOp::Unary(b'n')), [*w, 0], 1),
+	}
+}
+
+/// zsh/complete's prefix conditions take their operands with `cond_str(…,
+/// raw)`: patterns keep their tokens.
+fn mod_raw(m: &ModCond<'_>) -> bool {
+	matches!(m, ModCond::Prefix(b"-prefix" | b"-suffix" | b"-after" | b"-between"))
+}
+
+/// A module condition's operand `word` (zsh `cond_str`): substituted, no
+/// more; a prefix condition's takes each part of the word as an operand.
+fn mod_operand(
+	ex: &mut Expander<'_, '_>,
+	unit: &Arc<Unit>,
+	m: &ModCond<'_>,
+	word: &Word,
+	vals: &mut Vec<BString>,
+) -> X<()> {
+	if let ModCond::Prefix(_) = m {
+		let raw = mod_raw(m);
+		for p in &word.parts {
+			let one = Word { parts: vec![p.clone()], kind: word.kind, ..Word::default() };
+			vals.push(if raw {
+				ex.pattern(unit, &one)?
+			} else {
+				ex.scalar(unit, &one)?
+			});
+		}
+	} else {
+		vals.push(ex.scalar(unit, word)?);
+	}
+	Ok(())
+}
+
+/// The operands of a `[[ ]]` that were filename-generated ([`operand`]):
+/// each operand's index and what filename generation gave for it.
+type Globbed = Vec<(usize, Vec<BString>, Vec<(u32, BString)>)>;
+
+/// Operand `i` (word `w`) of primary `cop` (zsh `cond_subst`): a pattern's
+/// keeps its tokens, and one ending in a glob qualifier is
+/// filename-generated (its fields in `globbed`, a placeholder in `vals`).
+fn operand(
+	ex: &mut Expander<'_, '_>,
+	unit: &Arc<Unit>,
+	cop: CondOp,
+	pattern: bool,
+	i: usize,
+	w: u32,
+	vals: &mut Vec<BString>,
+	globbed: &mut Globbed,
+) -> X<()> {
+	let Some(word) = unit.words.get(w as usize) else {
+		vals.push(BString::default());
+		return Ok(());
+	};
+	if cop != CondOp::Regex
+		&& (i == 0 || !pattern)
+		&& let [Part::Zsh(t)] = word.parts.as_slice()
+		&& zglob::cond_globqual(ex, t)?
+	{
+		let mut fields = Vec::new();
+		let mut globs = Vec::new();
+		ex.fields_glob(unit, word, &mut fields, &mut globs)?;
+		globbed.push((i, fields, globs));
+		vals.push(BString::default());
+		return Ok(());
+	}
+	vals.push(if i == 1 && pattern {
+		ex.pattern(unit, word)?
+	} else {
+		ex.scalar(unit, word)?
+	});
+	Ok(())
+}
+
+/// Operand `w` as zsh's `singsub` leaves it once `errflag` is set
+/// ([`subst::errflag_word`]); `failed`: its own substitution failed;
+/// `pattern`: its tokens kept for the pattern compiler.
+fn errflag_operand(unit: &Unit, w: u32, failed: bool, pattern: bool) -> BString {
+	match unit.words.get(w as usize).map(|w| w.parts.as_slice()) {
+		Some([Part::Zsh(t)]) if pattern => BString::from(subst::errflag_word(t, failed)),
+		Some([Part::Zsh(t)]) => subst::errflag_scalar(t, failed),
+		_ => BString::from(exec::word_source(unit, w)),
+	}
+}
+
+/// An operand's substitution error (zsh `zerr`, then `errflag`): the
+/// message, once (not again when the op runs again after a probe the
+/// primary needed: [`reported`]). `Some`: the flow that ends the command
+/// another way (a held signal, a posix shell's exit).
+fn errflag_diag(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	d: Diag,
+) -> Option<Flow> {
+	if reported(vp) {
+		return None;
+	}
+	exec::zsh_errflag_stop(k, vp, cx, line, d)
+}
+
+/// Whether an earlier pass of this `[[ ]]` primary got as far as running
+/// it ([`mark_reported`]): its operands' error message and its trace went
+/// out then, and a pass that runs again after a probe the primary needed
+/// writes neither again. An operand's own probes (`$(<file)`) do not count:
+/// they come before either is written.
+fn reported(vp: &Vproc) -> bool {
+	vp.frames
+		.last()
+		.and_then(|f| f.scratch.as_ref())
+		.is_some_and(|sc| !sc.logs[Slot::Redirs as usize].is_empty())
+}
+
+/// Mark the primary as run ([`reported`]): an atom in the op's redirection
+/// log, which a `CondTest` never fills otherwise (a `[[ ]]`'s redirections
+/// are ops of their own) and which goes with the op's scratch.
+fn mark_reported(vp: &mut Vproc) {
+	let log = &mut exec::scratch(vp).logs[Slot::Redirs as usize];
+	if log.is_empty() {
+		log.push(Atom::Done);
+	}
 }
 
 /// The module condition `=~` is traced as (zsh `evalcond`'s
@@ -756,16 +952,12 @@ fn trace(
 	if !xtrace::on(k, cx, vp) {
 		return;
 	}
+	if reported(vp) {
+		return;
+	}
 	let Some(top) = vp.frames.last() else {
 		return;
 	};
-	if top
-		.scratch
-		.as_ref()
-		.is_some_and(|sc| !sc.probes().is_empty() || sc.probing().is_some())
-	{
-		return;
-	}
 	let mut out = Vec::new();
 	let prev = (top.pc as usize)
 		.checked_sub(1)
@@ -785,13 +977,19 @@ fn trace(
 	xtrace::write(k, cx, vp, out);
 }
 
-/// Evaluate one `[[ ]]` primary with `eval` (re-run after each probe it
-/// needs) and settle its status.
+/// Evaluate one `[[ ]]` primary (the `CondTest` at `pc`) with `eval`
+/// (re-run after each probe it needs) and settle its status. `errflag`: an
+/// operand's substitution failed. After an error (that one, or one in the
+/// primary) the rest of the condition runs with `errflag` set
+/// ([`errflag_rest`]), and the command ends with the status it comes to.
 fn eval_primary(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	line: u32,
+	unit: &Unit,
+	pc: usize,
+	errflag: bool,
 	mut eval: impl FnMut(&mut Ctx<'_, '_>) -> Result<Res, Need>,
 ) -> Flow {
 	loop {
@@ -812,7 +1010,9 @@ fn eval_primary(
 		let (res, chunks, log) = {
 			let mut ctx = Ctx::new(k, cx, vp, sc.probes(), line, "[[");
 			ctx.log = log;
-			let res = eval(&mut ctx);
+			let mark = ctx.chunks.len();
+			let res = eval(&mut ctx)
+				.and_then(|r| errflag_tail(&mut ctx, unit, pc, r, errflag.then_some(mark)));
 			(res, std::mem::take(&mut ctx.chunks), std::mem::take(&mut ctx.log))
 		};
 		sc.logs[Slot::Builtin as usize] = log;
@@ -822,7 +1022,7 @@ fn eval_primary(
 			}
 		};
 		match res {
-			Ok(Res::St(s)) => {
+			Ok(Settled::St(s)) => {
 				report(k, cx, vp, line, chunks);
 				vp.status = s;
 				// zsh `execcond`: status 2 (a condition syntax error) is a
@@ -830,10 +1030,10 @@ fn eval_primary(
 				// unchanged, so it is final here.
 				return if s == 2 { Flow::Discard(2) } else { Flow::Next };
 			},
-			Ok(Res::Zerr(d)) => {
+			Ok(Settled::Error(s)) => {
 				report(k, cx, vp, line, chunks);
-				k.diag(cx, vp, line, d);
-				return Flow::Discard(1);
+				vp.status = s;
+				return Flow::Discard(s);
 			},
 			Err(Need::Probe(p)) => match probe::perform(k, cx, vp, &mut sc, &p) {
 				Ok(_) => park(vp, sc),
@@ -880,6 +1080,114 @@ fn eval_primary(
 			},
 		}
 	}
+}
+
+/// How a `[[ ]]` primary and the rest of its condition came out.
+enum Settled {
+	/// The primary's status; the condition goes on.
+	St(i32),
+	/// An error was met: the status the whole condition came to.
+	Error(i32),
+}
+
+/// After primary `res` (the `CondTest` at `pc`): an error there, or one in
+/// its operands (`errflag`: the number of output chunks before the primary
+/// ran), sets zsh's `errflag`, and the rest of the condition runs with it
+/// set ([`errflag_rest`]). The message of an error in the primary goes out
+/// in order; the warnings after it do not (`zwarn` is silent then).
+fn errflag_tail(
+	ctx: &mut Ctx<'_, '_>,
+	unit: &Unit,
+	pc: usize,
+	res: Res,
+	errflag: Option<usize>,
+) -> Result<Settled, Need> {
+	let (s, mark) = match (res, errflag) {
+		(Res::St(s), None) => return Ok(Settled::St(s)),
+		(Res::St(s), Some(mark)) => (s, mark),
+		(Res::Zerr(d), mark) => {
+			ctx.chunks.push(Chunk::Diag(d));
+			(1, mark.unwrap_or(ctx.chunks.len()))
+		},
+		(Res::ZerrSt(d, s), mark) => {
+			ctx.chunks.push(Chunk::Diag(d));
+			(s, mark.unwrap_or(ctx.chunks.len()))
+		},
+	};
+	let s = errflag_rest(ctx, unit, pc, s)?;
+	let mut i = 0;
+	ctx.chunks.retain(|c| {
+		i += 1;
+		i <= mark || !matches!(c, Chunk::Diag(_))
+	});
+	Ok(Settled::Error(s))
+}
+
+/// zsh `evalcond` with `errflag` set: the rest of the condition after the
+/// primary at `pc`, which came to `s`, in the ops of its `[[ ]]` (`Not`,
+/// the `&&`/`||` branches, `CondTest`). Each primary still runs: its
+/// operands substitute nothing ([`errflag_operand`]), its arithmetic gives
+/// 0, its patterns match only plain strings.
+fn errflag_rest(ctx: &mut Ctx<'_, '_>, unit: &Unit, pc: usize, mut s: i32) -> Result<i32, Need> {
+	let Some(node) = unit.ops.get(pc).map(|o| o.node) else {
+		return Ok(s);
+	};
+	let mut at = pc + 1;
+	// A 2 is final: `!`, `&&` and `||` all pass it on.
+	while s != 2
+		&& let Some(&op) = unit.ops.get(at)
+		&& op.node == node
+	{
+		at = match op.code {
+			Opcode::Not => {
+				if s < 2 {
+					s = 1 - s;
+				}
+				at + 1
+			},
+			// `COND_AND` goes on after 0 only; `COND_OR` after 1 and 3.
+			Opcode::BrFail if s != 0 => op.a as usize,
+			Opcode::BrOk if s != 1 && s != 3 => op.a as usize,
+			Opcode::BrFail | Opcode::BrOk => at + 1,
+			Opcode::CondTest => {
+				s = errflag_primary(ctx, unit, op)?;
+				at + 1
+			},
+			_ => break,
+		};
+	}
+	Ok(s)
+}
+
+/// One primary of [`errflag_rest`].
+fn errflag_primary(ctx: &mut Ctx<'_, '_>, unit: &Unit, op: IrOp) -> Result<i32, Need> {
+	let Some(c) = unit.conds.get(op.a as usize) else {
+		return Ok(2);
+	};
+	let (prim, pair, n) = prim_of(unit, c);
+	let words = &pair[..n];
+	let res = match prim {
+		Err(m) => {
+			let raw = mod_raw(&m);
+			let vals: Vec<BString> = words
+				.iter()
+				.map(|&w| errflag_operand(unit, w, false, raw))
+				.collect();
+			module_cond(ctx, false, m, &vals)?
+		},
+		Ok(cop) => {
+			let pattern = matches!(cop, CondOp::StrEq | CondOp::StrDeq | CondOp::StrNeq);
+			let lhs = errflag_operand(unit, words[0], false, false);
+			let rhs = words
+				.get(1)
+				.map_or_else(BString::default, |&w| errflag_operand(unit, w, false, pattern));
+			primary(ctx, false, cop, &lhs, &rhs, true)?
+		},
+	};
+	Ok(match res {
+		Res::St(s) | Res::ZerrSt(_, s) => s,
+		Res::Zerr(_) => 1,
+	})
 }
 
 /// Print what a primary queued.
@@ -1210,7 +1518,7 @@ fn evalcond(ctx: &mut Ctx<'_, '_>, n: &Node) -> Result<Res, Need> {
 			}
 			last
 		},
-		Node::Prim { op, l, r } => primary(ctx, true, *op, l, r)?,
+		Node::Prim { op, l, r } => primary(ctx, true, *op, l, r, false)?,
 		Node::Mod { name, infix, args } => {
 			let which = if *infix {
 				ModCond::Infix(name.as_slice())
@@ -1279,7 +1587,7 @@ pub fn test(ctx: &mut Ctx<'_, '_>, args: &[BString], bracket: bool) -> R {
 	}
 	match evalcond(ctx, &node)? {
 		Res::St(s) => done(if s < 2 && sense { 1 - s } else { s }),
-		Res::Zerr(d) => {
+		Res::Zerr(d) | Res::ZerrSt(d, _) => {
 			ctx.diag(d);
 			Ok(Outcome { status: 1, control: crate::bash::vm::builtins::Control::DiscardAll })
 		},

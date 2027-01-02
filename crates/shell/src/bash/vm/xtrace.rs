@@ -149,6 +149,20 @@ pub fn write(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, bytes: Vec<u8>) {
 		.push_back(PendingWrite::new(fd, BString::from(bytes)));
 }
 
+/// [`write`] for what zsh traces after a command's redirections are in
+/// place (the assignments it makes then, [`Stage::Assign`]): to its
+/// `xtrerr`, the standard error it had before them.
+///
+/// [`Stage::Assign`]: crate::bash::vm::proc::Stage::Assign
+pub fn write_before_redirs(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, bytes: Vec<u8>) {
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		return write(k, cx, vp, bytes);
+	}
+	let fd = zsh_xtrerr(vp, vp.frames.len());
+	vp.out
+		.push_back(PendingWrite::new(fd, BString::from(bytes)));
+}
+
 /// The trace prefix for a command on `line`: `PS4` expanded (zsh
 /// `printprompt4`).
 pub fn ps4(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32) -> Vec<u8> {
@@ -251,9 +265,20 @@ fn trace_fd(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> i32 {
 /// a free descriptor ≥ 10 (zsh `movefd`, `FDT_XTRACE`), closed with the
 /// command's own redirections.
 fn zsh_trace_fd(vp: &mut Vproc) -> i32 {
+	zsh_xtrerr(vp, vp.frames.len().saturating_sub(1))
+}
+
+/// [`zsh_trace_fd`] over the commands of the frames below `upto`: with
+/// `upto` past the top frame, the running command's own redirections
+/// count too.
+fn zsh_xtrerr(vp: &mut Vproc, upto: usize) -> i32 {
 	let mut found = None;
-	for i in (0..vp.frames.len().saturating_sub(1)).rev() {
-		if matches!(vp.frames[i + 1].kind, FrameKind::Function { .. }) {
+	for i in (0..upto).rev() {
+		if vp
+			.frames
+			.get(i + 1)
+			.is_some_and(|f| matches!(f.kind, FrameKind::Function { .. }))
+		{
 			break;
 		}
 		let saves_stderr = vp.frames[i]
