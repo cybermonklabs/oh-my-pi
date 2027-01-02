@@ -869,7 +869,7 @@ function tellOwnerOfRunsEndedFirst(
 				() => false,
 			),
 		]).then(settledFirst => {
-			if (settledFirst && runEnded()) manager.tellOwnerOfCancel(id, generation);
+			if (settledFirst && runEnded()) manager.tellOwnerOfCancel(id);
 		});
 	}
 }
