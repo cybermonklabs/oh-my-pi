@@ -3616,7 +3616,7 @@ export class SessionTools {
 					notice = systemPromptChangeNotice(
 						head,
 						rendered.built.systemPrompt,
-						context,
+						this.#promptChangeContext(),
 						mask,
 						skillsOf(listed),
 						listed.built.systemPrompt,

@@ -1,8 +1,10 @@
 import { expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { textOf } from "../../helpers/anthropic-gateway";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import * as loggerModule from "@oh-my-pi/pi-utils/logger";
+import { heldOpen, textOf, withoutCacheControl } from "../../helpers/anthropic-gateway";
 import { memoryBlock, namedBuiltinTools } from "../../helpers/prompt-tool-names";
 import {
 	APPEND_ONLY_TARGETS,
@@ -13,6 +15,7 @@ import {
 	inventory,
 	leadingDeveloperTexts,
 	logical,
+	lookupTool,
 	ROW_TIMEOUT_MS,
 	type RecordedRequest,
 	TARGETS,
@@ -223,4 +226,141 @@ for (const target of WARM_TARGETS) {
 			);
 		}
 	}
+}
+
+for (const target of WARM_TARGETS) {
+	it(
+		`a notice a turn takes while the held prompt renders again is sent once / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-notice-interleave-");
+			await writeModels(dir, target);
+			const modelStepAt = Promise.withResolvers<void>();
+			const releaseModelStep = Promise.withResolvers<void>();
+			const stepHasSent = Promise.withResolvers<void>();
+			const releaseNextStep = Promise.withResolvers<void>();
+			const renderingAgain = Promise.withResolvers<void>();
+			const releaseSecondRender = Promise.withResolvers<void>();
+			const stepTookNotice = Promise.withResolvers<void>();
+			const settings = Settings.isolated({
+				...defaultSettings,
+				"memory.backend": "mnemopi",
+				"mnemopi.autoRecall": false,
+				"mnemopi.autoRetain": false,
+				"mnemopi.scoping": "global",
+				"mnemopi.dbPath": dir.join("mnemopi.db"),
+				"mnemopi.noEmbeddings": true,
+				"mnemopi.llmMode": "none",
+				"mnemopi.recallRelevance": "off",
+				"autolearn.enabled": false,
+			});
+			const capture = captureRequests((_request, index, messages) => {
+				if (index !== 2 && index !== 3) return undefined;
+				const reply = call(index, messages, "lookup_record", { i: "Look up a record", key: "A" });
+				if (index === 2) {
+					modelStepAt.resolve();
+					return heldOpen(reply, releaseModelStep.promise);
+				}
+				stepHasSent.resolve();
+				return heldOpen(reply, releaseNextStep.promise);
+			});
+			const counts = () =>
+				capture.requests.map(
+					request =>
+						textOf(request.logical.messages ?? request.logical.input).match(PROMPT_CHANGE_NOTICE)?.length ?? 0,
+				);
+			let renderCount = 0;
+			try {
+				await withSession(
+					dir,
+					target,
+					{ settings, toolNames: ["read", ...MEMORY_TOOLS] },
+					async ({ session }) => {
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("Warm the prefix.");
+						const pendingTurn = session.prompt("Use the lookup tool twice.");
+						let pendingRender: Promise<void> | undefined;
+						try {
+							await withTimeout(modelStepAt.promise, 5_000, "Second request did not start");
+							await session.setActiveToolsByName(
+								session.getEnabledToolNames().filter(name => name !== "retain"),
+							);
+							await session.proposeHeadRefresh();
+							expect(session.headChangeHeld).toBe(true);
+							const takeStepNotices = SessionTools.prototype.takeStepNotices;
+							vi.spyOn(SessionTools.prototype, "takeStepNotices").mockImplementation(function (
+								this: SessionTools,
+							) {
+								const notices = takeStepNotices.call(this);
+								if (notices.some(notice => notice.customType === "system-prompt-change"))
+									stepTookNotice.resolve();
+								return notices;
+							});
+							const time = loggerModule.time as (
+								op: string,
+								fn: (...args: unknown[]) => unknown,
+								...args: unknown[]
+							) => unknown;
+							vi.spyOn(loggerModule, "time").mockImplementation(((
+								op: string,
+								fn: (...args: unknown[]) => unknown,
+								...args: unknown[]
+							) => {
+								if (
+									op === "resolveActiveRepoContext" &&
+									new Error().stack?.includes("renderPromptChangeNotice")
+								) {
+									renderCount++;
+									if (renderCount === 2) {
+										renderingAgain.resolve();
+										return releaseSecondRender.promise.then(() => time(op, fn, ...args));
+									}
+								}
+								return time(op, fn, ...args);
+							}) as typeof loggerModule.time);
+							pendingRender = session.proposeHeadRefresh();
+							await withTimeout(
+								Promise.race([renderingAgain.promise, pendingRender]),
+								5_000,
+								"Refresh did not reach the second render or complete",
+							);
+							releaseModelStep.resolve();
+							await withTimeout(
+								stepTookNotice.promise,
+								5_000,
+								"The work boundary did not take the first notice",
+							);
+							releaseSecondRender.resolve();
+							await pendingRender;
+							await withTimeout(stepHasSent.promise, 5_000, "The first lookup did not lead to a model step");
+							expect(counts()).toEqual([0, 0, 1]);
+						} finally {
+							releaseModelStep.resolve();
+							releaseSecondRender.resolve();
+							try {
+								await pendingRender;
+							} finally {
+								releaseNextStep.resolve();
+								await pendingTurn;
+							}
+						}
+						await session.prompt("One unchanged turn.");
+					},
+					() => undefined,
+				);
+				const prefix = capture.requests.map(({ logical: request }) =>
+					withoutCacheControl(
+						request.messages ? request.system : [request.instructions, ...leadingDeveloperTexts(request)],
+					),
+				);
+				expect(renderCount, "the held prompt was not rendered a second time").toBeGreaterThanOrEqual(2);
+				expect(capture.errors).toEqual([]);
+				expect(prefix.every(value => value === prefix[0])).toBe(true);
+				expect(counts()).toEqual([0, 0, 1, 1, 1]);
+			} finally {
+				vi.restoreAllMocks();
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
 }
