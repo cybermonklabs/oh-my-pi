@@ -9,6 +9,7 @@
 ### Fixed
 
 - One update that reaches more than 100,000 parts of a long transcript no longer ends with "reactive flush did not settle"; only updates that keep waking each other do.
+- In tmux with `extended-keys` on, and in other terminals once they have sent an Alt shortcut in modifyOtherKeys form, Escape and the key typed right after it during a pause no longer become an Alt shortcut: the Escape stops the turn and the key lands in the editor.
 
 ## [19.9.0] - 2026-12-29
 

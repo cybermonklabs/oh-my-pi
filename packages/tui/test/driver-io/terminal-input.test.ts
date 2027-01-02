@@ -376,6 +376,159 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 	});
 });
 
+describe("ProcessTerminalInput Escape before a letter where Alt chords arrive encoded", () => {
+	/** XTQMODKEYS: never sent (st reads it as SGR 4). */
+	const XTQMODKEYS = "\x1b[?4m";
+	const PANE = { TMUX: "/tmp/t,1,0", TMUX_PANE: "%3" };
+	/** A tmux that reports `mode` for the pane's key mode, and records when it was asked. */
+	function tmuxReporting(mode: string, tty = "/dev/pts/7") {
+		const asked: string[][] = [];
+		const tmuxAsync: ProcessInputOptions["tmuxAsync"] = async args => {
+			asked.push([...args]);
+			return args.at(-1) === "#{pane_key_mode}\t#{pane_tty}" ? `${mode}\t${tty}\n` : null;
+		};
+		return { asked, options: { env: PANE, tmuxAsync, ownTty: (path: string) => path === "/dev/pts/7" } };
+	}
+	/** Let the pane key mode lookup resolve. */
+	const settleLookups = async () => {
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+	};
+
+	it.each([..."rasi"])(
+		"reads ESC and %s in one read as Escape and then the letter once tmux reports the pane's key mode Ext 2",
+		async letter => {
+			const tmux = tmuxReporting("Ext 2");
+			const h = begin(tmux.options);
+			h.settle();
+			h.feed(`\x1b${letter}`);
+			h.feed(DA1);
+			await settleLookups();
+			h.feed(`\x1b${letter}`);
+			expect(h.ids()).toEqual([`alt+${letter}`, "escape", letter]);
+		},
+	);
+
+	it("asks tmux for the pane's key mode only after its DA1 answer shows the request was read", async () => {
+		const tmux = tmuxReporting("Ext 2");
+		const h = begin(tmux.options);
+		h.settle();
+		await settleLookups();
+		expect(tmux.asked).toEqual([]);
+		h.feed(DA1);
+		await settleLookups();
+		expect(tmux.asked).toEqual([["display-message", "-p", "-t", "%3", "#{pane_key_mode}\t#{pane_tty}"]]);
+		expect(h.out()).not.toContain(XTQMODKEYS);
+	});
+
+	it.each([
+		["the pane's key mode is VT10x (extended-keys off)", tmuxReporting("VT10x").options],
+		["the pane is not this terminal (a pty nested in it)", tmuxReporting("Ext 2", "/dev/pts/9").options],
+		["tmux does not answer", { env: PANE, tmuxAsync: async () => null, ownTty: () => true }],
+	])("keeps ESC and a letter an Alt chord in tmux when %s", async (_name, options) => {
+		const h = begin(options);
+		h.settle();
+		h.feed(DA1);
+		await settleLookups();
+		h.feed("\x1br");
+		expect(h.ids()).toEqual(["alt+r"]);
+	});
+
+	it.each([
+		["modifyOtherKeys", "\x1b[27;3;97~"],
+		["CSI u", "\x1b[97;3u"],
+	])("takes an Alt chord received in the %s form as the proof", (_name, chord) => {
+		const h = begin();
+		h.feed(DA1, chord, "\x1br");
+		expect(h.ids()).toEqual(["alt+a", "escape", "r"]);
+	});
+
+	it.each([
+		["before any chord arrives encoded (xterm included: no terminal is queried)", "\x1bP>|XTerm(388)\x1b\\"],
+		["when a Ctrl chord arrives encoded", "\x1b[27;5;116~"],
+		// Some encoders send only ambiguous chords as CSI and plain Alt as ESC and the character.
+		["when a Ctrl+Alt chord arrives encoded", "\x1b[27;7;97~"],
+		["when an Alt+Shift chord arrives encoded", "\x1b[27;4;65~"],
+	])("keeps ESC and a letter an Alt chord outside tmux %s", (_name, read) => {
+		const h = begin();
+		h.feed(DA1, read, "\x1br");
+		expect(h.ids().at(-1)).toBe("alt+r");
+		expect(h.out()).not.toContain(XTQMODKEYS);
+		expect(h.input.switchScreen(true).after).toBe("\x1b[>4;2m");
+	});
+
+	it("takes no chord as proof while win32-input-mode is on (WSL)", () => {
+		const h = begin({
+			env: { WSL_DISTRO_NAME: "Ubuntu" },
+			platform: "linux",
+			conpty: true,
+			nativeWindowsConsole: false,
+		});
+		h.feed(DA1, "\x1b[97;3u", "\x1br");
+		expect(h.out()).toContain("\x1b[?9001h");
+		expect(h.ids().at(-1)).toBe("alt+r");
+	});
+
+	it.each([
+		["an OSC 11 reply", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"],
+		["a DCS XTVERSION reply", "\x1bP>|kitty(0.39.1)\x1b\\"],
+		["an APC kitty graphics reply", "\x1b_Gi=31;OK\x1b\\"],
+	])("reads %s cut at every position, its timers run between the parts, as without the proof", (_name, reply) => {
+		for (let cut = 1; cut < reply.length; cut++) {
+			// Alt+a proves the encoding; Ctrl+a, one event as well, does not.
+			const run = (chord: string) => {
+				const h = begin();
+				h.feed(DA1, chord, reply.slice(0, cut));
+				h.clock.advance(150);
+				h.feed(reply.slice(cut));
+				h.clock.advance(150);
+				h.feed("\x1br");
+				return h.ids().slice(1);
+			};
+			const proved = run("\x1b[27;3;97~");
+			const plain = run("\x1b[27;5;97~");
+			// The last read shows the proof held: Escape and r, where the plain run has alt+r.
+			expect([cut, proved.slice(0, -2), proved.slice(-2)]).toEqual([cut, plain.slice(0, -1), ["escape", "r"]]);
+			expect(plain.at(-1)).toBe("alt+r");
+		}
+	});
+
+	it("keeps the proof across an alternate-screen entry", () => {
+		const h = begin();
+		h.feed(DA1, "\x1b[27;3;97~");
+		expect(h.input.switchScreen(true).after).toBe("\x1b[>4;2m");
+		h.feed("\x1br");
+		expect(h.ids()).toEqual(["alt+a", "escape", "r"]);
+	});
+
+	it("drops the proof on stop and waits for a new one after the next start", async () => {
+		const h = begin();
+		h.feed(DA1, "\x1b[27;3;97~", "\x1br");
+		h.input.stop();
+		void h.input.start();
+		h.feed(DA1, "\x1br");
+		expect(h.ids()).toEqual(["alt+a", "escape", "r", "alt+r"]);
+		h.feed("\x1b[27;3;98~", "\x1br");
+		expect(h.ids()).toEqual(["alt+a", "escape", "r", "alt+r", "alt+b", "escape", "r"]);
+	});
+
+	it("drops the proof when a late kitty reply replaces modifyOtherKeys, and takes no chord as proof after it", () => {
+		const h = begin();
+		h.feed(DA1, "\x1b[27;3;97~", "\x1b[?0u", "\x1br", "\x1b[27;3;98~", "\x1bs");
+		expect(h.ids()).toEqual(["alt+a", "alt+r", "alt+b", "alt+s"]);
+	});
+
+	it("ignores a tmux answer to a request that was withdrawn before it arrived", async () => {
+		const answer = Promise.withResolvers<string | null>();
+		const h = begin({ env: PANE, tmuxAsync: () => answer.promise, ownTty: () => true });
+		h.settle();
+		h.feed(DA1, "\x1b[?0u");
+		answer.resolve("Ext 2\t/dev/pts/7\n");
+		await settleLookups();
+		h.feed("\x1br");
+		expect(h.ids()).toEqual(["alt+r"]);
+	});
+});
+
 describe("ProcessTerminalInput probe replies", () => {
 	probeCases([
 		[

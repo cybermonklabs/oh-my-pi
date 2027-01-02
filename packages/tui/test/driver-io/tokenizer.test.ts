@@ -281,6 +281,83 @@ describe("InputTokenizer stalled reply strings", () => {
 	]);
 });
 
+describe("InputTokenizer Escape before text where Alt chords arrive encoded", () => {
+	// modifyOtherKeys level 2, confirmed: Alt+r arrives as `CSI 27;3;114~`, so ESC r is Escape and then r.
+	const encoded: Step = tokenizer => {
+		tokenizer.altKeysEncoded = true;
+	};
+	cases([
+		...[..."rasi"].map((letter): Case => [
+			`reads ESC and ${letter} in one read as Escape and then ${letter}`,
+			[encoded, `\x1b${letter}`, ["\x1b", letter]],
+		]),
+		["keeps ESC and a letter an Alt chord without the confirmation", ["\x1br", ["\x1br"]]],
+		[
+			"keeps an encoded Alt chord one key",
+			[encoded, "\x1b[27;3;114~", "\x1b[114;3u", ["\x1b[27;3;114~", "\x1b[114;3u"]],
+		],
+		[
+			"reads a stalled read of text, Escape, a letter and an encoded Alt chord in order",
+			[
+				tokenizer => {
+					tokenizer.altKeysEncoded = true;
+					tokenizer.isStalled = () => true;
+				},
+				"x\x1br\x1b[27;3;105~",
+				["x", "\x1b", "r", "\x1b[27;3;105~"],
+			],
+		],
+		["types the rest of the read after the Escape", [encoded, "\x1bretry", ["\x1b", ..."retry"]]],
+		[
+			"splits Escape from a UTF-8 character and from a surrogate pair",
+			[encoded, "\x1bä", "\x1b🙂", ["\x1b", "ä", "\x1b", "🙂"]],
+		],
+		[
+			"joins an ESC read alone with the next read's letter as Escape and the letter",
+			[encoded, "\x1b", 5, "r", ["\x1b", "r"]],
+		],
+		[
+			"reads a typed string introducer as Escape and the character",
+			[encoded, "\x1bPlease", 20, ["\x1b", ..."Please"]],
+		],
+		[
+			"keeps a typed string introducer an Alt chord without the confirmation",
+			["\x1bPlease", 20, ["\x1bP", ..."lease"]],
+		],
+		["keeps ESC ESC two Escapes", [encoded, "\x1b\x1b", 20, "\x1b\x1br", ["\x1b", "\x1b", "\x1b", "\x1b", "r"]]],
+		[
+			"keeps CSI, SS3 and meta-CSI keys",
+			[encoded, "\x1b[A", "\x1bOA", "\x1b\x1b[A", ["\x1b[A", "\x1bOA", "\x1b\x1b[A"]],
+		],
+		["keeps ESC and a control byte an Alt chord", [encoded, "\x1b\r", "\x1b\x7f", ["\x1b\r", "\x1b\x7f"]]],
+		["keeps ESC and a letter inside a paste as pasted", [encoded, "\x1b[200~a\x1brb\x1b[201~", ["<paste:a\x1brb>"]]],
+		["keeps ESC \\ (a string terminator) one token", [encoded, "\x1b\\", ["\x1b\\"]]],
+	]);
+
+	it.each([
+		["an OSC 11 reply", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"],
+		["a DCS XTVERSION reply", "\x1bP>|kitty(0.39.1)\x1b\\"],
+		["an APC kitty graphics reply", "\x1b_Gi=31;OK\x1b\\"],
+	])(
+		"reads %s cut at every position, its timers run between the parts, as without the confirmation",
+		(_name, reply) => {
+			for (let cut = 1; cut < reply.length; cut++) {
+				const plain = setup();
+				plain.run(reply.slice(0, cut), 150, reply.slice(cut), 150, "\x1br");
+				const confirmed = setup();
+				confirmed.run(encoded, reply.slice(0, cut), 150, reply.slice(cut), 150, "\x1br");
+				// The last read shows the confirmation held: Escape and r, where the plain run has alt+r.
+				expect([cut, confirmed.log.slice(0, -2), confirmed.log.slice(-2)]).toEqual([
+					cut,
+					plain.log.slice(0, -1),
+					["\x1b", "r"],
+				]);
+				expect(plain.log.at(-1)).toBe("\x1br");
+			}
+		},
+	);
+});
+
 describe("InputTokenizer bounds", () => {
 	it("cuts a malformed CSI run so one read stays bounded", () => {
 		const { log, tokenizer } = setup({ maxCsiBytes: 4096 });

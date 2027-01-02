@@ -10,6 +10,7 @@
  * are swallowed all the same.
  */
 import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import {
 	enableConsoleVtInput,
@@ -51,14 +52,19 @@ import {
 import {
 	setTmuxPaneApcTitles,
 	spawnTmux,
+	spawnTmuxAsync,
+	type TmuxAsyncRunner,
 	type TmuxRunner,
 	tmuxClientRendersSixel,
+	tmuxPaneKeyMode,
 	tmuxSessionSpeaksTsp,
 	wrapPassthrough,
 } from "../mux/tmux";
 
 /** The stdin surface the input half needs (process.stdin satisfies it). */
 export interface TtyInput {
+	/** The file descriptor of the terminal (process.stdin: 0). */
+	readonly fd?: number;
 	readonly isTTY?: boolean;
 	readonly isRaw?: boolean;
 	setRawMode?(mode: boolean): unknown;
@@ -112,6 +118,10 @@ export interface ProcessInputOptions {
 	readonly isLoopStalled?: () => boolean;
 	/** Runs tmux for the client identity and passthrough lookups. */
 	readonly tmux?: TmuxRunner;
+	/** Runs tmux without blocking, for the pane key mode lookup. Default: `tmux` when given, else the real tmux. */
+	readonly tmuxAsync?: TmuxAsyncRunner;
+	/** Whether a tty path (tmux's `#{pane_tty}`) is the terminal stdin reads. Default: the same device as `stdin.fd`. */
+	readonly ownTty?: (path: string) => boolean;
 	/** The Windows console input mode switch (native console only). Default: `@oh-my-pi/pi-natives`. */
 	readonly consoleMode?: ConsoleMode;
 	/** Reads Windows Terminal's displayed cell aspect from its settings (genuine local WT only). */
@@ -259,6 +269,31 @@ const HERDR_INBAND_SETTLE_MS = 500;
  */
 const WT_CELL_REREAD_MS = 250;
 
+/** modifyOtherKeys (`CSI 27 ; mods ; code ~`) or its CSI u form (`CSI code ; mods u`). */
+const ENCODED_KEY = /^\x1b\[(?:27;(\d+);(\d+)~|(\d+);(\d+)u)$/;
+
+/**
+ * Whether `raw` is a printable key with Alt alone as its modifier, sent as a CSI sequence. Ctrl+Alt or
+ * Alt+Shift in CSI form proves nothing: some encoders send only those as CSI, and plain Alt as ESC and the key.
+ */
+function isEncodedAltText(raw: string): boolean {
+	const match = ENCODED_KEY.exec(raw);
+	if (!match) return false;
+	const mods = Number(match[1] ?? match[4]);
+	const code = Number(match[2] ?? match[3]);
+	return mods === 3 && code >= 0x20 && code !== 0x7f && (code < 0x80 || code >= 0xa0);
+}
+
+/** Whether `path` is the terminal device open on `fd`. */
+function sameDevice(fd: number | undefined, path: string): boolean {
+	if (fd === undefined) return false;
+	try {
+		return fs.fstatSync(fd).rdev === fs.statSync(path).rdev;
+	} catch {
+		return false;
+	}
+}
+
 interface Sentinel {
 	settled: boolean;
 	settle(): void;
@@ -281,6 +316,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #decoder: InputDecoder;
 	readonly #multiplexer: MultiplexerId | null;
 	readonly #tmux: TmuxRunner;
+	readonly #tmuxAsync: TmuxAsyncRunner;
+	readonly #ownTty: (path: string) => boolean;
 	readonly #consoleMode: ConsoleMode;
 	/** OSC 11 answers describe the terminal (Zellij on macOS breaks the passthrough). */
 	readonly #backgroundTrusted: boolean;
@@ -317,6 +354,11 @@ export class ProcessTerminalInput implements TerminalInput {
 	// Keyboard negotiation.
 	#kittyFlags: number | null = null;
 	#modifyOtherKeys = false;
+	/**
+	 * Counts modifyOtherKeys requests and drops: a confirmation that Alt chords arrive encoded
+	 * (see {@link InputDecoder.altKeysEncoded}) counts only for the request it answers.
+	 */
+	#altKeysRequest = 0;
 	#win32Input = false;
 	// Modes enabled after DECRQM confirmed them, restored on stop.
 	#inBandResize = false;
@@ -418,6 +460,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#nativeConsole = options.nativeWindowsConsole ?? (this.#platform === "win32" && !isSsh(env));
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
+		const tmux = options.tmux;
+		this.#tmuxAsync =
+			options.tmuxAsync ??
+			(tmux ? (args, env, timeoutMs) => Promise.resolve(tmux(args, env, timeoutMs)) : spawnTmuxAsync);
+		this.#ownTty = options.ownTty ?? (path => sameDevice(this.#stdin.fd, path));
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
@@ -625,6 +672,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#lastIdempotentRestore = idempotentRestore;
 		this.#lastPopRestore = popRestore;
 		this.#port.write(`${idempotentRestore}${popRestore}`);
+		// The restore turned modifyOtherKeys off: Alt chords may arrive as ESC and the character again.
+		this.#dropAltKeys();
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
@@ -1014,6 +1063,11 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
+		// The terminal sent an Alt chord as a CSI sequence: it sends every Alt chord that way. Key records
+		// (win32-input-mode) come from a different encoder and prove nothing about the main stream.
+		if (event.type === "key" && this.#modifyOtherKeys && !this.#win32Input && isEncodedAltText(event.key.raw)) {
+			this.#decoder.altKeysEncoded = true;
+		}
 		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
 		if (
 			this.#rearmPasteOnInput &&
@@ -1316,6 +1370,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#modifyOtherKeys) {
 			out += "\x1b[>4;0m";
 			this.#modifyOtherKeys = false;
+			this.#dropAltKeys();
 		}
 		if (this.#win32Input) {
 			out += "\x1b[?9001l";
@@ -1347,6 +1402,38 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#modifyOtherKeys = true;
 		}
 		if (out) this.#port.write(out);
+		if (this.#modifyOtherKeys) this.#confirmAltKeys();
+	}
+
+	/**
+	 * modifyOtherKeys level 2 was just requested. Only the terminal can confirm that it applies it to
+	 * Alt chords (tmux ignores the request while `extended-keys` is off); until it does, ESC and a
+	 * character stay an Alt chord. The proofs: tmux reporting this pane's key mode as `Ext 2`, or an
+	 * Alt chord received as a CSI sequence (see {@link #onInput}). Terminals are not queried: st, for
+	 * one, reads XTQMODKEYS (`CSI ? 4 m`) as SGR 4 and underlines.
+	 *
+	 * Limit: a reset from outside omp (`tmux send-keys -R`, or RIS or `CSI > 4 ; 0 m` written into the
+	 * pane by another process) is not seen. The proof then stays until omp's next stop or request, and
+	 * an Alt chord that arrives as ESC and a character reads as Escape and the character.
+	 */
+	#confirmAltKeys(): void {
+		const request = ++this.#altKeysRequest;
+		if (this.#multiplexer !== "tmux") return;
+		// The DA1 answer behind the request shows tmux has read it and set the pane's mode.
+		void this.#probe("", () => {
+			if (request !== this.#altKeysRequest || this.#decoder.altKeysEncoded) return;
+			void tmuxPaneKeyMode(this.#env, this.#tmuxAsync).then(pane => {
+				if (request !== this.#altKeysRequest || !this.#started || pane?.mode !== "Ext 2") return;
+				// A pty nested in the pane (a program that runs omp in its own terminal) inherits TMUX_PANE.
+				if (this.#ownTty(pane.tty)) this.#decoder.altKeysEncoded = true;
+			});
+		});
+	}
+
+	/** modifyOtherKeys is off, or was turned off: no confirmation counts until the next request's. */
+	#dropAltKeys(): void {
+		this.#altKeysRequest++;
+		this.#decoder.altKeysEncoded = false;
 	}
 
 	#decideSixel(): void {

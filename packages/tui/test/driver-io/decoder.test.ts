@@ -202,6 +202,15 @@ describe("InputDecoder: every family, byte by byte", () => {
 		expect(last?.type === "key" && last.key.id === "enter" && last.key.afterPaste).toBe(true);
 	});
 
+	it("decodes ESC and a letter as Escape and the letter once Alt chords are confirmed encoded", () => {
+		const { decoder, events } = setup();
+		const ids = () => events.map(event => (event.type === "key" ? event.key.id : event.type));
+		decoder.process("\x1br");
+		decoder.altKeysEncoded = true;
+		decoder.process("\x1br\x1b[27;3;114~\x1bä");
+		expect(ids()).toEqual(["alt+r", "escape", "r", "alt+r", "escape", "ä"]);
+	});
+
 	it("decodes SGR and X10 mouse reports", () => {
 		const { bytes, events } = setup();
 		bytes("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<32;11;5M\x1b[<35;12;6M\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<66;1;1M");
