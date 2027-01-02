@@ -3604,7 +3604,11 @@ fn pending_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		match arith_at(&vp.frames[top]) {
 			ArithAt::None => {},
 			ArithAt::Header => return false,
-			ArithAt::Test | ArithAt::Failed => return bash_arith_test_takes(k, vp, cx, p),
+			ArithAt::Test | ArithAt::Failed => {
+				if false {
+					return bash_arith_test_takes(k, vp, cx, p);
+				}
+			},
 		}
 	}
 	vp.pending_break = None;
