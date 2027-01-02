@@ -10338,9 +10338,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					// `exectry` returns the try-list's status (`endval`),
 					// whatever the always-list left.
 					let endval = f.loops.pop().map(|rec| rec.status);
-					if let Some(endval) = endval {
-						vp.status = endval;
-					}
+					let _ = endval;
 					truncate(vp, depth);
 					continue;
 				},
