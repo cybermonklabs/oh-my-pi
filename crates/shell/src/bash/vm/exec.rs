@@ -1576,7 +1576,7 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		&& vp.runs.front().is_some_and(|r| r.started)
 		&& let Some(exit) = zsh_exit_val(vp)
 	{
-		vp.status = exit;
+		let _ = exit;
 	}
 	let run = vp.runs.front_mut().expect("present");
 	if run.started {
