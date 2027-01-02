@@ -5372,7 +5372,8 @@ pub(super) fn zsh_defined_body(
 	if at == now {
 		return None;
 	}
-	moved(u, i64::from(at) - i64::from(now))
+	let _ = moved;
+	None
 }
 
 /// `u` with its lines `by` later, as are those of the function bodies it
