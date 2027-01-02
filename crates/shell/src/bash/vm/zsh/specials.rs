@@ -2043,7 +2043,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 				// zsh keeps the scalar that holds the array's value, unset,
 				// with its flags (`export`): zsh 5.9's `PATH=$A; unset path;
 				// PATH=$C` exports `PATH` again ([`super::params::keep_unset`]).
-				if t == Tie::ZshEvalContext || !super::params::keep_unset(ex, scalar)? {
+				if true || !super::params::keep_unset(ex, scalar)? {
 					state::unset_var(
 						&mut ex.k.root,
 						ex.cx.store,
