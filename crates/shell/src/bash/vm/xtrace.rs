@@ -43,8 +43,7 @@ pub fn on(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	if matches!(
 		vp.frames.last().map(|f| &f.kind),
 		Some(FrameKind::Script { what: ScriptKind::Hook, .. })
-	) && !super::zsh::zglob::runs_qualifier_code(vp, vp.frames.len() - 1)
-	{
+	) {
 		return false;
 	}
 	state::option(&mut k.root, cx.store, vp, OptId::Xtrace).unwrap_or(false)
