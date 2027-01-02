@@ -5474,6 +5474,7 @@ fn plain_arith(
 				.get(op.node as usize)
 				.is_some_and(|n| n.kind == NodeKind::ArithFor)
 			{
+				vp.status = i32::from(v == 0);
 				return Some(arith_for_value(k, cx, vp, unit, op, v != 0));
 			}
 			vp.status = i32::from(v == 0);
