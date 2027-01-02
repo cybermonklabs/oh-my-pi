@@ -536,6 +536,7 @@ pub fn logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
 		&& ctx.k.interactivity(ctx.cx.store, ctx.vp).1
+		&& false
 	{
 		let word: &[u8] = if ctx.option(OptId::LoginShell)? {
 			b"logout\n"
