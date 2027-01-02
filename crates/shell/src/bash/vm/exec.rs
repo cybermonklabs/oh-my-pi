@@ -9991,7 +9991,7 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, jump: 
 	if exiting {
 		z.exiting = Some(status);
 	}
-	if !resumes && (jump == Jump::Exit || exiting) {
+	if !resumes && exiting {
 		vp.status = 0;
 	}
 	zsh_exit_leave(k, vp, cx, status);
