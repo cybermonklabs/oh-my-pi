@@ -282,6 +282,13 @@ interface DialectQueries {
 	createPartsTable: string;
 	/** Columns added to session tables created before they existed, each run only when the column is missing. */
 	addColumns: ReadonlyArray<{ column: string; ddl: string }>;
+	/**
+	 * The session table's host scope column for project moves, `move_scope`: made with every new table, and added to
+	 * an older table at start-up only on SQLite with `createTable` on. Never in {@link addColumns}, which every
+	 * engine runs: a server engine gets it from the operator's DDL, since an older PostgreSQL client refuses a table
+	 * with a column it does not declare.
+	 */
+	moveScope: { column: "move_scope"; ddl: string };
 	/** Measure rows written before `byte_len` existed: run only by the start that adds the column. */
 	backfillByteLen: string;
 	/** Column names of the table named `@table`; none when it does not exist. */
@@ -3181,6 +3188,12 @@ const PG_DECLARED_COLUMNS = {
 	},
 } satisfies Record<string, Record<string, PgDeclaredType>>;
 
+/**
+ * Session table columns the store accepts without needing them: `move_scope`, which a table made by this build has
+ * and an operator adds to an older one ({@link DialectQueries.moveScope}).
+ */
+const PG_OPTIONAL_SESSION_COLUMNS: Record<string, PgDeclaredType> = { move_scope: "text" };
+
 /** {@link PG_TABLE_COLUMNS} row. */
 interface TableColumnRow {
 	name: string;
@@ -3571,7 +3584,8 @@ function buildQueries(
 				`title TEXT NULL, ` +
 				`title_source VARCHAR(16) NULL, ` +
 				`title_updated_at VARCHAR(64) NULL, ` +
-				`byte_len BIGINT NULL` +
+				`byte_len BIGINT NULL, ` +
+				`move_scope VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL` +
 				mysqlTable
 			: `CREATE TABLE IF NOT EXISTS ${table} (` +
 				`path TEXT PRIMARY KEY, ` +
@@ -3580,7 +3594,8 @@ function buildQueries(
 				`title TEXT, ` +
 				`title_source TEXT, ` +
 				`title_updated_at TEXT, ` +
-				`byte_len ${integer}` +
+				`byte_len ${integer}, ` +
+				`move_scope TEXT` +
 				`)`,
 		createPartsTable: mysql
 			? `CREATE TABLE IF NOT EXISTS ${parts} (` +
@@ -3616,6 +3631,10 @@ function buildQueries(
 					]
 				: []),
 		],
+		moveScope: {
+			column: "move_scope",
+			ddl: `ALTER TABLE ${table} ADD COLUMN move_scope ${mysql ? "VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL" : "TEXT"}`,
+		},
 		backfillByteLen: `UPDATE ${table} SET byte_len = ${contentByteLength} WHERE byte_len IS NULL`,
 		columns: sql(
 			{
@@ -4863,6 +4882,24 @@ function isDuplicateColumnError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 	return message.includes("duplicate column") || message.includes("already exists");
 }
+/**
+ * A SQLite statement that could not run because another connection holds the database (`SQLITE_BUSY`, once the busy
+ * timeout ran out), holds a table (`SQLITE_LOCKED`), or because this connection may not write (`SQLITE_READONLY`),
+ * each with its extended codes.
+ */
+function isSqliteLockedOrReadOnly(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const code = "code" in error ? error.code : undefined;
+	if (typeof code === "string") {
+		return code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED") || code.startsWith("SQLITE_READONLY");
+	}
+	const message = error.message.toLowerCase();
+	return (
+		message.includes("database is locked") ||
+		message.includes("database table is locked") ||
+		message.includes("readonly database")
+	);
+}
 /** SQLite's refusal of a ROLLBACK after an error that already rolled the transaction back. */
 function isNoActiveTransactionError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -5339,6 +5376,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	get table(): string {
 		return this.#backend.table;
+	}
+
+	/** Whether the session table has the host scope column `move_scope`, as the store's start-up read it. */
+	get moveScopeColumn(): boolean {
+		return this.#backend.moveScopeColumn;
 	}
 
 	/** {@link SessionStorage.blobTier}: the blob table, `<table>_blobs`. */
@@ -5971,6 +6013,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#scopeReads: "range" | "scan" = "range";
 	/**
+	 * Whether the session table has the host scope column `move_scope` ({@link DialectQueries.moveScope}), read once at
+	 * start-up: on a new table, on one an operator migrated, or on SQLite where start-up added it. A store on a table
+	 * without it names no `move_scope` in any statement and cannot take part in a SQL project move.
+	 */
+	#moveScopeColumn = false;
+	/**
 	 * MySQL's or MariaDB's `max_allowed_packet` as the server gives a new connection, once read (see
 	 * {@link #maxPacket}); read again before a write it refuses is refused, and after a write is refused for its
 	 * size or meets a closed connection.
@@ -6073,6 +6121,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return this.#scopeReads;
 	}
 
+	/** Whether the session table has the host scope column `move_scope`, as start-up read it. */
+	get moveScopeColumn(): boolean {
+		return this.#moveScopeColumn;
+	}
+
 	init(): Promise<void> {
 		return this.#exclusive(async () => {
 			if (this.#adapter === "sqlite") {
@@ -6140,7 +6193,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				);
 			}
 			if (!this.#createTable) {
-				await this.#assertSchema();
+				this.#moveScopeColumn = (await this.#assertSchema()).has(this.#q.moveScope.column);
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#checkLockSyntax();
@@ -6179,6 +6232,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (!isDuplicateColumnError(err)) throw err;
 				}
 			}
+			this.#moveScopeColumn = await this.#addMoveScope(columns);
 			// Only the start that found `byte_len` missing measures the rows written
 			// before it: every build since writes it, and a row given none since
 			// is refused when a read takes its length (see #unmeasured), so no
@@ -6188,6 +6242,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#checkTables();
 			await this.#checkLockSyntax();
 		});
+	}
+
+	/**
+	 * Whether the session table has `move_scope` once start-up looked (`columns`, as read after the tables were made).
+	 * Only SQLite adds it to an older table, and only here (`createTable` on): a server engine gets it from the
+	 * operator's DDL. A SQLite database another connection holds past the busy timeout, or this connection may not
+	 * write, leaves the column absent, with one warning naming the DDL, and the store starts without it; a column
+	 * another start added meanwhile counts as present; any other error fails the start, as the other columns' do.
+	 */
+	async #addMoveScope(columns: ReadonlySet<string>): Promise<boolean> {
+		const { column, ddl } = this.#q.moveScope;
+		if (columns.has(column)) return true;
+		if (this.#adapter !== "sqlite") return false;
+		try {
+			await this.#setup(ddl);
+			return true;
+		} catch (err) {
+			if (isDuplicateColumnError(err)) return true;
+			if (!isSqliteLockedOrReadOnly(err)) throw err;
+			logger.warn(
+				"SqlSessionStorage: could not add the move_scope column, so this store takes no part in a project move of SQL sessions until it is added",
+				{ table: this.#table, ddl, error: toError(err).message },
+			);
+			return false;
+		}
 	}
 
 	/**
@@ -8792,8 +8871,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await run(transaction, this.#q.deleteParts, { path });
 	}
 
-	/** Refuse to start against a schema an external migration has not brought up to date. */
-	async #assertSchema(): Promise<void> {
+	/**
+	 * Refuse to start against a schema an external migration has not brought up to date. Returns the session table's
+	 * columns, as the check read them.
+	 */
+	async #assertSchema(): Promise<Set<string>> {
 		const partsTable = `${this.#table}_parts`;
 		const blobsTable = `${this.#table}_blobs`;
 		const refsTable = `${this.#table}_refs`;
@@ -8817,7 +8899,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
 			missing.push(`table ${this.#leaseTable}`);
 		}
-		if (missing.length === 0) return;
+		if (missing.length === 0) return sessionColumns;
 		throw new Error(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
 				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`,
@@ -8940,8 +9022,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						found.push(`column ${column} of type ${row.type}, not ${type}`);
 					}
 				}
+				// A column the store may find but does not need: checked for its type where it is, not asked for.
+				const optional: Record<string, PgDeclaredType> =
+					declared === PG_DECLARED_COLUMNS.session ? PG_OPTIONAL_SESSION_COLUMNS : {};
+				for (const [column, type] of Object.entries(optional)) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (row && (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1)) {
+						found.push(`column ${column} of type ${row.type}, not ${type}`);
+					}
+				}
 				for (const row of columns) {
-					if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
+					if (!(row.name in declared) && !(row.name in optional)) {
+						found.push(`column ${row.name}, which the store does not declare`);
+					}
 					if (row.has_default) found.push(`a default on column ${row.name}`);
 					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
 					if (row.identity !== "") found.push(`identity column ${row.name}`);
