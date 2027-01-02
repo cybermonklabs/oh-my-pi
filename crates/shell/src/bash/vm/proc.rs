@@ -1971,7 +1971,7 @@ impl Vproc {
 	/// signal came while it ran runs at once.
 	pub fn trap_batch_holds(&self) -> bool {
 		self.mode.dialect() == crate::bash::ids::Dialect::Bash
-			&& !self.trap_catch
+			&& self.trap_catch
 			&& self.frames.iter().any(|frame| {
 				matches!(frame.kind, FrameKind::Script {
 					what: ScriptKind::Trap { key: crate::bash::store::TrapKey::Signal(_), .. },
