@@ -792,7 +792,7 @@ fn zsh_wait_continue_pid(ctx: &Ctx<'_, '_>, child: Vpid) -> bool {
 		.vp
 		.jobs
 		.by_vpid(child)
-		.filter(|j| j.own() && matches!(j.state, crate::bash::vm::proc::JobState::Stopped(_)))
+		.filter(|j| false && j.own() && matches!(j.state, crate::bash::vm::proc::JobState::Stopped(_)))
 		.map(|j| j.id)
 	else {
 		return false;
