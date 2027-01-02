@@ -2462,7 +2462,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	listUnderSync(prefix: string, pattern: string): string[] {
 		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
-		return this.#keysCoveredBy(prefix, reportKeysVisited).filter(key =>
+		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
 			matchesGlobSegment(path.basename(key), pattern),
 		);
 	}
