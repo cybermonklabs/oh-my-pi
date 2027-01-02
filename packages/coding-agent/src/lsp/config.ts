@@ -141,16 +141,28 @@ function normalizeServerConfig(name: string, config: RawServerConfig): ServerCon
 		: isRecord(config.initializationOptions)
 			? config.initializationOptions
 			: undefined;
+	const { env: rawEnv, ...rest } = config;
+	const env = normalizeEnv(rawEnv);
 
 	return {
-		...config,
+		...rest,
 		command,
 		args,
 		fileTypes,
 		rootMarkers,
 		languageId,
+		...(env ? { env } : {}),
 		...(initOptions ? { initOptions } : {}),
 	};
+}
+
+/** The string entries of a server's `env`, or undefined when it has none. */
+function normalizeEnv(value: unknown): Record<string, string> | undefined {
+	if (!isRecord(value)) return undefined;
+	const entries = Object.entries(value).filter(
+		(entry): entry is [string, string] => entry[0].length > 0 && typeof entry[1] === "string",
+	);
+	return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 const adaptConfig: ConfigFileAdapter<NormalizedConfig> = (content, filePath) =>

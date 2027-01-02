@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -667,6 +667,26 @@ describe("lsp regressions", () => {
 			{ textDocument: { uri: fileToUri(filePath), languageId: "gdscript" } },
 			{ textDocument: { uri: fileToUri(unsavedPath), languageId: "gdscript" } },
 		]);
+	});
+
+	it("starts a server with the env its lsp config sets, dropping values that are not strings", async () => {
+		const server = {
+			command: process.execPath,
+			fileTypes: [".gd"],
+			rootMarkers: [".omp"],
+			env: { GOMEMLIMIT: "3GiB", GOGC: 50 },
+		};
+		await Bun.write(path.join(cwd, ".omp", "lsp.json"), JSON.stringify({ servers: { "fake-gd": server } }));
+		fakeServer();
+		const spawn = piUtils.ptree.spawn as Mock<typeof piUtils.ptree.spawn>;
+		const config = getServersForFile(loadConfig(cwd), path.join(cwd, "foo.gd"))[0]?.[1];
+		if (!config) throw new Error("Custom server was not loaded");
+
+		await lspClient.getOrCreateClient(config, cwd, 1_000);
+
+		const env = spawn.mock.calls[0]?.[1]?.env;
+		expect(env).toMatchObject({ GOMEMLIMIT: "3GiB", PATH: Bun.env.PATH });
+		expect(env).not.toHaveProperty("GOGC");
 	});
 
 	it("sends the GLSL language id to LSP without treating .fs as a shader", async () => {
@@ -3915,6 +3935,58 @@ const wait = setInterval(() => {
 			]);
 			expect((await server.waitFor("workspace/didChangeWatchedFiles")).params).toEqual({
 				changes: [{ uri: fileToUri(siblingFile), type: FileChangeType.Changed }],
+			});
+		});
+
+		describe("once the other checkout's documents are idle", () => {
+			let shift: number;
+			beforeEach(() => {
+				shift = 0;
+				const realNow = Date.now.bind(Date);
+				vi.spyOn(Date, "now").mockImplementation(() => realNow() + shift);
+			});
+
+			const folderRemoval = (...dirs: string[]) => ({ event: { added: [], removed: dirs.map(folder) } });
+			const opened = (server: FakeLspServer, file: string) =>
+				server.waitFor(
+					message => message.method === "textDocument/didOpen" && documentUri(message.params) === fileToUri(file),
+				);
+			async function workspaceFolders(server: FakeLspServer, id: number) {
+				server.send({ id, method: "workspace/workspaceFolders" });
+				return (await server.waitForReply(id)).result;
+			}
+
+			it("removes the checkout from the workspace when the next document opens, and adds it back on its next use", async () => {
+				const { server, client } = await serverClient();
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot), folderRemoval(siblingRoot)]);
+				expect(await workspaceFolders(server, 9101)).toEqual([folder(sessionRoot)]);
+
+				await lspClient.syncContent(client, siblingFile, PY_SOURCE);
+				await opened(server, siblingFile);
+				expect(folderAdds(server)).toEqual([
+					folderAdd(siblingRoot),
+					folderRemoval(siblingRoot),
+					folderAdd(siblingRoot),
+				]);
+				expect(await workspaceFolders(server, 9102)).toEqual([folder(sessionRoot), folder(siblingRoot)]);
+			});
+
+			it("keeps a checkout whose document is still in use", async () => {
+				const { server, client } = await serverClient();
+				const siblingFile = target(siblingRoot);
+				await lspClient.ensureFileOpen(client, siblingFile);
+
+				shift = PAST_DOCUMENT_IDLE_MS;
+				await lspClient.ensureFileOpen(client, siblingFile);
+				await lspClient.ensureFileOpen(client, target(sessionRoot));
+				await opened(server, target(sessionRoot));
+				expect(folderAdds(server)).toEqual([folderAdd(siblingRoot)]);
 			});
 		});
 

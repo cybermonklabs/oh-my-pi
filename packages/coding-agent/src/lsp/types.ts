@@ -316,6 +316,12 @@ export interface ServerConfig {
 	rootMarkers: string[];
 	initOptions?: Record<string, unknown>;
 	settings?: Record<string, unknown>;
+	/**
+	 * Environment variables for the server process, over omp's own environment (for
+	 * example `GOMEMLIMIT` for gopls). A daemon-shared server with different values is
+	 * a different server.
+	 */
+	env?: Record<string, string>;
 	disabled?: boolean;
 	/** Per-server warmup timeout in milliseconds. Overrides the global WARMUP_TIMEOUT_MS for this server during startup. */
 	warmupTimeoutMs?: number;
