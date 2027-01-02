@@ -295,6 +295,22 @@ describe("web search", () => {
 		const { asked } = await search([OPENAI, CODEX, CLAUDE], failedAt200("server_error"));
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX), ref(CLAUDE)]);
 	});
+
+	// A 403 as OpenAI's grounded search receives it: the body's code says whether the content was refused.
+	const forbidden = (code: string) => () =>
+		Response.json({ error: { message: "Forbidden.", type: "invalid_request_error", code } }, { status: 403 });
+
+	it("names a 403 cyber_policy refusal as a refusal, not as an authorization failure", async () => {
+		const { asked, text } = await search([OPENAI, CODEX], forbidden("cyber_policy"));
+		expect(asked).toEqual([ref(OPENAI)]);
+		expect(text).toContain("cyber_policy");
+		expect(text).not.toContain("Check API key");
+	});
+
+	it("control: another 403 still reads as an authorization failure", async () => {
+		const { text } = await search([OPENAI], forbidden("unsupported_country_region_territory"));
+		expect(text).toContain("authorization failed (403). Check API key or base URL.");
+	});
 });
 
 describe("session titles", () => {

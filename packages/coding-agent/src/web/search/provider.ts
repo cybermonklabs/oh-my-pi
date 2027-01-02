@@ -1,4 +1,5 @@
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { SearchProvider } from "./providers/base";
 import { getSearchProviderLabel, type SearchEngineId, SearchProviderError } from "./types";
 
@@ -77,6 +78,10 @@ export function formatSearchProviderFailure(error: unknown, provider: { id: stri
 		if (error.status === 401 || error.status === 403) {
 			if (error.provider === "zai") {
 				return error.message;
+			}
+			// OpenAI answers a refused query's content with a 403 too: no key or base URL is at fault.
+			if (AIError.isCyberPolicyRefusal(error)) {
+				return `${getSearchProviderLabel(error.provider)} refused the query under its cybersecurity policy (cyber_policy).`;
 			}
 			return `${getSearchProviderLabel(error.provider)} authorization failed (${error.status}). Check API key or base URL.`;
 		}
