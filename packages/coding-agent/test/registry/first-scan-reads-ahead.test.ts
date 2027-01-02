@@ -361,6 +361,75 @@ describe("a first scan of a store that reads many heads in one query", () => {
 			await tree.db[Symbol.asyncDispose]();
 		}
 	});
+
+	it("reads ahead, in a scan of a subagent's tree, a transcript whose bare id another agent holds", async () => {
+		const tree = await storedTree(names(30).map(name => [name, transcript(name)] as const));
+		try {
+			const { storage, root, dir } = tree;
+			const registry = AgentRegistry.global();
+			const taken = "Helper0003";
+			// Another agent, running, holds the bare id: this scan registers the transcript under an id of its own.
+			registry.register({
+				id: taken,
+				displayName: taken,
+				kind: "sub",
+				parentId: "Other",
+				status: "running",
+				session: live,
+				sessionFile: path.join(dir, "elsewhere", `${taken}.jsonl`),
+				sessionStorage: storage,
+			});
+			const scanLines = spyOn(storage, "scanLines");
+
+			await scanPersistedSubagents(registry, root, { hydrateHistory: false, storage, rootParentId: "Sub" });
+
+			const own = registry.list().find(ref => ref.sessionFile === path.join(dir, `${taken}.jsonl`));
+			expect(own?.id).not.toBe(taken);
+			expect(own?.activity).toBe(`task of ${taken}`);
+			expect(registry.get(taken)?.session).toBe(live);
+			// No transcript of a child was read alone: each read of one is a query.
+			expect(scanLines.mock.calls.filter(([file]) => path.basename(file) !== "root.jsonl")).toEqual([]);
+		} finally {
+			await tree.db[Symbol.asyncDispose]();
+		}
+	});
+
+	it("asks for one batch of heads at a time over nested directories too", async () => {
+		// Three levels of 150 transcripts; the second transcript of each of the first two has the next level's.
+		const levels = [names(150, "H")];
+		for (let depth = 1; depth < 3; depth++) levels.push(names(150, `${levels[depth - 1][1]}.N`));
+		const tree = await storedTree([]);
+		try {
+			const { storage, dir } = tree;
+			let levelDir = dir;
+			for (const level of levels) {
+				for (const name of level) await storage.writeText(path.join(levelDir, `${name}.jsonl`), transcript(name));
+				levelDir = path.join(levelDir, level[1]);
+			}
+			await storage.drain?.();
+			let running = 0;
+			let most = 0;
+			const readTextHeads = storage.readTextHeads!.bind(storage);
+			spyOn(storage, "readTextHeads").mockImplementation(async (files, prefixBytes) => {
+				most = Math.max(most, ++running);
+				try {
+					// A slow store: each query holds 20 ms, long enough for the walk to reach a nested directory.
+					await Bun.sleep(20);
+					return await readTextHeads(files, prefixBytes);
+				} finally {
+					running--;
+				}
+			});
+
+			await requirePersistedRoster(AgentRegistry.global(), tree.root, storage);
+
+			expect(registered()).toHaveLength(450);
+			// With a chain of queries for each directory, a nested directory's first query ran beside its parent's next.
+			expect(most).toBe(1);
+		} finally {
+			await tree.db[Symbol.asyncDispose]();
+		}
+	});
 });
 
 it("stops at an unreadable transcript as a scan of one read after another does", async () => {
