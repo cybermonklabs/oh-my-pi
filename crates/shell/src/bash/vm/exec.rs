@@ -283,6 +283,21 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let debug_ran = vp.frames[fi].debug_pc.is_some_and(|p| {
 			p == vp.frames[fi].pc || (op.code == Opcode::Spawn && spawn_debug_done(Some(p)) != 0)
 		});
+		let starts = starts_command(unit, op);
+		let fresh = vp.frames[fi].scratch.is_none();
+		// bash `was_error_trap`: whether the ERR trap is set as a simple
+		// command, `[[ ]]`, `(( ))`, function definition, pipeline, subshell
+		// or redirected compound command starts. Its failure runs the trap
+		// only then. A pipeline's is read before the DEBUG traps of its
+		// stages below (`execute_command_internal` before
+		// `execute_pipeline`).
+		if fresh
+			&& !debug_ran
+			&& (starts || matches!(op.code, Opcode::Spawn | Opcode::Redir | Opcode::FuncDef))
+			&& unit.mode.dialect() == Dialect::Bash
+		{
+			vp.frames[fi].err_trapped = err_trap_set(k, cx, vp);
+		}
 		// bash runs the DEBUG trap of a background simple command, and of
 		// each simple stage of a pipeline (also a background one), in the
 		// shell before it forks: every stage's trap first, then the fork
@@ -326,24 +341,11 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			}
 			vp.frames[fi].debug_pc = Some(vp.frames[fi].pc);
 		}
-		let starts = starts_command(unit, op);
-		let fresh = vp.frames[fi].scratch.is_none();
 		if fresh && starts {
 			note_command(vp, unit, op);
 			if vp.trap_frames != 0 && unit.mode.dialect() == Dialect::Zsh {
 				super::trap_goes_on(vp);
 			}
-		}
-		// bash `was_error_trap`: whether the ERR trap is set as a simple
-		// command, `[[ ]]`, `(( ))`, function definition, pipeline, subshell
-		// or redirected compound command starts. Its failure runs the trap
-		// only then.
-		if fresh
-			&& !debug_ran
-			&& (starts || matches!(op.code, Opcode::Spawn | Opcode::Redir | Opcode::FuncDef))
-			&& unit.mode.dialect() == Dialect::Bash
-		{
-			vp.frames[fi].err_trapped = err_trap_set(k, cx, vp);
 		}
 		// bash's DEBUG trap: before a simple command, `[[ ]]`, `(( ))`, each
 		// arith-for expression, a `case` or `select` command and each `for`
@@ -8891,12 +8893,27 @@ fn forked_element_at(vp: &Vproc, fi: usize) -> bool {
 }
 
 /// Whether the `eval` or `.` frame an op at frame `fi` pushed runs with
-/// `set -e` ignored, as the op does: only where bash's `execute_builtin`
-/// turned `set -e` and the ERR trap off for it ([`errexit_off`], not in a
-/// forked element, execute_cmd.c 5000). Its text is parsed afresh without
-/// `CMD_IGNORE_RETURN`, so through `builtin`, from another builtin
-/// (`mapfile -C`) or as a forked element its commands fail as anywhere.
+/// `set -e` ignored, as the op does: where bash's `execute_builtin` turned
+/// `set -e` and the ERR trap off for it ([`errexit_off`], not in a forked
+/// element, execute_cmd.c 5000), and anywhere inside an `eval` or `.`
+/// frame it turned them off for, as `exit_immediately_on_error` stays 0
+/// until that builtin returns. Its text is parsed afresh without
+/// `CMD_IGNORE_RETURN`, so otherwise, through `builtin`, from another
+/// builtin (`mapfile -C`) or as a forked element, its commands fail as
+/// anywhere.
 fn text_frame_ignores(vp: &Vproc, fi: usize) -> bool {
+	let within = vp.frames.get(..=fi).is_some_and(|frames| {
+		frames.iter().any(|f| {
+			f.ignore_errexit
+				&& matches!(f.kind, FrameKind::Script {
+					what: ScriptKind::Eval | ScriptKind::Source,
+					..
+				})
+		})
+	});
+	if within {
+		return true;
+	}
 	let Some(e) = vp
 		.frames
 		.get(fi)

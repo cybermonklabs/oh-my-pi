@@ -532,9 +532,10 @@ pub fn logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// `exit [n]`. bash's `exit_builtin`: a shell reading commands at its
 /// interactive prompt (`interactive`: not in a `.` file, a trap action or
 /// a subshell) first prints `exit` on standard error, `logout` in a login
-/// shell.
+/// shell; not again as it runs on after `~/.bash_logout` ([`bash_logout`]).
 pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
-	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+	if ctx.resumed == 0
+		&& ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
 		&& ctx.k.interactivity(ctx.cx.store, ctx.vp).1
 	{
 		let word: &[u8] = if ctx.option(OptId::LoginShell)? {
@@ -548,8 +549,12 @@ pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 }
 
 /// bash's `exit_or_logout`: the shell exits with the status argument or
-/// `$?` ([`bare_exit_status`]).
+/// `$?` ([`bare_exit_status`]); after `~/.bash_logout`, with the status it
+/// had before the file ([`Ctx::resumed_status`]).
 fn exit_or_logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	if ctx.resumed != 0 {
+		return Ok(Outcome { status: ctx.resumed_status, control: Control::Exit(Jump::Exit) });
+	}
 	// A non-numeric argument (`exit status`) is reported and the shell goes
 	// on (status 2), as bash 5.3 does outside posix mode; extra arguments
 	// abandon the line.
@@ -603,9 +608,11 @@ fn bare_exit_status(vp: &crate::bash::vm::proc::Vproc) -> i32 {
 }
 
 /// bash's `bash_logout`: `exit`/`logout` in a login shell (not a subshell)
-/// first sources `~/.bash_logout`, once; the shell then exits with
-/// `status`. `builtin logout N` runs after the file: `logout`, which prints
-/// no word, as the word was printed before the file.
+/// first sources `~/.bash_logout`, once, from inside the builtin; the shell
+/// then exits with `status`. The builtin's output so far (the `logout`
+/// word) goes out first; the file runs in a frame over the builtin's, and
+/// the builtin runs again as it returns ([`Control::Resume`]), to exit
+/// whatever the file did (`enable -n logout` too).
 fn bash_logout(ctx: &mut Ctx<'_, '_>, status: i32) -> Result<Option<Outcome>, super::Need> {
 	if !ctx.option(OptId::LoginShell)?
 		|| crate::bash::vm::nested::in_subshell(ctx.cx.store, ctx.vp)
@@ -622,12 +629,22 @@ fn bash_logout(ctx: &mut Ctx<'_, '_>, status: i32) -> Result<Option<Outcome>, su
 		return Ok(None);
 	};
 	ctx.store_record(KeyBuf::Misc(MiscKey::LoggedOut), Some(Record::Misc(BString::from("1"))));
-	ctx.vp.status = status;
-	push_script(ctx.vp, format!("builtin logout {status}\n").as_bytes(), ctx.line, ScriptKind::Eval);
+	let mut rest = Vec::new();
+	for chunk in std::mem::take(&mut ctx.chunks) {
+		match chunk {
+			super::Chunk::Out(fd, bytes) => {
+				ctx.vp
+					.out
+					.push_back(crate::bash::vm::proc::PendingWrite::new(fd, bytes.into()));
+			},
+			other => rest.push(other),
+		}
+	}
+	ctx.chunks = rest;
 	push_script(ctx.vp, &text, 1, ScriptKind::Source);
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::SourceEnter { path: path.as_bstr() });
-	Ok(Some(Outcome { status, control: Control::Frame }))
+	Ok(Some(Outcome { status, control: Control::Resume }))
 }
 
 /// `break [n]` / `continue [n]`. With no loop in reach (bash

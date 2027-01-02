@@ -4990,6 +4990,7 @@ fn run_builtin(
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
+			ctx.resumed_status = e.status;
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
@@ -5198,8 +5199,7 @@ fn settle_builtin(
 		},
 	};
 	// The scratch belongs to the builtin's frame, below any frames it
-	// pushed (`bash_logout` pushes two: the file, and `builtin logout N`
-	// under it).
+	// pushed (`bash_logout` pushes the logout file).
 	vp.frames[fi].scratch = Some(sc);
 	flow
 }
