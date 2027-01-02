@@ -477,6 +477,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		retryAgent: () => {},
 		retryJob: () => {},
 		cancelJob: () => {},
+		warn: () => {},
 		openThread: () => {},
 		canOpenThread: () => false,
 		sheetJobs: () => new Set(),

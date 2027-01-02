@@ -1294,6 +1294,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const handle = ref?.session;
 		if (handle && isAgentViewSession(handle)) void this.#inputController.stopAgent(id, handle);
+		else this.showWarning(`Agent ${id} has no session in this process, so its turn cannot be stopped here.`);
 	}
 
 	/** Run failed agent `id` again from the tray (`tray.retry`): revive it and ask for a new run of its assignment. */
@@ -1999,6 +2000,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				cancelJob: id => {
 					this.session.cancelAsyncJob(id);
 				},
+				warn: message => this.showWarning(message),
 				openThread: ref => {
 					this.#fleet.open(ref);
 				},

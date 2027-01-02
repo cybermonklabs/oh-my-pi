@@ -772,17 +772,21 @@ describe("InteractiveMode tray", () => {
 
 	it("keeps a message queued for a subagent stopped from the tray in the prompt history, not in the main session's editor", async () => {
 		const mode = await open();
+		// The tray builds before the agent exists, and the Stop comes before the rebuild its registration starts:
+		// the Stop still reaches the agent, or the turn runs on and then answers the queued message.
+		await traySynced();
 		const child = await working();
 		const agent = child.built;
 		sessions.push(agent);
 		const turn = agent.prompt("agent work");
 		await child.requested;
-		sub("TrayNext", { session: agent, status: "running" });
 		await agent.prompt("one more thing", { streamingBehavior: "steer" });
 		const warned = spyOn(mode, "showWarning");
 		const stopped = spyOn(agent, "abort");
+		sub("TrayNext", { session: agent, status: "running" });
 
 		trayAction("tray.stop", "TrayNext");
+		expect(stopped).toHaveBeenCalledTimes(1);
 		await turn;
 		await stopped.mock.results[0]?.value;
 		await agent.waitForIdle();

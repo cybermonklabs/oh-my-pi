@@ -1491,6 +1491,8 @@ export interface TrayHost {
 	/** Run failed job `id`'s command again. */
 	retryJob(id: string): void;
 	cancelJob(id: string): void;
+	/** Tell the user why an act did nothing. */
+	warn(message: string): void;
 	/** Unfold item `ref` (an agent id or a job id) inline in the conversation as its thread. */
 	openThread(ref: string): void;
 	/** Whether this transcript holds something to unfold item `ref` at ({@link openThread}). */
@@ -1717,14 +1719,18 @@ export class TrayFeed {
 				return;
 			}
 			case "tray.stop": {
-				const input = this.#source();
-				const agent = this.#agent(ref, item, input);
+				// A Stop acts on what runs now, not on the last build: a rebuild waits for its coalesce timer, and
+				// behind a busy main thread for the thread, so the build can predate the agent, its run or its job.
+				const input = this.#host.input();
+				const agent = this.#agent(ref, undefined, input);
 				if (agent) {
 					if (agent.status && isActive(agent.status)) this.#host.stopTurn(ref);
+					else this.#host.warn(`Agent ${ref} has no turn running to stop.`);
 					return;
 				}
 				const job = this.#job(ref, input);
 				if (job && isActive(jobStatus(job))) this.#host.cancelJob(ref);
+				else this.#host.warn(job ? `Job ${ref} has already ended.` : `Nothing named ${ref} runs here to stop.`);
 				return;
 			}
 			case "tray.dismiss":
@@ -1795,7 +1801,7 @@ export class TrayFeed {
 		this.#tapeTimer.unref?.();
 	}
 
-	/** What acts read: the last build's input while the tray shows, the host's input now once it is released. */
+	/** What acts other than Stop read: the last build's input while the tray shows, the host's input now once it is released. */
 	#source(): TrayInput {
 		return this.#input ?? this.#host.input();
 	}

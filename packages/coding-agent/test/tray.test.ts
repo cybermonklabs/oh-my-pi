@@ -936,6 +936,7 @@ function host(f: Fixture, main = () => f.main) {
 		retryAgent: vi.fn(),
 		retryJob: vi.fn(),
 		cancelJob: vi.fn(),
+		warn: vi.fn((_message: string) => {}),
 		openThread: vi.fn((_ref: string) => {}),
 		canOpenThread: vi.fn((_ref: string) => false),
 		showTape: vi.fn(),
@@ -1071,6 +1072,34 @@ describe("TrayFeed", () => {
 		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
 		tray.act("jobs.open", "");
 		expect(host.showJobsSheet).toHaveBeenCalledTimes(3);
+	});
+
+	it("stops what runs now, not what the last build saw, and says why a Stop ends nothing", () => {
+		const f = seeded();
+		const { host, tray } = setup(f);
+		tray.describe();
+		// After the build an agent and a job start and Scout's turn ends; no rebuild has run since.
+		f.refs = [ref("Scout", "idle"), ...f.refs.slice(1), ref("Late", "running", 5)];
+		f.sessions = [observed("Scout", "completed"), ...f.sessions.slice(1)];
+		f.jobs = [...f.jobs, job("bg_late")];
+
+		tray.act("tray.stop", "Late");
+		tray.act("tray.stop", "bg_late");
+		expect(host.stopTurn.mock.calls).toEqual([["Late"]]);
+		expect(host.cancelJob.mock.calls).toEqual([["bg_late"]]);
+		expect(host.warn).not.toHaveBeenCalled();
+
+		// Scout's card still reads running; then a settled job and a name that nothing answers to.
+		tray.act("tray.stop", "Scout");
+		tray.act("tray.stop", "bg_2");
+		tray.act("tray.stop", "Gone");
+		expect(host.stopTurn.mock.calls).toEqual([["Late"]]);
+		expect(host.cancelJob.mock.calls).toEqual([["bg_late"]]);
+		expect(host.warn.mock.calls).toEqual([
+			["Agent Scout has no turn running to stop."],
+			["Job bg_2 has already ended."],
+			["Nothing named Gone runs here to stop."],
+		]);
 	});
 
 	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
