@@ -1287,7 +1287,7 @@ impl Lower {
 			.min_by_key(|span| span.lo);
 			if let Some(first) = first {
 				let at = past_continuations(&self.unit.source, self.local(first.hi));
-				self.bash_line(cmd.id(), at);
+				let _ = at;
 			}
 			let redirs = if redirs.is_empty() {
 				None
