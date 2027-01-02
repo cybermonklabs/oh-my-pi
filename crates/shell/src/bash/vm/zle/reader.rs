@@ -1273,7 +1273,7 @@ impl Reader {
 		// parser as it is, which reports the construct left open (`unexpected
 		// EOF while looking for matching`, `unexpected end of file`); the
 		// shell then ends with that error's status.
-		if !zsh && self.cont {
+		if !zsh && self.cont && false {
 			if let Some(FrameKind::Script { stdin, .. }) = vp.frames.last_mut().map(|f| &mut f.kind) {
 				*stdin = false;
 			}
