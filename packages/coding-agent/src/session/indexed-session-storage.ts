@@ -12,6 +12,7 @@ import {
 	childKeyName,
 	joinSessionLines,
 	SCAN_LINES_READ_BYTES,
+	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -262,6 +263,15 @@ export interface SessionStorageBackend {
 		maxBytes?: number,
 		firstPageBytes?: number,
 	): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * Wait for the claims of `paths` whose statements have not answered, as a write of them waits before its first
+	 * statement, and refuse with `SessionLeaseFenceTimeoutError` once that write's lease wait ends (see
+	 * `SessionStorage.boundLeaseWait`); any other outcome is left to the write's own check. A write calls it before it
+	 * reads anything for itself (its index entry, the transcript it deletes): on PostgreSQL a claim's statement that
+	 * waits for a lock holds a pool connection, which such a read would wait for. Optional: a backend that claims
+	 * nothing has nothing to wait for.
+	 */
+	awaitPendingClaims?(paths: readonly string[]): Promise<void>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -1569,6 +1579,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
+	/**
+	 * {@link #loadPaths} for a write of `paths`, once the claims it waits for have answered or its lease wait has ended
+	 * (the backend's `awaitPendingClaims`): the load reads the backend, which a claim's statement can hold.
+	 */
+	async #loadForWrite(paths: readonly string[]): Promise<void> {
+		await this.#backend.awaitPendingClaims?.(paths);
+		await this.#loadPaths(paths);
+	}
+
 	/** Whether a loaded key prefix starts `key`. */
 	#underLoadedPrefix(key: string): boolean {
 		for (const prefix of this.#loadedPrefixes) if (key.startsWith(prefix)) return true;
@@ -1917,7 +1936,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path]);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
 			const mtimeMs = this.#allocMtimeMs();
@@ -2497,7 +2516,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	async writeText(path: string, content: string): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path]);
 			const { mtimeMs, title } = this.#indexWrite(path, content);
 			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
 				trackDrain: false,
@@ -2552,7 +2571,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			body = ready;
 			await reservation.turn;
 			// The size check and the frame below read the path's entry: load it first when it is not loaded.
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path]);
 			// A concurrent flushSync (writeTextSync) may have taken over while the
 			// body was prepared or the earlier writes settled, and bumped the epoch.
 			// Re-check before touching the index or enqueueing the backend publish.
@@ -2586,7 +2605,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await ready.isStored()) {
+					// A lease check that could not finish refused the write before the commit that publishes its body was
+					// sent, so the stored transcript did not change; and a read back can wait for the pool connection that
+					// the claim it waited for still holds.
+					if (await ready.isStored()) { // MUTANT: read back after a lease check's refusal too
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}
@@ -2620,7 +2642,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
-			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
+			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadForWrite([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
 			if (src === dst) {
@@ -2654,7 +2676,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite([path]);
 		try {
 			await reservation.turn;
-			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			if (!this.#pathLoaded(path)) await this.#loadForWrite([path]);
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
 			this.#index.delete(path);
@@ -2685,6 +2707,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite(sessionPaths());
 		try {
 			await reservation.turn;
+			// The refresh and the transcript's read below read the backend, which a claim's statement can hold: wait for
+			// the claims first, within the delete's lease wait (the backend's `awaitPendingClaims`).
+			await this.#backend.awaitPendingClaims?.(sessionPaths());
 			// The refresh captures rows committed so far. SQL, and Redis with a done
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
@@ -2730,10 +2755,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				// backend, or a commit/script whose reply was lost after deleting the
 				// transcript) leaves the transcript already gone. A later retry cannot read
 				// its id back, so purge with the captured content once the backend confirms
-				// the transcript is gone.
+				// the transcript is gone. A lease check that could not finish refused the delete before its commit was
+				// sent, so it removed no row, and that read could wait for the connection its claim still holds.
 				let transcriptGone = false;
 				try {
-					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					if (!(removeError instanceof SessionLeaseFenceTimeoutError)) {
+						transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					}
 				} catch {}
 				if (!transcriptGone) throw removeError;
 			}
