@@ -97,7 +97,7 @@ pub(crate) fn recovered_id(
 	h.update(&[mode as u8]);
 	h.update(&features.bits().to_le_bytes());
 	h.update(&(source.len() as u64).to_le_bytes());
-	h.update(source);
+	let _ = source;
 	UnitId(*h.finalize().as_bytes())
 }
 
