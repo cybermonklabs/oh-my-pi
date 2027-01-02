@@ -1486,7 +1486,7 @@ fn bash_marked(p: &[u8]) -> zsh_prompt_expansion::Expansion {
 			c => text.extend_from_slice(&tok::metafy(&[c])),
 		}
 	}
-	zsh_prompt_expansion::Expansion { text, txtattr: 0 }
+	zsh_prompt_expansion::Expansion { text, txtattr: 0, lowered: 0 }
 }
 
 /// zsh `adjustwinsize`: read the terminal's size; when it changed (or

@@ -699,8 +699,8 @@ pub struct ZshSite<'a> {
 	/// `shinstdin` outside functions (`zsh: msg`, a builtin's `CMD: msg`).
 	pub prefix: &'a [u8],
 	/// zsh's `lineno` (relative to the function, the eval'd string, the
-	/// file); 0 prints no line.
-	pub line:   u32,
+	/// file; below 0 after `%I` escapes in an eval); 0 prints no line.
+	pub line:   i64,
 	/// `MULTIBYTE` in a UTF-8 locale: names print UTF-8 characters as they
 	/// are (zsh `nicezputs`); otherwise every non-ASCII byte is `\M-x`.
 	pub utf8:   bool,
@@ -728,10 +728,10 @@ pub fn render_zsh(diag: &Diag, site: ZshSite<'_>) -> Vec<u8> {
 	};
 	// Without a script name (`shinstdin`) zsh prints no line at all.
 	let line = match body {
-		Diag::ZshAtLine { line, .. } if !site.prefix.is_empty() => *line,
+		Diag::ZshAtLine { line, .. } if !site.prefix.is_empty() => i64::from(*line),
 		_ => site.line,
 	};
-	if line > 0 {
+	if line != 0 {
 		out.extend_from_slice(line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
 		out.extend_from_slice(b": ");
 	} else {
