@@ -21,11 +21,19 @@ use crate::obash_support::{obash, output};
 /// Run `script` as `zsh -f -c script`, with `D` a new directory: stdout,
 /// stderr, status.
 fn zsh(script: &str) -> (String, String, i32) {
+	zsh_env(script, &[])
+}
+
+/// [`zsh`] with `env` set too.
+fn zsh_env(script: &str, env: &[(&str, &str)]) -> (String, String, i32) {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let mut cmd = obash();
 	cmd.arg0("zsh")
 		.args(["-f", "-c", script])
 		.env("D", dir.path());
+	for (name, value) in env {
+		cmd.env(name, value);
+	}
 	let out = output(&mut cmd);
 	(
 		String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -220,6 +228,76 @@ fn zsh_mod_zpty_forked_builtin_has_no_master() {
 		(
 			r"zmodload zsh/zpty; zpty p 'sleep 1'; zpty | sed 's/^([0-9][0-9]*)/(N)/'; zpty >$D/o; sed 's/^([0-9][0-9]*)/(N)/' $D/o; zpty -d p",
 			"(N) p: 'sleep 1'\n(N) p: 'sleep 1'\n",
+		),
+	]);
+}
+
+/// zsh's zpty child closes the shell's own descriptors and the module's
+/// (`closem(FDT_UNUSED, 0)`, zpty.c:410: `SHIN`, the masters, a `ztcp`
+/// listener) and moves the pty up as its `SHTTY` (`init_io`, zpty.c:415),
+/// so its first `{var}` gets 11. The user's descriptors stay: a `ztcp`
+/// connection and a `zsocket` socket it writes to (control), and the
+/// command's pty is its terminal (control).
+#[test]
+fn zsh_mod_zpty_command_keeps_only_the_users_descriptors() {
+	check(&[(
+		r"zmodload zsh/zpty; zpty z '[[ -t 0 ]] && print T0; [[ -n $TTY && $TTY == $(tty) ]] && print TTYOK; exec {f}>/dev/null; print f=$f; print END'; zpty -r z a '*END*'; print -r -- ${a//$'\r'/}; zpty -d z",
+		"T0\nTTYOK\nf=11\nEND\n",
+	)]);
+	let script = r#"zmodload zsh/zpty zsh/net/tcp zsh/net/socket
+ztcp -l $PORT; L=$REPLY; ztcp 127.0.0.1 $PORT; C=$REPLY; ztcp -a $L; A=$REPLY
+zsocket -l $D/s; SL=$REPLY; zsocket $D/s; SC=$REPLY; zsocket -a $SL; SA=$REPLY
+exec {g}>/dev/null
+zpty z "print -u $C x; print rt=\$?; print -u $SC y; print rs=\$?; exec {f}>/dev/null; print f=\$f; print END"
+zpty -r z out '*END*'
+print -r -- "${out//$'\r'/}"
+read -t 1 -u $A v; print v=$v
+read -t 1 -u $SA w; print w=$w
+zpty -d z; ztcp -c"#;
+	let mut lost = Vec::new();
+	for _ in 0..5 {
+		let port = std::net::TcpListener::bind(("0.0.0.0", 0))
+			.and_then(|l| l.local_addr())
+			.expect("probe a port")
+			.port()
+			.to_string();
+		let (out, err, status) = zsh_env(script, &[("PORT", &port)]);
+		if err.contains("could not bind") {
+			lost.push(err);
+			continue;
+		}
+		assert_eq!(out, "rt=0\nrs=0\nf=11\nEND\nv=x\nw=y\n", "stderr {err:?}");
+		assert_eq!(err, "");
+		assert_eq!(status, 0);
+		return;
+	}
+	panic!("the script lost its port 5 times: {lost:?}");
+}
+
+/// `read -d` and `read -s` in the command turn line editing and echo off
+/// on its pty (`SHTTY`) for the read: `read -d x` returns at the `x`
+/// without a newline, and `read -s` does not echo. In a builtin zsh forks
+/// (a pipeline's element) there is no `SHTTY`: both stay in line mode and
+/// echo (controls), as `read -k` and `read -q` still change the terminal
+/// there (control: zsh opens `/dev/tty` for them).
+#[test]
+fn zsh_mod_zpty_read_sets_the_modes_of_its_pty() {
+	check(&[
+		(
+			r#"zmodload zsh/zpty; zpty -e z 'print READY; read -d x v; print "[got=$v]"'; zpty -r z a '*READY*'; zpty -w -n z abx; sleep 1; zpty -r -t z b; r=$?; print -r -- "r=$r ${(q)b}"; zpty -w z q; zpty -r z c '*\]*'; print -r -- "${(q)c}"; zpty -d z"#,
+			"r=0 $'\\r'$'\\n'\nabx\\[got=ab\\]\n",
+		),
+		(
+			r#"zmodload zsh/zpty; zpty -e z 'print READY; read -d x v | cat; print "[end]"'; zpty -r z a '*READY*'; zpty -w -n z abx; sleep 1; zpty -r -t z b '*\]*'; r=$?; print -r -- "r=$r ${(q)b}"; zpty -w z q; zpty -r z c '*\]*'; print -r -- "${(q)c}"; zpty -d z"#,
+			"r=0 $'\\r'$'\\n'abx\nq$'\\r'$'\\n'\\[end\\]\n",
+		),
+		(
+			r#"zmodload zsh/zpty; zpty -e z 'print READY; read -s v; print "[got=$v]"; read -s w | cat; print "[end]"'; zpty -r z a '*READY*'; zpty -w z secret; zpty -r z b '*\]*'; zpty -w z hidden; zpty -r z c '*\]*'; print -r -- "${(q)b} ${(q)c}"; zpty -d z"#,
+			"$'\\r'$'\\n'\\[got=secret\\] $'\\r'$'\\n'hidden$'\\r'$'\\n'\\[end\\]\n",
+		),
+		(
+			r#"zmodload zsh/zpty; zpty -e z 'print READY; read -k c; print "[got=$c]"; read -k d | cat; print "[end]"; read -q e; print "[q=$e $?]"'; zpty -r z a '*READY*'; zpty -w -n z k; zpty -r z b '*\]*'; zpty -w -n z m; zpty -r z c '*\]*'; zpty -w -n z y; zpty -r z d '*\]*'; print -r -- "${(q)b} ${(q)c} ${(q)d}"; zpty -d z"#,
+			"$'\\r'$'\\n'k\\[got=k\\] $'\\r'$'\\n'm\\[end\\] $'\\r'$'\\n'y\\[q=y\\ 0\\]\n",
 		),
 	]);
 }

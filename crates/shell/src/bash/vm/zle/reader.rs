@@ -422,8 +422,8 @@ impl Reader {
 				fork_message(k, vp, cx, 0);
 				Ok(None)
 			},
-			Err(Stop::ZshSub { text, here }) => {
-				Err(start_zsh_sub(k, vp, cx, &mut self.sc, &text, here, 0).into())
+			Err(Stop::ZshSub { text, here, file }) => {
+				Err(start_zsh_sub(k, vp, cx, &mut self.sc, &text, here, file, 0).into())
 			},
 			// A math function (`functions -M`) called from a prompt: its
 			// frame runs above, the expansion replays with its value.
@@ -1440,6 +1440,7 @@ pub fn logout_on_exit(
 	for text in texts.iter().rev() {
 		crate::bash::vm::exec::push_script(ctx.vp, text, 1, ScriptKind::Source);
 	}
+	crate::bash::vm::exec::defer_source_fds(ctx.vp, texts.len());
 	Ok(Some(Outcome { status, control: Control::Frame }))
 }
 

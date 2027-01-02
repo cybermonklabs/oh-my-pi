@@ -364,7 +364,7 @@ fn install(cx: &mut Cx<'_>, vp: &mut Vproc, file: Box<dyn File>) -> SockInfo {
 		},
 		_ => (None, None),
 	};
-	let fd = vp.fds.lowest_free(10);
+	let fd = crate::bash::vm::jobctl::lowest_free_fd(vp, 10);
 	let r = FdRef::open(file, FdOrigin::Host);
 	r.set_flags(FdFlags::CLOEXEC);
 	vp.fds.set(fd, Some(r));

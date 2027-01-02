@@ -106,8 +106,8 @@ pub struct JobCtl {
 	texts:       Vec<(Vpid, BString)>,
 	/// zsh `stopmsg`: `exit` warned about jobs; counts down per command.
 	stopmsg:     u8,
-	/// The terminal `read -k`/`-q` put in cbreak mode, with the modes it
-	/// had ([`set_cbreak`]).
+	/// The terminal `read -k`/`-q`/`-s`/`-d` changed the modes of, with the
+	/// modes it had ([`set_read_modes`]).
 	cbreak:      Option<(FdRef, Termios)>,
 }
 
@@ -380,6 +380,11 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 			.set_record(cx.store, KeyBuf::Misc(MiscKey::HeldIgnored), None);
 	}
 	open_shtty(k, cx);
+	// zsh `init_io` moves `SHTTY` up before anything else is open there.
+	if vp.mode.dialect() == Dialect::Zsh && k.jobctl.shtty.is_some() {
+		let fd = lowest_free_fd(vp, 10);
+		vp.zsh_state().own_fds.shtty = Some(fd);
+	}
 	let monitor = state::option(&mut k.root, cx.store, vp, OptId::Monitor).unwrap_or(false);
 	if monitor
 		&& !acquire(k, cx)
@@ -1420,16 +1425,33 @@ fn print_settled(k: &mut Kernel, i: usize) {
 	}
 }
 
-/// The lowest fd ≥ `from` a `{var}` redirection or a module opens: in a zsh
-/// with its terminal open, fd 10 is the terminal's (zsh `movefd` puts
-/// `SHTTY` there), so the first one handed out is 11.
-pub fn lowest_free_fd(k: &Kernel, vp: &Vproc, from: i32) -> i32 {
-	let fd = vp.fds.lowest_free(from);
-	if fd == 10 && k.jobctl.shtty.is_some() && vp.mode.dialect() == Dialect::Zsh {
-		vp.fds.lowest_free(11)
-	} else {
-		fd
+/// zsh `movefd`: the lowest fd ≥ `from` (10) a `{var}` redirection, a
+/// module's descriptor or a `zpty` master moves to, where zsh's own
+/// descriptors ([`super::proc::OwnFds`]) are not free. After a `-c`
+/// string's `SHIN` at 10 the first one handed out is 11, after an
+/// interactive shell's `SHTTY` too; a builtin zsh forked closed them
+/// (`closem(FDT_INTERNAL)`), so there it is 10 again. Other dialects: the
+/// lowest free fd ≥ `from`.
+pub fn lowest_free_fd(vp: &Vproc, from: i32) -> i32 {
+	(from..i32::MAX)
+		.find(|&fd| vp.fds.get(fd).is_none() && !zsh_own_fd(vp, fd))
+		.unwrap_or(from)
+}
+
+/// Whether `fd` is one of zsh's own descriptors that are not in `vp`'s fd
+/// table ([`super::proc::OwnFds`]).
+pub fn zsh_own_fd(vp: &Vproc, fd: i32) -> bool {
+	vp.mode.dialect() == Dialect::Zsh && vp.zsh.as_deref().is_some_and(|z| z.own_fds.holds(fd))
+}
+
+/// The terminal zsh's `read -s` and `read -d` change the modes of
+/// (`SHTTY`): a zpty command's own, else the shell's; none in a builtin zsh
+/// forked, which closed it ([`super::proc::OwnFds::closed`]).
+pub fn shtty_of(k: &Kernel, vp: &Vproc) -> Option<FdRef> {
+	if vp.zsh.as_deref().is_some_and(|z| z.own_fds.closed) {
+		return None;
 	}
+	session_terminal(vp).or_else(|| shtty_file(k))
 }
 
 /// The number of jobs in `vp`'s table (prompt `%j`, `\j`).
@@ -1569,10 +1591,11 @@ pub fn session_terminal(vp: &Vproc) -> Option<FdRef> {
 	vp.zsh.as_deref().and_then(|z| z.ctty.0.clone())
 }
 
-/// zsh `setcbreak` on `tty` for `read -k`/`-q`: no line editing, a read
-/// returns each key (echo stays). The terminal's modes before it are kept
-/// for [`end_cbreak`].
-pub fn set_cbreak(k: &mut Kernel, cx: &mut Cx<'_>, tty: &FdRef) {
+/// zsh `bin_read`'s modes on `tty` for one read: line editing off (`raw`:
+/// `setcbreak` for `-k`/`-q`, a read returns each key; `-d`'s `ICANON`
+/// off with `VMIN` 1 and `VTIME` 0), echo off (`noecho`: `-s`). The modes
+/// before the first change are kept for [`end_cbreak`].
+pub fn set_read_modes(k: &mut Kernel, cx: &mut Cx<'_>, tty: &FdRef, raw: bool, noecho: bool) {
 	let (Some(h), Some(term)) = (tty.os_handle(), cx.host.terminal()) else {
 		return;
 	};
@@ -1580,14 +1603,21 @@ pub fn set_cbreak(k: &mut Kernel, cx: &mut Cx<'_>, tty: &FdRef) {
 		return;
 	};
 	let mut ti = cur.clone();
-	ti.set(TermFlag::Icanon, false);
-	ti.min = 1;
-	ti.time = 0;
-	k.jobctl.cbreak = Some((tty.clone(), cur));
+	if raw {
+		ti.set(TermFlag::Icanon, false);
+		ti.min = 1;
+		ti.time = 0;
+	}
+	if noecho {
+		ti.set(TermFlag::Echo, false);
+	}
+	if k.jobctl.cbreak.is_none() {
+		k.jobctl.cbreak = Some((tty.clone(), cur));
+	}
 	let _ = term.set_attrs(h, &ti, SetWhen::Drain);
 }
 
-/// After [`set_cbreak`]: its terminal back to the modes it had (zsh
+/// After [`set_read_modes`]: its terminal back to the modes it had (zsh
 /// `settyinfo`), the shell's own or a `zpty` command's. Also when the
 /// read is abandoned ([`interrupt`]): the terminal does not stay in
 /// cbreak mode.

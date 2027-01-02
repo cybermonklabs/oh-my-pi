@@ -54,7 +54,11 @@ pub fn zsocket(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			ctx.usage(format!("{} is an invalid argument to -d", BStr::new(&d)));
 			return done(1);
 		}
-		if ctx.vp.fds.get(targetfd).is_some_and(FdRef::is_open) {
+		// Asked before the probe that opens the socket: once it answered,
+		// the builtin runs again with the socket there already.
+		let in_use = ctx.vp.fds.get(targetfd).is_some_and(FdRef::is_open)
+			|| crate::bash::vm::jobctl::zsh_own_fd(ctx.vp, targetfd);
+		if ctx.answered().is_empty() && in_use {
 			ctx.usage(format!("file descriptor {targetfd} is in use by the shell"));
 			return done(1);
 		}
@@ -187,12 +191,7 @@ pub(super) fn install(
 	slot: FdSlot,
 	file: Box<dyn crate::bash::fs::File>,
 ) -> i32 {
-	let fd = match slot {
-		FdSlot::At(fd) => fd,
-		FdSlot::Free(from) => (from.max(0)..i32::MAX)
-			.find(|&fd| ctx.vp.fds.get(fd).is_none_or(|h| !h.is_open()))
-			.unwrap_or(from),
-	};
+	let fd = slot.resolve(ctx.vp);
 	ctx.vp.fds.set(fd, Some(FdRef::open(file, FdOrigin::Host)));
 	fd
 }

@@ -493,6 +493,66 @@ impl PartialEq for Ctty {
 
 impl Eq for Ctty {}
 
+/// zsh's own descriptors at 10 and above ([`VprocZsh::own_fds`]): zsh
+/// `movefd` puts them there and marks them `FDT_INTERNAL`, so no `{var}`
+/// redirection or module gets their numbers, no external inherits them,
+/// and `{var}>&-` does not close them. In an image: a restored shell keeps
+/// its `SHIN` (a document of the fd table) and the numbers it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnFds {
+	/// `SHTTY`: the terminal an interactive shell opened at its start, or a
+	/// zpty command's (zsh's child runs `init_io` again).
+	pub shtty:      Option<i32>,
+	/// `SHIN` moved up: the `-c` string's `/dev/null` or the script file
+	/// (zsh `init_misc`, `setupshin`); standard input stays fd 0. The fd
+	/// table holds it: a read-only document, close-on-exec.
+	pub shin:       Option<i32>,
+	/// `SHIN` waits for the startup files (zsh moves it up after
+	/// `run_init_scripts`): it opens when the frame count is back to this,
+	/// the run's frame on top.
+	pub shin_after: Option<u32>,
+	/// The file of each `source` or `.` under way (zsh `source`'s
+	/// `movefd(open(…))`): `(frame count with its frame on top, fd)`,
+	/// innermost last; `None` for a startup file still waiting for the ones
+	/// above it to end (zsh opens each when it starts).
+	pub sources:    Vec<(u32, Option<i32>)>,
+	/// Descriptors of the fd table that are zsh's own besides the zpty
+	/// masters: `ztcp` listeners opened without `-d` (tcp.c:456 `movefd`;
+	/// with `-d` they are the module's). Not in an image: sockets are host
+	/// objects, lost on restore like the host fds.
+	#[serde(skip)]
+	pub moved:      Vec<i32>,
+	/// Closed in a builtin zsh forked (`closem(FDT_INTERNAL)`, exec.c:4026):
+	/// no `SHTTY` there any more, so `read` changes no terminal mode.
+	pub closed:     bool,
+}
+
+impl OwnFds {
+	/// Whether it holds nothing.
+	pub const fn is_empty(&self) -> bool {
+		self.shtty.is_none()
+			&& self.shin.is_none()
+			&& self.shin_after.is_none()
+			&& self.sources.is_empty()
+			&& self.moved.is_empty()
+			&& !self.closed
+	}
+
+	/// The ones the fd table holds (`SHIN`, the `ztcp` listeners): what a
+	/// `closem` takes out of it.
+	pub fn table_fds(&self) -> impl Iterator<Item = i32> + '_ {
+		self.shin.into_iter().chain(self.moved.iter().copied())
+	}
+
+	/// Whether `fd` is one of them.
+	pub fn holds(&self, fd: i32) -> bool {
+		self.shtty == Some(fd)
+			|| self.shin == Some(fd)
+			|| self.sources.iter().any(|&(_, s)| s == Some(fd))
+			|| self.moved.contains(&fd)
+	}
+}
+
 /// A vproc's zsh state ([`Vproc::zsh`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VprocZsh {
@@ -533,6 +593,11 @@ pub struct VprocZsh {
 	/// serialized: a pty is a host object, lost on restore like the host fds.
 	#[serde(skip)]
 	pub ctty:               Ctty,
+	/// zsh's own descriptors at 10 and above ([`OwnFds`]). A subshell keeps
+	/// them; a builtin zsh forked closes them, and a zpty command has only
+	/// its terminal's.
+	#[serde(default)]
+	pub own_fds:            OwnFds,
 	/// zsh/curses' state (ncurses' screen and zsh's window table) once
 	/// `zcurses init` ran; a subshell starts with a copy, as a zsh fork has
 	/// its own.
@@ -616,6 +681,7 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.own_fds.is_empty()
 	}
 }
 
