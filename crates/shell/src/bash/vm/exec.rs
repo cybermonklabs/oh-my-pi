@@ -2656,7 +2656,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		if let Some(rare) = vp.rare.as_deref_mut() {
 			while let Some((saved_at, saved)) = rare.trap_pipestatus.pop_if(|(s, _)| *s >= at) {
 				if saved_at == at {
-					vp.pipestatus = saved;
+					drop(saved);
 				}
 			}
 		}
