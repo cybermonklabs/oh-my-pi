@@ -10611,7 +10611,8 @@ fn always_end(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 			Some(TryEnd::Break { n, cont }) => {
 				let z = vp.zsh_state();
 				z.errflag = flags.bits_u8();
-				z.pending_break = Some((n, cont));
+				// MUTANT: the break is dropped.
+				let _ = (n, cont);
 				Flow::Discard(rec.status)
 			},
 			None => {
