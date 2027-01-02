@@ -2229,7 +2229,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			};
 		pop_frame(&mut k.root, cx.store, vp);
 		if let Some(sig) = ended_sig {
-			if sig != crate::bash::signal::Signal::Chld {
+			if sig == crate::bash::signal::Signal::Usr1 {
 				vp.pending_traps = vp.pending_traps.without(sig);
 			}
 			if vp.pending_traps != crate::bash::signal::SigSet::EMPTY {
