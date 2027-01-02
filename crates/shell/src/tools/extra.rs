@@ -65,7 +65,7 @@ use super::{Child, ToolConfig, Turn, signal_os};
 use crate::{
 	bash::{
 		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script,
-		ShellApi, SigTarget, Signal, ToolCall, VprocSel, names_a_path,
+		ShellApi, SigTarget, Signal, ToolCall, VprocSel,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -755,7 +755,7 @@ impl Lookup {
 		if has_separator(name) {
 			// A path runs as written, as the shell runs it: no `PATHEXT`
 			// spelling.
-			return match executable(at_cwd(cwd, name), cwd, &[]) {
+			return match executable(cwd.join(name), cwd, &[]) {
 				Some(Candidate::Runs(path)) => Ok(path),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
@@ -769,9 +769,7 @@ impl Lookup {
 		};
 		let mut denied = false;
 		for dir in std::env::split_paths(self.path_for(changes)) {
-			// A drive-relative entry (`C:bin`) is at the shell's directory,
-			// as the shell's own search reads it.
-			match executable(at_cwd(cwd, dir.as_os_str()).join(name), cwd, &extensions) {
+			match executable(cwd.join(dir).join(name), cwd, &extensions) {
 				Some(Candidate::Runs(path)) => return Ok(path),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
@@ -854,10 +852,9 @@ pub(super) enum Builtin {
 	Added,
 }
 
-/// Whether `name` names a path, so no `PATH` search finds it: as for any
-/// command name ([`names_a_path`]).
 fn has_separator(name: &OsStr) -> bool {
-	names_a_path(name.as_encoded_bytes(), Platform::current())
+	let bytes = name.as_encoded_bytes();
+	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
 }
 
 /// `name` at `cwd`, the shell's working directory, as the shell reads it

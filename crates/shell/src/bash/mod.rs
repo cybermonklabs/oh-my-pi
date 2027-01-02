@@ -108,7 +108,6 @@ pub use crate::bash::{
 	term::{CtlChar, Pty, SetWhen, Shtty, TermFlag, Terminal, Termios},
 	vm::{
 		Budget, CallOutcome, ControlHandle, Cx, ExecRefusal, IoPoll, Profile, RunStdio, Script,
-		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, absolute_on, drive_relative,
-		names_a_path, vproc_layout, windows_drive,
+		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
 	},
 };
