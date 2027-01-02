@@ -136,9 +136,8 @@ async function listMcpResources(
 	const catalogs = await untilAborted(signal, async () => {
 		await mcpManager.waitForPendingConnections();
 		await loadConnectedCatalogs(mcpManager);
-		return mcpManager.getResourceCatalogsAsync();
 	});
-	const available = formatAvailableResources(catalogs);
+	const available = formatAvailableResources(await mcpManager.getResourceCatalogsAsync());
 	const content = `MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):\n${available}`;
 	return {
 		url: url.href,
