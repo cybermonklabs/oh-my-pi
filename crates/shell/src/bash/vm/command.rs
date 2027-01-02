@@ -5314,7 +5314,10 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			// zsh checks the last signal as the wait wakes, before it looks
 			// at its child (`waitforpid`, `zwaitjob`): a trapped one whose trap
 			// ran inside the wait ends it, whether or not the child ended.
-			if let Some(status) = zsh_wait_interrupted(k, vp, cx) {
+			let ended = st(vp).wait_for.first().is_some_and(|&v| {
+				!matches!(k.proc_state(cx.store, v), Some(super::ProcState::Running))
+			});
+			if let Some(status) = zsh_wait_interrupted(k, vp, cx).filter(|_| !ended) {
 				last = status;
 				st(vp).wait_for.clear();
 			}
