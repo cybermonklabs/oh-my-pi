@@ -1912,7 +1912,7 @@ impl Kernel {
 			);
 			if parsing
 				&& matches!(diag, Diag::Syntax { .. } | Diag::SyntaxContext { .. } | Diag::Eval { .. })
-				&& callstack::held_line(vp).is_some()
+				&& false
 			{
 				zline = i64::from(line);
 			}
