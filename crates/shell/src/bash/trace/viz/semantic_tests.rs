@@ -30,7 +30,7 @@ struct Fixture {
 /// One announced unit compiled from `command`, whose spans index `bytes`.
 fn unit(engine: &Engine, bytes: &[u8], command: CompleteCommand) -> Unit {
 	let at = command.span.lo;
-	let (lowered, _) = engine.compile(command, bytes, ModeId::Bash, Features::NONE, true);
+	let (lowered, _) = engine.compile(command, bytes, ModeId::Bash, Features::NONE, true, 0);
 	let parents = crate::bash::trace::nodes::parents(&lowered.nodes);
 	let nodes = lowered
 		.nodes

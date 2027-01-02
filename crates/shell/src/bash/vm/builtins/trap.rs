@@ -16,12 +16,7 @@ use crate::bash::{
 	diag::Diag,
 	signal::Signal,
 	store::{Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
-	vm::{
-		Kernel,
-		exec::mode_of,
-		proc::{FrameKind, ScriptKind, Vproc},
-		quote, state, untrapped,
-	},
+	vm::{Kernel, exec::mode_of, proc::Vproc, quote, state, untrapped},
 };
 
 fn key(spec: &[u8], platform: crate::bash::ids::Platform) -> Option<TrapKey> {
@@ -789,21 +784,8 @@ pub(super) fn trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			ctx.vp.async_ignored = ctx.vp.async_ignored.without(sig);
 		}
 		let record = effective.map(|action| Record::Trap { mode: mode_of(ctx.vp), action });
-		// The innermost function (for DEBUG also `.` file) and the vproc
-		// now run it as their own rather than an inherited trap.
+		// The vproc now runs it as its own rather than an inherited trap.
 		ctx.vp.own_traps = ctx.vp.own_traps.with(key);
-		if let Some(frame) = ctx.vp.frames.iter_mut().rev().find(|f| {
-			matches!(f.kind, FrameKind::Function { .. })
-				|| (key == TrapKey::Debug
-					&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Source, .. }))
-		}) {
-			match key {
-				TrapKey::Debug => frame.debug_trap_local = true,
-				TrapKey::Err => frame.err_trap_local = true,
-				TrapKey::Return => frame.return_trap_local = true,
-				TrapKey::Exit | TrapKey::Signal(_) => {},
-			}
-		}
 		let has_action = matches!(&record, Some(Record::Trap { action, .. }) if !action.is_empty());
 		if has_action {
 			ctx.k.pseudo_traps.note(key);

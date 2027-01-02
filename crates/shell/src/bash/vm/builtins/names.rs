@@ -78,7 +78,8 @@ impl AliasLookup for Aliases {
 }
 
 /// The aliases in effect for the next parse: `None` when alias expansion
-/// is off (`expand_aliases` unset outside POSIX mode) or none are defined.
+/// is off (`expand_aliases` unset: posix mode turns it on, and `shopt -u`
+/// turns it off again) or none are defined.
 ///
 /// An alias of a name the host puts before functions and aliases
 /// ([`Host::preempts_functions`](crate::bash::Host::preempts_functions)) is
@@ -91,8 +92,7 @@ pub fn alias_table(
 	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		return zsh_alias_table(k, cx, vp);
 	}
-	let on = state::option(&mut k.root, cx.store, vp, OptId::ExpandAliases)?
-		|| state::option(&mut k.root, cx.store, vp, OptId::Posix)?;
+	let on = state::option(&mut k.root, cx.store, vp, OptId::ExpandAliases)?;
 	if !on {
 		return Ok(None);
 	}

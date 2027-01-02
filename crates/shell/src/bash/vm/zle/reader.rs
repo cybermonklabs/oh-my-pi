@@ -1270,6 +1270,16 @@ impl Reader {
 	/// End of input at the prompt (zsh's top level after `loop()`).
 	fn eof(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<WaitKey> {
 		let zsh = vp.mode.dialect() == Dialect::Zsh;
+		// bash: input that ends inside a command (a `PS2` line) goes to the
+		// parser as it is, which reports the construct left open (`unexpected
+		// EOF while looking for matching`, `unexpected end of file`); the
+		// shell then ends with that error's status.
+		if !zsh && self.cont {
+			if let Some(FrameKind::Script { stdin, .. }) = vp.frames.last_mut().map(|f| &mut f.kind) {
+				*stdin = false;
+			}
+			return None;
+		}
 		let ignoreeof = if zsh {
 			isset(k, cx, vp, ZshOpt::Ignoreeof)
 		} else {
@@ -1311,27 +1321,37 @@ impl Reader {
 				return None;
 			}
 		}
+		// bash `handle_eof_input_unit`: `exit_builtin`, which prints `exit`
+		// (`logout` in a login shell) before it checks the jobs.
+		if !zsh {
+			let login =
+				state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::LoginShell)
+					.unwrap_or(false);
+			let word = if login { "logout\n" } else { "exit\n" };
+			vp.out.push_back(PendingWrite::new(2, BString::from(word)));
+		}
 		if jobctl::check_before_exit(k, cx, vp) {
 			return None;
 		}
 		// zsh `zexit`: `.zlogout` here; `zshexit` runs where the shell's
-		// input ends, after the `EXIT` trap (`vm/zsh/zexit.rs`).
-		if zsh {
-			self.phase = Phase::Logout(0);
-			return self.step(k, cx, vp, false, Vec::new());
-		}
-		end_input(vp);
-		None
+		// input ends, after the `EXIT` trap (`vm/zsh/zexit.rs`). bash's
+		// `exit_builtin`: `~/.bash_logout` ([`Self::bash_logout`]).
+		self.phase = Phase::Logout(0);
+		self.step(k, cx, vp, false, Vec::new())
 	}
 
-	/// zsh `zexit`'s logout files for a login shell with `RCS`:
-	/// `$ZDOTDIR/.zlogout` (else `~/.zlogout`), then `/etc/zlogout` with
-	/// `GLOBAL_RCS`; then input ends.
+	/// The logout files at the end of input, file `i` first. zsh `zexit`'s
+	/// for a login shell with `RCS`: `$ZDOTDIR/.zlogout` (else
+	/// `~/.zlogout`), then `/etc/zlogout` with `GLOBAL_RCS`; bash's
+	/// [`Self::bash_logout`]. Then input ends.
 	fn logout(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, i: u8) -> Option<WaitKey> {
 		if let Some((_, status)) = self.running.take() {
 			vp.status = status;
 		}
 		self.logged_out = true;
+		if vp.mode.dialect() != Dialect::Zsh {
+			return self.bash_logout(k, cx, vp, i);
+		}
 		let login = isset(k, cx, vp, ZshOpt::Login) && isset(k, cx, vp, ZshOpt::Rcs);
 		let file: Option<BString> = match i {
 			0 if login => {
@@ -1365,6 +1385,58 @@ impl Reader {
 		}
 		self.phase = Phase::Logout(i + 1);
 		self.logout(k, cx, vp, i + 1)
+	}
+
+	/// bash's `bash_logout` from `exit_builtin` at the end of input (file
+	/// `i` 0): a login shell, not a subshell, sources `~/.bash_logout` once
+	/// (as the `exit` builtin does, [`MiscKey::LoggedOut`]); input then ends
+	/// with the status the shell had before the file.
+	fn bash_logout(
+		&mut self,
+		k: &mut Kernel,
+		cx: &mut Cx<'_>,
+		vp: &mut Vproc,
+		i: u8,
+	) -> Option<WaitKey> {
+		let login = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::LoginShell)
+			.unwrap_or(false);
+		let path = (i == 0
+			&& login
+			&& !crate::bash::vm::nested::in_subshell(cx.store, vp)
+			&& matches!(state::record(cx.store, vp, Key::Misc(MiscKey::LoggedOut)), Ok(None)))
+		.then(|| scalar(k, cx, vp, b"HOME"))
+		.flatten()
+		.map(|mut home| {
+			home.extend_from_slice(b"/.bash_logout");
+			home
+		});
+		if let Some(path) = path {
+			let probe = Probe::Read { path: path.clone() };
+			match probe::perform(k, cx, vp, &mut self.sc, &probe) {
+				Err(key) => return Some(key),
+				Ok(ProbeResult::Bytes(Ok(text))) => {
+					self.sc.recycle();
+					state::store_record(
+						&mut k.root,
+						cx.store,
+						vp,
+						crate::bash::store::KeyBuf::Misc(MiscKey::LoggedOut),
+						Some(Record::Misc(BString::from("1"))),
+					);
+					self.phase = Phase::Logout(1);
+					let depth = vp.frames.len();
+					crate::bash::vm::exec::push_script(vp, &text, 1, ScriptKind::Source);
+					k.emit_op(cx, vp, 0, crate::bash::event::EventData::SourceEnter {
+						path: path.as_bstr(),
+					});
+					self.running = Some((depth, vp.status));
+					return None;
+				},
+				Ok(_) => self.sc.recycle(),
+			}
+		}
+		end_input(vp);
+		None
 	}
 }
 

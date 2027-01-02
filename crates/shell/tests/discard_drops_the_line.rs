@@ -31,9 +31,8 @@
 //! takes the last trap's, gives a `$( )` forked in `eval` status 1 in a
 //! script, and crashes where a function's `time` meets a list for an
 //! element in a script. bash 5.2.21 names the error of a function in a
-//! `-c` string `environment: line 1:`, and bash names an error in a `.`
-//! file by the file where pi-shell names the shell; the rows print every
-//! error as `SH: …`.
+//! `-c` string `environment: line 1:`; the rows print every error as
+//! `SH: …`.
 
 #![cfg(unix)]
 
