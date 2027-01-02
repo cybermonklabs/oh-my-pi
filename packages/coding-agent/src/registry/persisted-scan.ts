@@ -9,7 +9,7 @@ import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
-import { modelRoleOf } from "../session/session-entries";
+import { modelRoleOf, SESSION_TITLE_SLOT_BYTES } from "../session/session-entries";
 import { sessionIdFromContent } from "../session/session-header-id";
 import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
@@ -22,6 +22,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import { parseTitleSlotLine } from "../session/session-title-slot";
 import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -426,6 +427,221 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 		.map(name => path.join(dir, name));
 }
 
+/** What the Hub shows of a transcript, gathered from its first records by {@link visit} until it returns false. */
+class MetadataRecords {
+	createdAt: number | undefined;
+	activity: string | undefined;
+	history: AgentHistorySummary = {};
+	hasSessionInit = false;
+	hasConversation = false;
+	ranElsewhere = false;
+
+	visit = (entry: unknown): boolean | undefined => {
+		const record = recordOf(entry);
+		if (!record) return;
+		if (record.type === "session") {
+			this.createdAt ??= timestampOf(record.timestamp);
+			return;
+		}
+		if (record.type === "model_change") {
+			if (typeof record.model === "string") this.history.resolvedModel = record.model;
+			const role = modelRoleOf(typeof record.role === "string" ? record.role : undefined);
+			if (role) this.history.modelRole = role;
+			if (typeof record.resolvedModelIsFallback === "boolean") {
+				this.history.resolvedModelIsFallback = record.resolvedModelIsFallback;
+			}
+			return;
+		}
+		if (record.type === "message" || record.type === "custom_message") {
+			this.hasConversation = true;
+			return;
+		}
+		if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
+			this.ranElsewhere = true;
+			return;
+		}
+		if (record.type !== "session_init") return;
+		this.hasSessionInit = true;
+		this.createdAt ??= timestampOf(record.timestamp);
+		if (typeof record.task === "string") this.activity = summarizePersistedTask(record.task);
+		const systemPrompt = Array.isArray(record.systemPrompt) ? record.systemPrompt.join("\n\n") : record.systemPrompt;
+		const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
+		this.history = {
+			...this.history,
+			...inferred,
+			agent: typeof record.agent === "string" ? record.agent : inferred.agent,
+			modelRole:
+				typeof record.modelRole === "string" ? record.modelRole : (this.history.modelRole ?? inferred.modelRole),
+			resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : this.history.resolvedModel,
+			readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
+		};
+		return false;
+	};
+}
+
+/**
+ * What `head`, the first `prefixBytes` of a transcript as stored ({@link SessionStorage.readStoredHeads}: a byte order
+ * mark kept, no title laid over it), tells of its {@link MetadataRecords}, visited as {@link visitPersistedRecords}
+ * visits the transcript's stream. The stream lays the slot of a stored title over the first
+ * {@link SESSION_TITLE_SLOT_BYTES} stored bytes and drops a byte order mark; over a stored title slot, the slot it lays
+ * changes no line. So the head stands for the stream only when it starts with a title slot, as every transcript a
+ * session writes does: undefined otherwise, and the scan reads the transcript itself when it takes it. The records,
+ * once the lines the head holds settle them (a `session_init`, or as many records as a scan visits): an append does
+ * not change them. `"larger"` when the head ends before that and a larger head may settle them. Undefined as well when
+ * the whole transcript does not settle them yet (a spawn's header, whose `session_init` is still to come).
+ */
+function metadataFromHead(head: string, prefixBytes: number): MetadataRecords | "larger" | undefined {
+	const slotEnd = head.indexOf("\n");
+	if (
+		slotEnd === -1 ||
+		Buffer.byteLength(head.slice(0, slotEnd + 1)) !== SESSION_TITLE_SLOT_BYTES ||
+		parseTitleSlotLine(head.slice(0, slotEnd)) === undefined
+	) {
+		return undefined;
+	}
+	const records = new MetadataRecords();
+	// A window shorter than asked holds the whole transcript.
+	const whole = Buffer.byteLength(head) < prefixBytes;
+	for (let start = 0, visited = 0; visited < MAX_METADATA_LINES;) {
+		const end = head.indexOf("\n", start);
+		if (end === -1 && !whole) return "larger";
+		const entry = tryParseJson(end === -1 ? head.slice(start) : head.slice(start, end));
+		// A blank line is not a transcript record.
+		if (entry != null) {
+			visited++;
+			if (records.visit(entry) === false) return records;
+		}
+		if (end === -1) return undefined;
+		start = end + 1;
+	}
+	return records;
+}
+
+/** Bytes of each transcript head read together for its metadata, then of a head that did not settle it. */
+const METADATA_HEAD_BYTES = [128 * 1024, 1024 * 1024] as const;
+/** Heads read at once: a SQL store reads them in one statement. */
+const METADATA_HEAD_BATCH = 100;
+/** Bytes of heads one read asks for at most: the larger heads of a batch are read a few at a time. */
+const METADATA_HEAD_READ_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Transcript metadata read ahead from heads that a storage reads many at a time ({@link SessionStorage.readStoredHeads}),
+ * so a scan costs a statement per batch of transcripts, not several per transcript. The batch a scan's first miss
+ * reads is that transcript and the ones the scan takes after it that the registry does not hold from the same file
+ * yet and that the scan may not skip as a Vibe child's. A transcript whose head does not settle its metadata is read
+ * again with a larger head, with the others that did not ({@link METADATA_HEAD_READ_BYTES} of heads a read), and then
+ * alone by the scan. So is one this storage wrote between the read ahead and the scan taking it: each write of a
+ * storage gives the transcript a new modification time, so a spawn that writes its stub over a transcript shows. A
+ * storage learns of another process's write only when it refreshes its index: the scan takes a transcript that
+ * process wrote after the read ahead as it was when read, as it does one that process writes just after the scan reads
+ * it alone.
+ */
+class MetadataHeads {
+	/** Each transcript read ahead and not taken yet, with the batch that reads it. */
+	readonly #pending = new Map<string, Promise<Map<string, MetadataRecords>>>();
+	/** The stamp of each transcript read ahead and not taken yet, from before the read. */
+	readonly #stamps = new Map<string, string | undefined>();
+	readonly #position = new Map<string, number>();
+
+	/**
+	 * `files` are the transcripts in the order the scan takes them; `held` gives the transcripts the registry holds
+	 * from this storage, whose metadata the scan does not read; `skip` tells a transcript the scan may skip unread (a
+	 * Vibe child's, or one nested under it); `stamp` gives a transcript's size and modification time.
+	 */
+	constructor(
+		readonly files: readonly string[],
+		readonly readHeads: (paths: readonly string[], prefixBytes: number) => Promise<Map<string, string>>,
+		readonly held: () => ReadonlySet<string | null>,
+		readonly skip: (file: string) => boolean,
+		readonly stamp: (file: string) => string | undefined,
+	) {
+		for (let index = 0; index < files.length; index++) this.#position.set(files[index]!, index);
+	}
+
+	/** The metadata read ahead for `sessionFile`; undefined when the scan must read its records itself. */
+	async take(sessionFile: string): Promise<MetadataRecords | undefined> {
+		if (!this.#pending.has(sessionFile)) {
+			const held = this.held();
+			const batch = [sessionFile];
+			const from = (this.#position.get(sessionFile) ?? this.files.length) + 1;
+			for (let next = from; next < this.files.length && batch.length < METADATA_HEAD_BATCH; next++) {
+				const file = this.files[next]!;
+				if (!this.#pending.has(file) && !held.has(file) && !this.skip(file)) batch.push(file);
+			}
+			for (const file of batch) this.#stamps.set(file, this.stamp(file));
+			const read = this.#read(batch);
+			for (const file of batch) this.#pending.set(file, read);
+		}
+		const read = this.#pending.get(sessionFile)!;
+		const stamp = this.#stamps.get(sessionFile);
+		this.#pending.delete(sessionFile);
+		this.#stamps.delete(sessionFile);
+		const records = (await read).get(sessionFile);
+		// A transcript this storage wrote since the read ahead began is read again: a rewrite can change what its head held.
+		return stamp !== undefined && stamp === this.stamp(sessionFile) ? records : undefined;
+	}
+
+	/** Never rejects: a transcript it could not settle is read alone by the scan, which surfaces a lasting fault. */
+	async #read(files: readonly string[]): Promise<Map<string, MetadataRecords>> {
+		const settled = new Map<string, MetadataRecords>();
+		let unsettled = files;
+		try {
+			for (const prefixBytes of METADATA_HEAD_BYTES) {
+				const larger: string[] = [];
+				const perRead = Math.max(1, Math.floor(METADATA_HEAD_READ_BYTES / prefixBytes));
+				for (let from = 0; from < unsettled.length; from += perRead) {
+					const some = unsettled.slice(from, from + perRead);
+					const heads = await this.readHeads(some, prefixBytes);
+					for (const file of some) {
+						const head = heads.get(file);
+						const found = head === undefined ? undefined : metadataFromHead(head, prefixBytes);
+						if (found === "larger") larger.push(file);
+						else if (found) settled.set(file, found);
+					}
+				}
+				unsettled = larger;
+				if (unsettled.length === 0) break;
+			}
+		} catch {
+			// What the read settled before the fault stands; the scan reads the rest alone.
+		}
+		return settled;
+	}
+}
+
+/**
+ * The subagent transcripts of `storage` under `dir` in the order {@link registerPersistedSubagentsFromDir} takes them:
+ * each directory's in listing order, each followed by the ones nested under it. It lists and reads no transcript.
+ * `lineage` gets the ids of each transcript and of the ones it nests under, outermost first.
+ */
+function scanOrder(
+	storage: SessionStorage,
+	dir: string,
+	lineage: Map<string, readonly string[]>,
+	ids: readonly string[] = [],
+	seen = new Set<string>(),
+): string[] {
+	const resolvedDir = path.resolve(dir);
+	if (seen.has(resolvedDir)) return [];
+	seen.add(resolvedDir);
+	let entries: string[];
+	try {
+		entries = storage.listFilesSync(dir, "*.jsonl");
+	} catch {
+		// The scan meets the same fault when it lists the directory, and handles it there.
+		return [];
+	}
+	const files: string[] = [];
+	for (const file of entries) {
+		const name = childKeyName(resolvedDir, file, 1);
+		if (!name || !isSubSessionTranscriptName(name)) continue;
+		const chain = [...ids, name.slice(0, -".jsonl".length)];
+		lineage.set(file, chain);
+		files.push(file, ...scanOrder(storage, file.slice(0, -".jsonl".length), lineage, chain, seen));
+	}
+	return files;
+}
+
 /**
  * Whether what lies beside a subagent's transcript in `storage` (its output, its patches) is a local file: for a
  * transcript that is a local file (no custom store), and for one a key-indexed store (SQL, Redis) holds, since such a
@@ -451,11 +667,14 @@ async function localDirEntries(dir: string): Promise<readonly fs.Dirent[]> {
  * Read only the small session prefix needed by the Hub. A subagent's first
  * `session_init` is written before its conversation, so this never walks a
  * multi-megabyte historical transcript just to populate one roster row.
+ * `readAhead` is what {@link MetadataHeads} read for it; without it, the
+ * transcript's records are read here.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
 	storage?: SessionStorage,
+	readAhead?: Promise<MetadataRecords | undefined>,
 ): Promise<PersistedAgentMetadata> {
 	// Settle immediately instead of leaving a rejecting promise pending while
 	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
@@ -478,69 +697,20 @@ async function readPersistedAgentMetadata(
 	const artifactFiles = hasLocalSidecars(storage)
 		? Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()])
 		: [false, false];
-	let createdAt: number | undefined;
-	let activity: string | undefined;
-	let history: AgentHistorySummary = {};
-	let hasSessionInit = false;
-	let hasConversation = false;
-	let ranElsewhere = false;
-	try {
-		await visitPersistedRecords(
-			sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				if (record.type === "session") {
-					createdAt ??= timestampOf(record.timestamp);
-					return;
-				}
-				if (record.type === "model_change") {
-					if (typeof record.model === "string") history.resolvedModel = record.model;
-					const role = modelRoleOf(typeof record.role === "string" ? record.role : undefined);
-					if (role) history.modelRole = role;
-					if (typeof record.resolvedModelIsFallback === "boolean") {
-						history.resolvedModelIsFallback = record.resolvedModelIsFallback;
-					}
-					return;
-				}
-				if (record.type === "message" || record.type === "custom_message") {
-					hasConversation = true;
-					return;
-				}
-				if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
-					ranElsewhere = true;
-					return;
-				}
-				if (record.type !== "session_init") return;
-				hasSessionInit = true;
-				createdAt ??= timestampOf(record.timestamp);
-				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
-				const systemPrompt = Array.isArray(record.systemPrompt)
-					? record.systemPrompt.join("\n\n")
-					: record.systemPrompt;
-				const inferred = typeof systemPrompt === "string" ? inferBundledAgent(systemPrompt) : {};
-				history = {
-					...history,
-					...inferred,
-					agent: typeof record.agent === "string" ? record.agent : inferred.agent,
-					modelRole:
-						typeof record.modelRole === "string" ? record.modelRole : (history.modelRole ?? inferred.modelRole),
-					resolvedModel: typeof record.resolvedModel === "string" ? record.resolvedModel : history.resolvedModel,
-					readOnly: typeof record.readOnly === "boolean" ? record.readOnly : inferred.readOnly,
-				};
-				return false;
-			},
-			{ maxRecords: MAX_METADATA_LINES },
-			storage,
-		);
-	} catch (error) {
-		// Malformed and truncated records are skipped in-band by the stream
-		// visitor, so the only errors reaching this catch are filesystem
-		// faults. ENOENT races degrade to an incomplete record; transient
-		// faults (EACCES/EMFILE/EIO) surface so the roster latch drops and the
-		// next call retries. A readable transcript with a malformed metadata
-		// prefix still yields what it can.
-		if (isFilesystemError(error)) throw error;
+	let records = await readAhead;
+	if (!records) {
+		records = new MetadataRecords();
+		try {
+			await visitPersistedRecords(sessionFile, records.visit, { maxRecords: MAX_METADATA_LINES }, storage);
+		} catch (error) {
+			// Malformed and truncated records are skipped in-band by the stream
+			// visitor, so the only errors reaching this catch are filesystem
+			// faults. ENOENT races degrade to an incomplete record; transient
+			// faults (EACCES/EMFILE/EIO) surface so the roster latch drops and the
+			// next call retries. A readable transcript with a malformed metadata
+			// prefix still yields what it can.
+			if (isFilesystemError(error)) throw error;
+		}
 	}
 	const [statResult, [hasOutput, hasPatch]] = await Promise.all([stat, artifactFiles]);
 	// A transient stat fault surfaces now that both reads have settled; ENOENT
@@ -548,13 +718,13 @@ async function readPersistedAgentMetadata(
 	if (statResult.error !== undefined) throw statResult.error;
 	const file = statResult.file;
 	return {
-		activity,
-		createdAt: createdAt ?? file?.birthtimeMs,
+		activity: records.activity,
+		createdAt: records.createdAt ?? file?.birthtimeMs,
 		lastActivity: file?.mtimeMs,
-		incomplete: !hasSessionInit && !hasConversation,
-		ranElsewhere,
+		incomplete: !records.hasSessionInit && !records.hasConversation,
+		ranElsewhere: records.ranElsewhere,
 		history: {
-			...history,
+			...records.history,
 			...(hasOutput ? { outputPath } : {}),
 			...(hasPatch ? { patchPath } : {}),
 			...(nestedPatchPaths.length > 0 ? { nestedPatchPaths: [...nestedPatchPaths] } : {}),
@@ -755,6 +925,38 @@ async function readPersistedVibeChildIds(
 	return (await next).ids;
 }
 
+/** A session manager as this process holds it: a registry ref's handle narrows it to {@link AgentSessionHandle}. */
+interface LiveSessionManager {
+	getSessionFile(): string | undefined;
+	getEntriesView?(): readonly unknown[];
+	getStorage?(): SessionStorage;
+}
+
+/**
+ * Vibe child ids from the entries of the session this process runs on `sessionFile`, if it runs one. The writer's
+ * entries hold every record the transcript stores and any it has not stored yet (`hydratePersistedSubagents` trusts
+ * them too), so a lookup need not read a root transcript of hundreds of MB. Undefined when no session here writes
+ * `sessionFile` to `storage`: the scan then reads the stored transcript.
+ */
+function liveVibeChildIds(
+	registry: AgentRegistryApi,
+	sessionFile: string,
+	storage: SessionStorage | undefined,
+): (() => ReadonlySet<string>) | undefined {
+	// A store keeps keys as given: `V.jsonl` and `./V.jsonl` are two transcripts there.
+	const key = (file: string) => (storage ? file : path.resolve(file));
+	const file = key(sessionFile);
+	for (const ref of registry.list()) {
+		const manager: LiveSessionManager | undefined = ref.session?.sessionManager;
+		const own = manager?.getSessionFile();
+		if (!manager?.getEntriesView || !manager.getStorage || !own || key(own) !== file) continue;
+		if (customSessionStorage(manager.getStorage()) !== storage) continue;
+		const entries = manager.getEntriesView.bind(manager);
+		return () => persistedVibeChildIds(entries());
+	}
+	return undefined;
+}
+
 export async function scanPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string,
@@ -764,14 +966,25 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	const storage = customSessionStorage(options.storage);
 	if (!shouldContinue()) return;
-	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
+	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not
+	// hold yet, and not at all while this process writes it.
 	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
-	const vibeOwned = () =>
-		(vibeOwnedIds ??= options.vibeChildIds
-			? Promise.resolve(options.vibeChildIds())
+	// The Vibe child ids once read: the heads read ahead leave out the transcripts the scan skips as theirs.
+	let vibeIdsRead: ReadonlySet<string> | undefined;
+	const vibeOwned = () => {
+		if (vibeOwnedIds) return vibeOwnedIds;
+		const known = options.vibeChildIds ?? liveVibeChildIds(registry, sessionFile, storage);
+		const ids: Promise<ReadonlySet<string>> = known
+			? Promise.resolve(known())
 			: storage
 				? retryRacedRead(() => readStoredVibeChildIds(sessionFile, shouldContinue, storage))
-				: readPersistedVibeChildIds(sessionFile, shouldContinue));
+				: readPersistedVibeChildIds(sessionFile, shouldContinue);
+		vibeOwnedIds = ids.then(read => {
+			vibeIdsRead = read;
+			return read;
+		});
+		return vibeOwnedIds;
+	};
 	const root = sessionFile.slice(0, -6);
 	// A fork, or a session that moved to a sibling file, copies its children here in the background: a part of them
 	// listed now would settle as the whole roster.
@@ -783,6 +996,7 @@ export async function scanPersistedSubagents(
 		await storage.refresh?.({ ...scope, paths: [sessionFile] });
 		await storage.load?.(scope);
 	}
+	if (!shouldContinue()) return;
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined =
 		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
@@ -794,6 +1008,33 @@ export async function scanPersistedSubagents(
 				? Promise.resolve(scanner?.history?.rootSessionId)
 				: readPersistedHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
+	const readHeads = storage?.readStoredHeads?.bind(storage);
+	const lineage = new Map<string, readonly string[]>();
+	const heads =
+		storage && readHeads
+			? new MetadataHeads(
+					scanOrder(storage, root, lineage),
+					readHeads,
+					() => {
+						const held = new Set<string | null>();
+						for (const ref of registry.list())
+							if (agentTranscriptStorage(ref) === storage) held.add(ref.sessionFile);
+						return held;
+					},
+					file => {
+						const vibe = vibeIdsRead;
+						return vibe !== undefined && (lineage.get(file) ?? []).some(id => vibe.has(id));
+					},
+					file => {
+						try {
+							const stat = storage.statSync(file);
+							return `${stat.size}:${stat.mtimeMs}`;
+						} catch {
+							return undefined;
+						}
+					},
+				)
+			: undefined;
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
@@ -807,6 +1048,7 @@ export async function scanPersistedSubagents(
 		options.rootParentId !== undefined,
 		options.owned,
 		options.onCopiedRef,
+		heads,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
@@ -897,6 +1139,7 @@ async function registerPersistedSubagentsFromDir(
 	scoped: boolean,
 	owned?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	heads?: MetadataHeads,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	let entries: readonly (fs.Dirent | string)[];
@@ -1059,9 +1302,15 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
+			const readAhead = heads?.take(sessionFile);
 			const [metadata, rootId] = await Promise.all([
 				retryRacedRead(async () =>
-					readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
+					readPersistedAgentMetadata(
+						sessionFile,
+						nestedPatchFilesFor(dir, name, await sidecarEntries()),
+						storage,
+						readAhead,
+					),
 				),
 				rootSessionId(),
 			]);
@@ -1122,6 +1371,7 @@ async function registerPersistedSubagentsFromDir(
 				scoped,
 				owned,
 				onCopiedRef,
+				heads,
 			);
 		}
 	}
