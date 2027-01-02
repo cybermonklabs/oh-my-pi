@@ -743,6 +743,59 @@ describe("session id rows", () => {
 		);
 	}
 
+	it.skipIf(!POSTGRES_URL)(
+		"refuses to start on PostgreSQL, with createTable on too, on an id table without its session_id index whose index name an index on path holds: the build of the index makes nothing there, so start-up looks for the index again",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+			const ids = `${db.table}_ids`;
+			await db.open({ load: false });
+			await db.sql(`DROP INDEX ${db.table}_sid`);
+			await db.sql(`CREATE INDEX ${db.table}_sid ON ${ids} (path)`);
+			const refusal = new RegExp(`${ids}\\S* has no index on column session_id`);
+			// The control: a store that makes no tables refuses these tables.
+			await expect(db.open({ createTable: false, load: false })).rejects.toThrow(refusal);
+			// `CREATE INDEX IF NOT EXISTS ${db.table}_sid` does nothing where that name is taken.
+			await expect(db.open({ createTable: true, load: false })).rejects.toThrow(refusal);
+			const definitions = await db.sql("SELECT indexdef FROM pg_catalog.pg_indexes WHERE tablename = @1", [ids]);
+			expect(definitions.some(row => /\(session_id\)/.test(String(row.indexdef)))).toBe(false);
+		},
+		60_000,
+	);
+
+	it.skipIf(!POSTGRES_URL)(
+		"refuses to start on PostgreSQL, with createTable on too, on an id table whose only session_id index a failed CREATE INDEX CONCURRENTLY left not valid: no read uses it, and its name keeps the build from making one",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+			const ids = `${db.table}_ids`;
+			await db.open({ load: false });
+			await db.sql(`DROP INDEX ${db.table}_sid`);
+			// Two paths of one session make a unique index on session_id fail; CONCURRENTLY leaves it behind.
+			await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES ('/a.jsonl', 'dup'), ('/b.jsonl', 'dup')`);
+			await expect(
+				db.sql(`CREATE UNIQUE INDEX CONCURRENTLY ${db.table}_sid ON ${ids} (session_id)`),
+			).rejects.toThrow();
+			const left = await db.sql(
+				"SELECT i.indisvalid AS valid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
+					"WHERE c.relname = @1",
+				[`${db.table}_sid`],
+			);
+			expect(left.map(row => row.valid)).toEqual([false]);
+			const refusal = new RegExp(`${ids}\\S* has no index on column session_id`);
+			await expect(db.open({ createTable: false, load: false })).rejects.toThrow(refusal);
+			await expect(db.open({ createTable: true, load: false })).rejects.toThrow(refusal);
+			// The control: with that index dropped, the store builds its own and starts.
+			await db.sql(`DROP INDEX ${db.table}_sid`);
+			await (await db.open({ createTable: true, load: false })).drain();
+			const built = await db.sql(
+				"SELECT i.indisvalid AS valid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
+					"WHERE c.relname = @1",
+				[`${db.table}_sid`],
+			);
+			expect(built.map(row => row.valid)).toEqual([true]);
+		},
+		60_000,
+	);
+
 	it.skipIf(!POSTGRES_URL || !POSTGRES_ADMIN_URL)(
 		"opens without the id table as a PostgreSQL login that may not make it, sending no statement it would refuse",
 		async () => {
