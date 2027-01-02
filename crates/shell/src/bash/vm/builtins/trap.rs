@@ -759,6 +759,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let now = zsh_parse_now(ctx)?;
 		match zsh_parse_trap(first, &now) {
 			Ok(cmds) => Some(zsh_parse_kept(now, &cmds)),
+			Err(_) if true => None,
 			Err(e) => {
 				// The parser's warning (`defining function based on alias`)
 				// comes first, as for any zsh parse error.
