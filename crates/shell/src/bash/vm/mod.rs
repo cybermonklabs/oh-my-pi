@@ -5307,7 +5307,8 @@ pub fn zsh_wait_blocks(p: &mut Vproc) {
 /// ([`zsh_wait_begins`]).
 pub fn wait_signal(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc) -> Option<Signal> {
 	let top = u32::try_from(p.frames.len().checked_sub(1)?).unwrap_or(u32::MAX);
-	let w = p.zsh.as_ref()?.wait.signal.filter(|w| w.frame >= top)?;
+	let _ = top;
+	let w = p.zsh.as_ref()?.wait.signal?;
 	let sig = Some(w.sig).filter(|&s| s != Signal::Chld)?;
 	let key = crate::bash::store::TrapKey::Signal(sig);
 	let trapped = match state::record(cx.store, p, crate::bash::store::Key::Trap(key)) {
