@@ -18,7 +18,6 @@
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import { customSessionStorage } from "../session/session-storage";
 import {
 	type ExecutorOptions,
 	type FollowUpTurnOptions,
@@ -32,7 +31,12 @@ import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
 import { bridgeIntegrationOptions } from "./services/integrations";
-import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
+import {
+	existingSubagentWorkerPool,
+	runsStayOnMain,
+	type SubagentWorker,
+	type SubagentWorkerPool,
+} from "./subagent-worker";
 
 /** This worker's link to main, once the executor thread service installed it. */
 let mainLink: WorkerThreadLink | undefined;
@@ -130,8 +134,7 @@ export async function runSubprocessPlaced(
 	options: ExecutorOptions,
 	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
-	// A custom backend can close over thread-local clients and synchronous hooks.
-	if (customSessionStorage(options.sessionStorage)) return runHere(options);
+	if (runsStayOnMain(options.sessionStorage)) return runHere(options);
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
 	try {
@@ -217,7 +220,7 @@ export async function revivePersistedPlaced(
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
 	wait?: AbortSignal,
 ): Promise<AgentSessionHandle> {
-	if (customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
+	if (runsStayOnMain(spec.sessionStorage)) return reviveHere(spec, expected);
 	const placement = await pool.acquire();
 	if (placement.worker && wait) {
 		if (wait.aborted) placement.release();
