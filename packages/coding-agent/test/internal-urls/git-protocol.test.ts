@@ -24,6 +24,10 @@ function git(cwd: string, ...args: string[]): string {
 		cwd,
 		env: {
 			...process.env,
+			// The user's and the system's git config stay out: a global tag.gpgsign turns each `git tag` into a signed tag,
+			// which fails without a message.
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_CONFIG_NOSYSTEM: "1",
 			GIT_AUTHOR_NAME: "Test Author",
 			GIT_AUTHOR_EMAIL: "test@example.com",
 			GIT_COMMITTER_NAME: "Test Author",
