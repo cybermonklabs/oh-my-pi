@@ -668,6 +668,12 @@ export interface BuildSystemPromptResult {
 	toolCommandCatalogNames?: readonly string[];
 	/** Tool catalog block 0 renders; undefined when omitted. */
 	toolCatalog?: RenderedToolCatalog;
+	/**
+	 * Where the prompt holds the tool list it generates in list mode: the names of the tools it lists, with no
+	 * authored text. Undefined in catalog mode, for a template that renders no such list, and where the list was not
+	 * found exactly once.
+	 */
+	toolList?: RenderedToolList;
 }
 
 /** The tool catalog (`toolInventory`) a prompt renders: every tool's description and parameters. */
@@ -676,6 +682,21 @@ export interface RenderedToolCatalog {
 	readonly text: string;
 	/** Metadata each entry was rendered from, by internal tool name. */
 	readonly tools: ReadonlyMap<string, InbandTool>;
+}
+
+/** The tool list a prompt generates in list mode ({@link BuildSystemPromptResult.toolList}). */
+export interface RenderedToolList {
+	/** Index of the `systemPrompt` block that holds the list. */
+	readonly blockIndex: number;
+	/** UTF-16 offset in that block where the list text starts. */
+	readonly start: number;
+	/** UTF-16 offset in that block just past the list text. */
+	readonly end: number;
+	/**
+	 * The list text the same render gives the tools `toolNames` (internal names): filtered, named on the wire and
+	 * joined as the text at `[start, end)` is.
+	 */
+	textFor(toolNames: readonly string[]): string;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -1041,10 +1062,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const mountedCommandNames = new Set(mountedCommands.map(mounted => mounted.name));
 	// A direct custom tool can share a name with a mounted tool command.
 	// Presence in both toolNames and tools proves it still has a top-level definition.
-	const inventoryToolNames =
-		mountedCommandNames.size === 0
-			? toolNames
-			: toolNames.filter(name => tools?.has(name) || !mountedCommandNames.has(name));
+	const listedToolNames = (names: readonly string[]): readonly string[] =>
+		mountedCommandNames.size === 0 ? names : names.filter(name => tools?.has(name) || !mountedCommandNames.has(name));
+	const inventoryToolNames = listedToolNames(toolNames);
 	const toolInfo = inventoryToolNames.map(name => ({
 		name: toolPromptNames.get(name) ?? name,
 		internalName: name,
@@ -1128,6 +1148,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			path: skill.filePath,
 		})),
 	];
+	const toolListItem = {};
 	const selectedTemplate = resolvedCustomPrompt
 		? customSystemPromptTemplate
 		: (resolvedSystemPromptTemplate ?? systemPromptTemplate);
@@ -1138,6 +1159,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		appendPrompt: resolvedAppendPrompt ?? "",
 		tools: [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])],
 		toolInfo,
+		toolLists: [toolListItem],
 		toolInventory,
 		inlineToolDescriptors,
 		toolListMode,
@@ -1188,6 +1210,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	};
 	// Instructions the rendered template has no anchor for join the project block's append slot.
 	let unplacedInstructions: string[] = [];
+	let toolListRanges: readonly prompt.ItemRange[] = [];
 	const renderBase = (template: string, options?: prompt.RenderOptions): prompt.TrackedRender => {
 		const document = prompt.doc(template, data, options);
 		unplacedInstructions = [];
@@ -1195,7 +1218,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			if (at !== "append" && document.template.blocks.has(at)) document.block(at).append(text);
 			else unplacedInstructions.push(text);
 		}
-		return prompt.renderDocumentTracked(document, sourceItems);
+		const tracked = prompt.renderDocumentTracked(document, [...sourceItems, toolListItem]);
+		toolListRanges = tracked.ranges[sourceItems.length] ?? [];
+		return { text: tracked.text, ranges: tracked.ranges.slice(0, sourceItems.length) };
 	};
 	let rendered: prompt.TrackedRender;
 	try {
@@ -1247,10 +1272,28 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		catalogTools && !resolvedCustomPrompt && toolInventory.length > 0 && rendered.text.includes(toolInventory)
 			? { text: toolInventory, tools: catalogTools }
 			: undefined;
+	const [listRange, ...otherListRanges] = toolListRanges;
+	const renderedWireNames = new Map(toolInfo.map(tool => [tool.internalName, tool.name]));
+	const toolList: RenderedToolList | undefined =
+		toolListMode &&
+		listRange &&
+		otherListRanges.length === 0 &&
+		rendered.text.slice(listRange.start, listRange.end) === toolInfo.map(tool => tool.name).join(", ")
+			? {
+					blockIndex: 0,
+					start: listRange.start,
+					end: listRange.end,
+					textFor: names =>
+						listedToolNames(names)
+							.map(name => renderedWireNames.get(name) ?? tools?.get(name)?.wireName ?? name)
+							.join(", "),
+				}
+			: undefined;
 	return {
 		systemPrompt,
 		toolCommandCatalogNames,
 		toolCatalog,
+		toolList,
 		sources: { blocks: systemPrompt.slice(), sources },
 	};
 }

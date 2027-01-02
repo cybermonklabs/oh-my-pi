@@ -9,8 +9,8 @@
  *
  * Prompts are compared as the session store keeps them. Where the store masks secrets, a resumed head holds the
  * masked text while a fresh render holds the live value: that difference is no change, and nothing is told for it.
- * Where the caller leaves the tool list out of the comparison ({@link withoutToolInventory}), a change of the tool
- * list alone is not told either.
+ * The caller may compare a copy of the rendered prompt in place of it ({@link systemPromptChangeNotice}), such as one
+ * whose generated tool list names the tools the head's prompt lists, so a change of that list alone is not told.
  *
  * A turn's `before_agent_start` override changes the prompt on top of the head. A model that reads its input
  * append-only keeps the prompt its requests over the head sent, and is told the sections the override adds, changes
@@ -34,17 +34,16 @@ import {
 } from "./prompt-sections";
 
 /**
- * What a notice told: the hash of the prompt it tells, and of the head prompt it was told over. `skills` are the
- * skills the told prompt lists: the skill notice diffs against them, so a skill this notice told is not told again.
- * Absent where the render did not say which skills it lists.
+ * What a notice told: the hash of the prompt it was decided on, and of the head prompt it was told over. `skills`
+ * are the skills the told prompt lists: the skill notice diffs against them, so a skill this notice told is not told
+ * again. Absent where the render did not say which skills it lists.
  */
 export interface SystemPromptChangeDetails {
 	headHash: string;
 	/**
-	 * The hash of the told prompt's blocks in store form. A whole-prompt notice records it as
-	 * {@link systemPromptChangeNotice} compared them: without the tool list where it left that out
-	 * ({@link withoutToolInventory}); one from an earlier release recorded the hash of its whole prompt. A section
-	 * notice records the hash of the turn's whole prompt.
+	 * The hash of the compared prompt's blocks in store form: on a whole-prompt notice, the blocks
+	 * {@link systemPromptChangeNotice} decided on, which are the told prompt's unless the caller compared a copy of it;
+	 * on a section notice, the turn's whole prompt.
 	 */
 	promptHash: string;
 	skills?: Array<{ name: string; description: string }>;
@@ -120,30 +119,12 @@ export function hasSystemPromptChangeNotice(headHash: string, messages: readonly
 }
 
 /**
- * `blocks` without the list of the template's `# Tool Inventory` section: its heading and the paragraph under it, with
- * the blank line after them where one follows. Blocks without that section are returned as they are.
- */
-export function withoutToolInventory(blocks: readonly string[]): readonly string[] {
-	const section = promptSections(blocks, { withSpans: true, includeFrame: true }).find(
-		({ kind, name }) => kind === "heading" && name === "Tool Inventory",
-	);
-	if (!section) return blocks;
-	const block = blocks[section.blockIndex]!;
-	const paragraph = section.text.indexOf("\n\n");
-	const listEnd = paragraph < 0 ? section.end : section.start + paragraph;
-	const end = block.startsWith("\n\n", listEnd) ? listEnd + 2 : listEnd;
-	const cut = block.slice(0, section.start) + block.slice(end);
-	return blocks.map((text, index) => (index === section.blockIndex ? cut : text));
-}
-
-/**
  * The notice that tells the model `rendered`, sent while `head` leads its requests, or undefined when the model
  * already works from it. `messages` is the conversation the request continues; `mask` is the session store's.
- * `skills` are the skills `rendered` lists, or undefined where that is not known. `compared` gives the part of a
- * prompt's blocks, in store form, that is compared: whether a notice is due, and the hash it records, come from
- * `compared` of `head` and of `rendered`, while the notice holds the whole of `rendered`. A notice told over `head`
- * whose recorded hash is that of the whole of `rendered` also counts as told: a notice from an earlier release
- * recorded that hash.
+ * `skills` are the skills `rendered` lists, or undefined where that is not known. `compared` is the prompt the
+ * decision is made on, `rendered` unless given: in store form, it is checked against the prompt the newest notice
+ * told over `head` (else against `head` itself, and against a head that only appends blocks to it), and its hash is
+ * the one the notice records. The notice holds the whole of `rendered`.
  */
 export function systemPromptChangeNotice(
 	head: HashedPrompt,
@@ -151,22 +132,19 @@ export function systemPromptChangeNotice(
 	messages: readonly AgentMessage[],
 	mask: SessionStoreMask | null,
 	skills: ReadonlyArray<{ name: string; description: string }> | undefined,
-	compared: (blocks: readonly string[]) => readonly string[] = blocks => blocks,
+	compared: readonly string[] = rendered,
 ): CustomMessage<SystemPromptChangeDetails> | undefined {
 	// Both prompts as the session store writes them; `maskText` throws where it cannot vouch for a block.
-	const headStored = mask ? head.systemPrompt.map(block => mask.maskText(block)) : head.systemPrompt;
-	const renderedStored = mask ? rendered.map(block => mask.maskText(block)) : rendered;
-	const headBlocks = compared(headStored);
-	const renderedBlocks = compared(renderedStored);
-	const promptHash = systemPromptHash(renderedBlocks);
+	const headBlocks = mask ? head.systemPrompt.map(block => mask.maskText(block)) : head.systemPrompt;
+	const comparedBlocks = mask ? compared.map(block => mask.maskText(block)) : compared;
+	const promptHash = systemPromptHash(comparedBlocks);
 	const told = toldPromptHash(head.promptHash, messages);
-	if (told !== undefined && (told === promptHash || told === systemPromptHash(renderedStored))) return undefined;
-	if (told === undefined && systemPromptHash(headBlocks) === promptHash) return undefined;
-	// A head that leads with the rendered blocks only appended blocks to them (a promoted memory recall).
+	if ((told ?? systemPromptHash(headBlocks)) === promptHash) return undefined;
+	// A head that leads with the compared blocks only appended blocks to them (a promoted memory recall).
 	if (
 		told === undefined &&
-		renderedBlocks.length < headBlocks.length &&
-		renderedBlocks.every((block, index) => block === headBlocks[index])
+		comparedBlocks.length < headBlocks.length &&
+		comparedBlocks.every((block, index) => block === headBlocks[index])
 	) {
 		return undefined;
 	}

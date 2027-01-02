@@ -133,9 +133,9 @@ describe("system prompt tool inventory", () => {
 
 	afterEach(cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome })));
 
-	/** Builds the prompt with empty context; returns its blocks and their joined text. */
+	/** Builds the prompt with empty context; returns its blocks, their joined text and its generated tool list. */
 	async function prompt(options: Partial<BuildSystemPromptOptions> = {}) {
-		const { systemPrompt } = await buildSystemPrompt({
+		const { systemPrompt, toolList } = await buildSystemPrompt({
 			cwd: tempDir,
 			contextFiles: [],
 			skills: [],
@@ -143,7 +143,7 @@ describe("system prompt tool inventory", () => {
 			workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			...options,
 		});
-		return { blocks: systemPrompt, text: systemPrompt.join("\n\n") };
+		return { blocks: systemPrompt, text: systemPrompt.join("\n\n"), toolList };
 	}
 
 	const skill = (name: string, hide?: boolean) => ({
@@ -256,6 +256,42 @@ describe("system prompt tool inventory", () => {
 		});
 		expect(inventoryFrom(native.text).trim()).toBe("# Tool Inventory\napply_patch, read");
 		expect([...reads.values()]).toEqual([NAME_READS, NAME_READS]);
+	});
+
+	it("locates the generated tool list, not an authored Tool Inventory section, and lists other tools as it does", async () => {
+		const authored = "Ask before editing any files.";
+		const { blocks, toolList } = await prompt({
+			toolNames: ["edit", "read"],
+			tools: new Map([...TOOLS, ["edit", { label: "Edit", description: "", wireName: "apply_patch" }]]),
+			nativeTools: true,
+			inlineToolDescriptors: false,
+			mountedCommands: [{ name: "lsp", summary: "Language server queries." }],
+			modelInstructions: [{ at: "engineering", text: `# Tool Inventory\n${authored}` }],
+		});
+		if (!toolList) throw new Error("the prompt located no generated tool list");
+		const block = blocks[toolList.blockIndex]!;
+		expect(block.indexOf(authored)).toBeGreaterThanOrEqual(0);
+		expect(block.indexOf(authored)).toBeLessThan(toolList.start);
+		expect(block.slice(toolList.start, toolList.end)).toBe("apply_patch, read");
+		expect(toolList.textFor(["edit", "read"])).toBe("apply_patch, read");
+		expect(toolList.textFor(["read", "bash", "lsp", "edit"])).toBe("read, bash, apply_patch");
+	});
+
+	it.each([
+		{ name: "an inline catalog", options: { inlineToolDescriptors: true, nativeTools: true } },
+		{ name: "a namespace catalog", options: { inlineToolDescriptors: false, nativeTools: false } },
+		{
+			name: "a template without the tracked list",
+			options: {
+				inlineToolDescriptors: false,
+				nativeTools: true,
+				systemPromptTemplate: '# Tool Inventory\n{% for tool in toolInfo sep ", " %}{{ tool.name }}{% endfor %}\n',
+			},
+		},
+	])("locates no generated tool list in $name", async ({ options }) => {
+		const { text, toolList } = await prompt({ toolNames: ["read", "bash"], tools: TOOLS, ...options });
+		expect(text).toContain("read");
+		expect(toolList).toBeUndefined();
 	});
 
 	it.each([

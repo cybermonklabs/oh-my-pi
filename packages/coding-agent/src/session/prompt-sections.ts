@@ -196,16 +196,16 @@ function addTagSections(
 }
 
 /**
- * Adds the sections of the appended text in `lines[appendedStart, end)`: the text before its first heading, then one
- * per Markdown heading outside a code fence, each up to the next such heading of any level, named by its heading path.
+ * Adds the sections of the appended text from `appendedStart`: the text before its first heading, then one per
+ * Markdown heading outside a code fence, each up to the next such heading of any level, named by its heading path.
  */
-function addAppendedText(list: SectionList, lines: readonly string[], appendedStart: number, end = lines.length): void {
+function addAppendedText(list: SectionList, lines: readonly string[], appendedStart: number): void {
 	const path: Array<{ level: number; title: string }> = [];
 	let fence: { marker: string; length: number } | undefined;
 	let kind: PromptSectionKind = "preamble";
 	let name = "";
 	let start = appendedStart;
-	for (let index = appendedStart; index < end; index++) {
+	for (let index = appendedStart; index < lines.length; index++) {
 		const line = lines[index];
 		const fenced = FENCE.exec(line);
 		if (fence) {
@@ -228,16 +228,16 @@ function addAppendedText(list: SectionList, lines: readonly string[], appendedSt
 		name = path.map(entry => entry.title).join(HEADING_PATH_SEPARATOR);
 		start = index;
 	}
-	list.add(kind, name, lines, start, end);
+	list.add(kind, name, lines, start, lines.length);
 }
 
 const TAG_OPEN = /^<([a-z][\w-]*)(?:\s+[^<>]*)?>/;
 
-/** Split the frame `lines[from, to)` into top-level tags and Markdown sections, without interpreting text inside a tag. */
-function addFrame(list: SectionList, lines: readonly string[], from = 0, to = lines.length): void {
-	let start = from;
+/** Split the frame into top-level tags and Markdown sections, without interpreting text inside a tag. */
+function addFrame(list: SectionList, lines: readonly string[]): void {
+	let start = 0;
 	let fence: string | undefined;
-	for (let index = from; index < to; index++) {
+	for (let index = 0; index < lines.length; index++) {
 		const line = lines[index];
 		const fenced = FENCE.exec(line);
 		if (fenced) {
@@ -248,15 +248,14 @@ function addFrame(list: SectionList, lines: readonly string[], from = 0, to = li
 		const tag = !fence && TAG_OPEN.exec(line)?.[1];
 		if (!tag) continue;
 		const closing = `</${tag}>`;
-		let end = index;
-		while (end < to && !lines[end].trimEnd().endsWith(closing)) end++;
-		if (end === to) continue;
-		addAppendedText(list, lines, start, index);
+		const end = lines.findIndex((part, at) => at >= index && part.trimEnd().endsWith(closing));
+		if (end < 0) continue;
+		addAppendedText(list, lines.slice(start, index), 0);
 		list.add(tag === "skills" ? "skills" : "tag", `<${tag}>`, lines, index, end + 1);
 		start = end + 1;
 		index = end;
 	}
-	addAppendedText(list, lines, start, to);
+	addAppendedText(list, lines.slice(start), 0);
 }
 
 /**
@@ -269,10 +268,7 @@ function addFrame(list: SectionList, lines: readonly string[], from = 0, to = li
 /** `options.includeFrame` also splits the text outside those sections into top-level tags and Markdown sections. */
 export function promptSections(blocks: readonly string[], options?: { includeFrame?: boolean }): PromptSection[];
 /** Includes each section's location without changing the text or ordering. */
-export function promptSections(
-	blocks: readonly string[],
-	options: { withSpans: true; includeFrame?: boolean },
-): PromptSectionSpan[];
+export function promptSections(blocks: readonly string[], options: { withSpans: true }): PromptSectionSpan[];
 export function promptSections(
 	blocks: readonly string[],
 	options?: { withSpans?: true; includeFrame?: boolean },
@@ -280,9 +276,8 @@ export function promptSections(
 	const list = new SectionList(options?.withSpans === true);
 	const template = blocks[0];
 	if (options?.includeFrame) {
-		for (const [blockIndex, block] of blocks.entries()) {
+		for (const block of blocks) {
 			const lines = block.split("\n");
-			list.enterBlock(blockIndex, lines);
 			const frame = block.startsWith(PROJECT_BLOCK_START) ? projectPromptFrame(lines) : undefined;
 			if (!frame) {
 				addFrame(list, lines);
@@ -291,13 +286,13 @@ export function promptSections(
 			const rulesStart = lineIndex(lines, REPO_RULES_OPEN, 1, frame.contextEnd);
 			const rulesEnd = lines.lastIndexOf(REPO_RULES_CLOSE, frame.contextEnd - 1);
 			if (rulesStart >= 0 && rulesEnd > rulesStart) {
-				addFrame(list, lines, 1, rulesStart);
+				addFrame(list, lines.slice(1, rulesStart));
 				addContextFiles(list, lines, frame.contextEnd);
-				addFrame(list, lines, rulesEnd + 1, frame.contextEnd);
+				addFrame(list, lines.slice(rulesEnd + 1, frame.contextEnd));
 			} else {
-				addFrame(list, lines, 1, frame.contextEnd);
+				addFrame(list, lines.slice(1, frame.contextEnd));
 			}
-			addFrame(list, lines, frame.contextEnd + 1, frame.criticalEnd + 1);
+			addFrame(list, lines.slice(frame.contextEnd + 1, frame.criticalEnd + 1));
 			addAppendedText(list, lines, frame.criticalEnd + 1);
 		}
 		return list.sections;

@@ -122,7 +122,6 @@ import {
 	type SystemPromptChangeDetails,
 	systemPromptChangeNotice,
 	systemPromptSectionNotice,
-	withoutToolInventory,
 } from "./prompt-change-notice";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
@@ -3567,16 +3566,18 @@ export class SessionTools {
 	/**
 	 * Renders the live instructions with the surface the current head's prompt was rendered with, where the head may
 	 * hold a prompt change its model was not told, and prepares the notice of it. One render decides whether a notice
-	 * is due, gives the hash the notice records and is the prompt the notice holds. On a model that reads its input
-	 * append-only, which takes a new head only at a compaction, it is rendered for the live tools and compared whole.
-	 * Elsewhere it is rendered for the tools the head declares that are still live, which its Tool Inventory lists and
-	 * its memory and auto-learn guidance name: a carried tool change has the head declare the live tools, and a change
-	 * held for the next refresh adds none to what it declares. There the Tool Inventory's list is left out of the
-	 * comparison ({@link withoutToolInventory}), so a change of the tool list alone sends no notice, while other text
-	 * that follows the tools, such as memory guidance or a tool's guidance line, does. The caller holds the tool
-	 * registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a turn
-	 * start or a step that comes while this renders takes that one. The rendered prompt is kept for a turn's section
-	 * notice ({@link #liveBasePrompt}).
+	 * is due and is the prompt the notice holds. On a model that reads its input append-only, which takes a new head
+	 * only at a compaction, it is rendered for the live tools and compared whole. Elsewhere it is rendered for the tools
+	 * the head declares that are still live, which its tool list and its memory and auto-learn guidance name: a carried
+	 * tool change has the head declare the live tools, and a change held for the next refresh adds none to what it
+	 * declares. There the decision is made on a copy of the render whose generated tool list
+	 * ({@link BuildSystemPromptResult.toolList}) names the tools the head's prompt lists, as that prompt and the notices
+	 * told over it did, and the notice records that copy's hash: a change of the tool list alone sends no notice, while
+	 * any other text, authored or following the tools, such as memory guidance or a tool's guidance line, does. A render
+	 * without a generated tool list, such as the inline tool catalog, is compared whole. The caller holds the tool
+	 * registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a turn start
+	 * or a step that comes while this renders takes that one. The rendered prompt is kept for a turn's section notice
+	 * ({@link #liveBasePrompt}).
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
 		this.#liveBasePrompt = undefined;
@@ -3599,13 +3600,21 @@ export class SessionTools {
 				const skill = source.kind === "skills" ? skillsByName.get(source.label) : undefined;
 				return skill ? [skill] : [];
 			});
+			const list = appendOnly ? undefined : rendered.built.toolList;
+			const compared = list
+				? rendered.built.systemPrompt.map((block, index) =>
+						index === list.blockIndex
+							? block.slice(0, list.start) + list.textFor(head.promptToolNames) + block.slice(list.end)
+							: block,
+					)
+				: undefined;
 			const notice = systemPromptChangeNotice(
 				head,
 				rendered.built.systemPrompt,
 				this.#promptChangeContext(),
 				this.#host.sessionManager.storeMask(),
 				skills,
-				appendOnly ? undefined : withoutToolInventory,
+				compared,
 			);
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 			this.#liveBasePrompt = {

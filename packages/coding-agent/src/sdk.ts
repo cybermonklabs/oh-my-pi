@@ -5500,11 +5500,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const catalog = defaultPrompt.toolCatalog;
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
+			const list = defaultPrompt.toolList;
+			const listBlock = list && defaultPrompt.systemPrompt[list.blockIndex];
+			const listBlockIndexes = promptBlocks.flatMap((block, index) => (block === listBlock ? [index] : []));
+			const toolList =
+				list && listBlockIndexes.length === 1 ? { ...list, blockIndex: listBlockIndexes[0]! } : undefined;
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
+				toolList,
 			};
 		};
 

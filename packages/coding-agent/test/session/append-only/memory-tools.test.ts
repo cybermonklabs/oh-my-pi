@@ -1,9 +1,12 @@
+import { systemPromptHash } from "@oh-my-pi/pi-agent-core";
 import { expect, it, vi } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as loggerModule from "@oh-my-pi/pi-utils/logger";
 import { heldOpen, textOf, withoutCacheControl } from "../../helpers/anthropic-gateway";
 import { memoryBlock, namedBuiltinTools } from "../../helpers/prompt-tool-names";
@@ -17,6 +20,7 @@ import {
 	leadingDeveloperTexts,
 	logical,
 	lookupTool,
+	OPUS,
 	ROW_TIMEOUT_MS,
 	type RecordedRequest,
 	TARGETS,
@@ -82,6 +86,45 @@ function expectPromptsFollow(requests: RecordedRequest[], callable: PromptTools[
 		callable[1]?.memory,
 	);
 	expect(logical(requests).map(promptTools)).toEqual(callable);
+}
+
+/** The prompt a request leads with: the system prompt, or the instructions and leading developer items. */
+function leadingPrompt(request: WireRequest): unknown {
+	return request.messages ? request.system : [request.instructions, ...leadingDeveloperTexts(request)];
+}
+
+/** The prompt change notices a request carries, oldest first. */
+function promptChangeNotices(request: WireRequest): string[] {
+	return Array.from(textOf(request.messages ?? request.input).matchAll(PROMPT_CHANGE_NOTICE), ([notice]) => notice);
+}
+
+/** Whether every request leads with the prompt the first one sent. */
+function keepsLeadingPrompt(requests: readonly WireRequest[]): boolean {
+	const first = withoutCacheControl(leadingPrompt(requests[0]!));
+	return requests.every(request => withoutCacheControl(leadingPrompt(request)) === first);
+}
+
+/**
+ * Rewrites each prompt change notice the session file holds to record `promptHash`; returns how many it rewrote.
+ */
+async function recordNoticeHash(sessionFile: string, promptHash: string): Promise<number> {
+	let rewritten = 0;
+	const lines = (await Bun.file(sessionFile).text()).split("\n").map(line => {
+		if (!line.trim()) return line;
+		const entry: unknown = JSON.parse(line);
+		if (
+			!isRecord(entry) ||
+			entry.type !== "custom_message" ||
+			entry.customType !== SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE ||
+			!isRecord(entry.details)
+		) {
+			return line;
+		}
+		rewritten++;
+		return JSON.stringify({ ...entry, details: { ...entry.details, promptHash } });
+	});
+	await Bun.write(sessionFile, lines.join("\n"));
+	return rewritten;
 }
 
 for (const mounted of [true, false]) {
@@ -477,4 +520,181 @@ for (const target of WARM_TARGETS) {
 			ROW_TIMEOUT_MS,
 		);
 	}
+}
+
+/** Whether `request` declares `name` in a native tool addition. */
+function addsToolNatively(request: WireRequest, name: string): boolean {
+	return (request.messages ?? []).some(
+		(message: unknown) =>
+			isRecord(message) &&
+			message.role === "system" &&
+			Array.isArray(message.content) &&
+			message.content.some(
+				block =>
+					isRecord(block) &&
+					block.type === "tool_addition" &&
+					isRecord(block.tool) &&
+					(block.tool.name === name || (isRecord(block.tool.definition) && block.tool.definition.name === name)),
+			),
+	);
+}
+
+for (const target of WARM_TARGETS) {
+	it(
+		`a held prompt's notice tells authored instructions under a Tool Inventory heading / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-authored-inventory-");
+			await writeModels(dir, target);
+			const initial = "Ask before editing any files.";
+			const updated = "Ask before reading or editing any files.";
+			let rule = initial;
+			const capture = captureRequests();
+			try {
+				await withSession(
+					dir,
+					target,
+					{ systemPrompt: blocks => [`# Tool Inventory\n${rule}`, ...blocks] },
+					async ({ session }) => {
+						await session.prompt("Warm the prefix.");
+						rule = updated;
+						await session.proposeHeadRefresh();
+						expect(session.headChangeHeld).toBe(true);
+						await session.prompt("Apply the policy update.");
+						await session.prompt("Use the same policy.");
+					},
+					() => undefined,
+				);
+				const requests = capture.requests.map(({ logical: request }) => request);
+				expect(capture.errors).toEqual([]);
+				expect(textOf(leadingPrompt(requests[0]!))).toContain(initial);
+				expect(keepsLeadingPrompt(requests)).toBe(true);
+				expect(
+					requests.map(request => promptChangeNotices(request).map(notice => notice.includes(updated))),
+				).toEqual([[], [true], [true]]);
+			} finally {
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	it(
+		`a notice an earlier version recorded over the whole prompt is not told again after a tool change alone / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-earlier-notice-");
+			await writeModels(dir, target);
+			const original = "Validate with the parser suite.";
+			const changed = "Validate with the renderer suite.";
+			const final = "Validate with the integration suite.";
+			let instructions = original;
+			let lastReturned: string[] = [];
+			const options = {
+				toolNames: ["read", "bash"],
+				contextFiles: [],
+				systemPrompt: (blocks: string[]) => (lastReturned = [...blocks, `# Validation\n${instructions}`]),
+			};
+			const capture = captureRequests();
+			try {
+				let sessionFile: string | undefined;
+				await withSession(
+					dir,
+					target,
+					options,
+					async ({ session }) => {
+						await session.prompt("Warm the prefix.");
+						instructions = changed;
+						await session.proposeHeadRefresh();
+						await session.prompt("Send the new instructions.");
+						await session.sessionManager.flush();
+						sessionFile = session.sessionManager.getSessionFile();
+					},
+					() => undefined,
+				);
+				if (!sessionFile) throw new Error("Expected a persisted session to reopen");
+				expect(await recordNoticeHash(sessionFile, systemPromptHash(lastReturned))).toBe(1);
+				const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+				await withSession(
+					dir,
+					target,
+					{ ...options, sessionManager: manager },
+					async ({ session }) => {
+						await session.prompt("Nothing changed since the reopen.");
+						if (target.model === OPUS) {
+							await session.refreshRpcHostTools([lookupTool()]);
+							await session.prompt("A lookup tool was added without new instructions.");
+						}
+						instructions = final;
+						await session.proposeHeadRefresh();
+						await session.prompt("Send the newer instructions.");
+						await session.prompt("There are no further changes.");
+					},
+					() => undefined,
+				);
+				const requests = capture.requests.map(({ logical: request }) => request);
+				expect(capture.errors).toEqual([]);
+				if (target.model === OPUS) expect(addsToolNatively(requests[3]!, "lookup_record")).toBe(true);
+				const told: string[][] = requests.map(request =>
+					promptChangeNotices(request).map(notice =>
+						notice.includes(changed) ? "renderer" : notice.includes(final) ? "integration" : "other",
+					),
+				);
+				expect(told).toEqual([
+					[],
+					["renderer"],
+					["renderer"],
+					...(target.model === OPUS ? [["renderer"]] : []),
+					["renderer", "integration"],
+					["renderer", "integration"],
+				]);
+			} finally {
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	it(
+		`a held inline catalog tells a withdrawn, then restored RPC tool once each / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-inline-catalog-");
+			await writeModels(dir, target);
+			const capture = captureRequests();
+			try {
+				await withSession(
+					dir,
+					target,
+					{ settings: Settings.isolated({ ...defaultSettings, inlineToolDescriptors: "on" }) },
+					async ({ session }) => {
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("Warm the catalog.");
+						await session.refreshRpcHostTools([]);
+						expect(session.headChangeHeld).toBe(true);
+						await session.prompt("The lookup tool is withdrawn.");
+						await session.prompt("The lookup tool has stayed withdrawn.");
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("The lookup tool is restored.");
+					},
+					() => undefined,
+				);
+				const requests = capture.requests.map(({ logical: request }) => request);
+				expect(capture.errors).toEqual([]);
+				const rows = requests.map(request => {
+					const notices = promptChangeNotices(request);
+					const effective = notices.at(-1) ?? textOf(leadingPrompt(request));
+					return {
+						count: notices.length,
+						catalog: effective.includes("namespace functions"),
+						lookup: effective.includes("type lookup_record"),
+					};
+				});
+				expect(rows.map(row => row.catalog)).toEqual([true, true, true, true]);
+				expect(rows.map(row => row.lookup)).toEqual([true, false, false, true]);
+				expect(rows.map(row => row.count)).toEqual([0, 1, 1, 2]);
+				expect(keepsLeadingPrompt(requests)).toBe(true);
+			} finally {
+				capture.restore();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
 }
