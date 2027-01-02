@@ -539,8 +539,8 @@ export class RemoteAsyncJobManager
 	/**
 	 * Call `hook` once main's row settles, or once the link to main closes (main can no longer call the body then).
 	 * A request that fails with the link still up says nothing of the row, whose body may still be on its way: the
-	 * hook does not run, and the failure is logged. Bound to the receipt: no lookup by id. A hook that throws is
-	 * logged.
+	 * hook does not run, and the failure is logged. Bound to the receipt: no lookup by id. A hook that throws, or
+	 * returns a promise that rejects, is logged, as on main.
 	 */
 	#watchSettled(row: AsyncJobReceipt, hook: () => void): void {
 		const settle = (outcome: SettleOutcome): void => {
@@ -551,10 +551,18 @@ export class RemoteAsyncJobManager
 				});
 				return;
 			}
+			const hookFailed = (error: unknown): void => {
+				try {
+					logger.warn("Worker job settled hook failed", { jobId: row.id, error: errorText(error) });
+				} catch {
+					// Nothing is left to tell.
+				}
+			};
 			try {
-				hook();
+				const returned: unknown = hook();
+				if (returned instanceof Promise) returned.catch(hookFailed);
 			} catch (error) {
-				logger.warn("Worker job settled hook failed", { jobId: row.id, error: errorText(error) });
+				hookFailed(error);
 			}
 		};
 		try {

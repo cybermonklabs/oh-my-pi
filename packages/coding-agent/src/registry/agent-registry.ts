@@ -136,7 +136,16 @@ export function setAgentTranscriptStorage(ref: AgentRef, storage: SessionStorage
 	}
 }
 
-export type AgentRefExpectation = AgentRef | AgentSessionHandle;
+/**
+ * Matches only while the ref is `detachedRef` and holds no session. A caller that read a ref without a session sends
+ * it, so the registry checks in the same step as the change that no session attached since; a bare ref would match
+ * whatever session the ref holds by then (across a thread link a ref travels as its id and generation only).
+ */
+export interface DetachedRefExpectation {
+	readonly detachedRef: AgentRef;
+}
+
+export type AgentRefExpectation = AgentRef | AgentSessionHandle | DetachedRefExpectation;
 
 const kMintedRef = Symbol("agent-registry.ref");
 
@@ -292,6 +301,7 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
 	#matchesExpected(ref: AgentRef, expected?: AgentRefExpectation): boolean {
+		if (expected !== undefined && "detachedRef" in expected) return ref === expected.detachedRef && !ref.session;
 		return expected === undefined || ref === expected || ref.session === expected;
 	}
 

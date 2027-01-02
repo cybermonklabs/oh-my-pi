@@ -1486,9 +1486,10 @@ describe("runEvalAgent isolation", () => {
 			nestedPatches: [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }],
 		}));
 		mockMerge("\n\nApplied patches: yes");
-		vi.spyOn(isolationRunner, "applyEligibleNestedPatches").mockResolvedValue(
-			"\n\n<system-notification>Some nested repository patches failed to apply.</system-notification>",
-		);
+		vi.spyOn(isolationRunner, "applyEligibleNestedPatches").mockResolvedValue({
+			summary: "\n\n<system-notification>Some nested repository patches failed to apply.</system-notification>",
+			failed: false,
+		});
 
 		await expect(
 			runEvalAgentAndWait(
@@ -1498,6 +1499,77 @@ describe("runEvalAgent isolation", () => {
 		).rejects.toThrow(
 			/nested patch apply failed.*Some nested repository patches failed to apply.*nested-0-sub_nested\.patch/s,
 		);
+	});
+
+	it("throws a schema call's stash-restore warning naming the nested repo and its kept stash entry", async () => {
+		// If this regresses, the error says a stash entry was kept but not which one, or in which repository.
+		using tempDir = TempDir.createSync("omp-eval-nested-stash-");
+		const nestedDir = path.join(tempDir.path(), "sub", "nested");
+		await fs.mkdir(nestedDir, { recursive: true });
+		const git = (...args: string[]): string => {
+			return Bun.spawnSync(["git", ...args], { cwd: nestedDir }).stdout.toString();
+		};
+		git("init", "-q");
+		git("config", "user.email", "t@t");
+		git("config", "user.name", "t");
+		await Bun.write(path.join(nestedDir, "file.txt"), "v1\n");
+		git("add", "file.txt");
+		git("commit", "-qm", "base");
+		// Uncommitted work on the line the agent's patch changes: the stash pop after the agent's commit conflicts.
+		await Bun.write(path.join(nestedDir, "file.txt"), "user wip\n");
+		prepSpy.mockResolvedValue({ repoRoot: tempDir.path() });
+		const patch = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
+		mockIsolatedRun(id => ({
+			...withPatch(JSON.stringify({ status: "ok" }))(id),
+			nestedPatches: [{ relativePath: "sub/nested", patch }],
+		}));
+		mockMerge("\n\nApplied patches: yes");
+
+		const error = await runEvalAgentAndWait(
+			{ prompt: "structured", isolated: true, schema: objectSchema },
+			{ session: isolatedSession() },
+		).then(
+			() => {
+				return "resolved";
+			},
+			(err: Error) => {
+				return err.message;
+			},
+		);
+		const persistedPath = error.match(/([^\s,]+?\.nested-0-sub_nested\.patch)/)?.[1];
+		if (persistedPath) await fs.rm(path.dirname(persistedPath), { recursive: true, force: true });
+		const label = error.match(/stash entry `(omp-isolation-[^`]+)`/)?.[1];
+
+		expect({
+			thrown: error.includes("nested patch apply failed"),
+			repo: error.includes("nested repo `sub/nested`"),
+			where: error.includes(`(git stash list in \`${nestedDir}\`)`),
+			listed: label !== undefined && git("stash", "list").includes(label),
+		}).toEqual({ thrown: true, repo: true, where: true, listed: true });
+	});
+
+	it("throws an isolated apply failure naming the kept nested patch when its target is no repository", async () => {
+		// If this regresses, the failed nested apply reads as changes applied: agent() without a schema returns the
+		// run's output as a success, and the nested work is left only in a patch file nobody is told about.
+		mockIsolatedRun(id => ({
+			...withPatch("ran")(id),
+			nestedPatches: [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }],
+		}));
+		mockMerge("\n\nApplied patches: yes");
+
+		const error = await runEvalAgentAndWait({ prompt: "scout", isolated: true }, { session: isolatedSession() }).then(
+			() => {
+				return "resolved";
+			},
+			(err: Error) => {
+				return err.message;
+			},
+		);
+		const persistedPath = error.match(/([^\s,]+?\.nested-0-sub_nested\.patch)/)?.[1];
+		if (persistedPath) await fs.rm(path.dirname(persistedPath), { recursive: true, force: true });
+
+		expect(error).toMatch(/isolated apply failed.*Nested repo `sub\/nested` is not a git repository/s);
+		expect(persistedPath).toBeDefined();
 	});
 
 	const nestedPatchPath = "/artifacts/NestedOnly.nested-0-inner.patch";

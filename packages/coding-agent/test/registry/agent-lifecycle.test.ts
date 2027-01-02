@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import type { SessionHostProtocol } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { errorText, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 
 interface SessionStub {
@@ -237,6 +237,190 @@ describe("AgentLifecycleManager", () => {
 	const coldFactory = (factory: PersistedSubagentReviverFactory, ttl = 0) =>
 		lifecycle.setPersistedSubagentReviverFactory(factory, () => ttl);
 	const tombstoneExists = (sessionFile: string) => Bun.file(`${sessionFile}.tombstone`).exists();
+
+	/** A thrown value `String()` cannot convert: a catch that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	/** The `error` of each log under `message`, in order. */
+	function loggedErrors(log: { mock: { calls: unknown[][] } }, message: string): unknown[] {
+		return log.mock.calls
+			.filter(([logged]) => logged === message)
+			.map(([, context]) => (context as { error?: unknown } | undefined)?.error);
+	}
+
+	it.each([{ fault: "session dispose" }, { fault: "release hook" }])(
+		"a release whose $fault rejects with an unprintable value still runs the hook and removes the agent",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = "Unprintable-Release-Sub";
+			const stub = makeSessionStub(async () => {
+				if (fault === "session dispose") throw unprintable();
+			});
+			const releaseResource = vi.fn(async () => {
+				if (fault === "release hook") throw unprintable();
+			});
+			const ref = registerIdleSub(id, stub.session);
+			lifecycle.adopt(id, { idleTtlMs: 0, onRelease: releaseResource }, ref);
+
+			const released = await lifecycle.release(id).catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+			expect({
+				released,
+				disposes: stub.disposeCalls(),
+				hooks: releaseResource.mock.calls.length,
+				entry: registry.get(id),
+				disposeFailures: loggedErrors(warn, "AgentLifecycleManager.release: session dispose failed"),
+				hookFailures: loggedErrors(warn, "AgentLifecycleManager.release: owned resource cleanup failed"),
+			}).toEqual({
+				released: true,
+				disposes: 1,
+				hooks: 1,
+				entry: undefined,
+				disposeFailures: fault === "session dispose" ? ["[unprintable thrown value]"] : [],
+				hookFailures: fault === "release hook" ? ["[unprintable thrown value]"] : [],
+			});
+		},
+	);
+
+	it("a teardown whose agent release rejects with an unprintable value still ends", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		registerIdleSub("Unprintable-Teardown-Sub", makeSessionStub().session);
+		lifecycle.adopt("Unprintable-Teardown-Sub", { idleTtlMs: 0 });
+		vi.spyOn(lifecycle, "release").mockImplementation(async () => {
+			throw unprintable();
+		});
+
+		const disposed = await lifecycle.dispose(Date.now() + 60_000).then(
+			() => "resolved",
+			(error: unknown) => `rejected: ${errorText(error)}`,
+		);
+
+		expect({ disposed, failures: loggedErrors(warn, "Agent cleanup exceeded its deadline") }).toEqual({
+			disposed: "resolved",
+			failures: ["[unprintable thrown value]"],
+		});
+	});
+
+	it("reclaimDeadCorpse keeps a ref whose persisted reviver probe throws an unprintable value", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const corpse = sub("Unprintable-Probe-Sub");
+		coldFactory(async () => {
+			throw unprintable();
+		});
+
+		const reclaimed = await lifecycle
+			.reclaimDeadCorpse("Unprintable-Probe-Sub", corpse)
+			.catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+		expect({
+			reclaimed,
+			kept: registry.get("Unprintable-Probe-Sub") === corpse,
+			failures: loggedErrors(warn, "AgentLifecycleManager.reclaimDeadCorpse: persisted reviver probe failed"),
+		}).toEqual({ reclaimed: false, kept: true, failures: ["[unprintable thrown value]"] });
+	});
+
+	const PARK_FAULT_LOGS = {
+		"session dispose": "AgentLifecycleManager.park: session dispose failed",
+		"cost snapshot": "AgentLifecycleManager.park: cost snapshot failed",
+		"home's wake answer": "AgentLifecycleManager.park: the session's home did not answer for its IRC wakes",
+	} as const;
+
+	it.each<{ fault: keyof typeof PARK_FAULT_LOGS }>([
+		{ fault: "session dispose" },
+		{ fault: "cost snapshot" },
+		{ fault: "home's wake answer" },
+	])("a park whose $fault throws an unprintable value still parks the agent", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const debug = vi.spyOn(logger, "debug");
+		const id = "Unprintable-Park-Sub";
+		let stub: SessionStub;
+		if (fault === "home's wake answer") {
+			// A session homed on another thread, whose home's answer is asked before anything is detached.
+			stub = wakeStateStub("worker-1");
+			Object.assign(stub.session, {
+				ircWakesPendingNow: async () => {
+					throw unprintable();
+				},
+			});
+		} else {
+			stub = makeSessionStub(async () => {
+				if (fault === "session dispose") throw unprintable();
+			});
+		}
+		registerIdleSub(id, stub.session);
+		lifecycle.adopt(id, { idleTtlMs: 0 });
+		if (fault === "cost snapshot") {
+			// Set after the registration, which reads the session's manager for its transcript.
+			Object.assign(stub.session, {
+				sessionManager: {
+					getUsageStatistics: () => {
+						throw unprintable();
+					},
+				},
+			});
+		}
+
+		const parked = await lifecycle.park(id).then(
+			() => "resolved",
+			(error: unknown) => `rejected: ${errorText(error)}`,
+		);
+
+		expect({
+			parked,
+			entry: { status: registry.get(id)?.status, session: registry.get(id)?.session },
+			disposes: stub.disposeCalls(),
+			failures: loggedErrors(fault === "cost snapshot" ? debug : warn, PARK_FAULT_LOGS[fault]),
+		}).toEqual({
+			parked: "resolved",
+			entry: { status: "parked", session: null },
+			disposes: 1,
+			failures: ["[unprintable thrown value]"],
+		});
+	});
+
+	it("reopens a stored killed agent whose kill marker check throws an unprintable value", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		using tempDir = TempDir.createSync("omp-lifecycle-marker-unprintable-");
+		const client = new SQL("sqlite::memory:");
+		try {
+			const storage = await SqlSessionStorage.create({ client });
+			const root = path.join(tempDir.path(), "main.jsonl");
+			const workerId = "Unprintable-Marker-Sub";
+			const workerFile = path.join(tempDir.path(), "main", `${workerId}.jsonl`);
+			const timestamp = "2026-08-13T17:14:48.000Z";
+			for (const [file, id] of [
+				[root, "main"],
+				[workerFile, workerId],
+			]) {
+				const lines = [
+					{ type: "session", version: 3, id, timestamp, cwd: "/tmp" },
+					{ type: "session_init", id: "si", parentId: null, timestamp, systemPrompt: "s", task: "t", tools: [] },
+				];
+				await storage.writeText(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+			}
+			await Bun.write(`${workerFile}.tombstone`, "");
+			await registerPersistedSubagents(registry, root, { storage });
+			const exists = storage.exists.bind(storage);
+			vi.spyOn(storage, "exists").mockImplementation(async file => {
+				// The reopen's check for the kill marker in the store fails.
+				if (file.endsWith(".tombstone")) throw unprintable();
+				return exists(file);
+			});
+			const revived = makeSessionStub();
+			coldFactory(async () => async () => revived.session);
+
+			const live = await lifecycle.ensureLive(workerId).catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+			expect({
+				revived: live === revived.session,
+				failures: loggedErrors(warn, "AgentLifecycleManager: failed to remove kill tombstone of reopened agent"),
+			}).toEqual({ revived: true, failures: ["[unprintable thrown value]"] });
+		} finally {
+			await client.end();
+		}
+	});
 
 	it("a queued revive waits for a retirement fence that replaces its park", async () => {
 		using dir = TempDir.createSync("omp-lifecycle-retirement-replaces-park-");
