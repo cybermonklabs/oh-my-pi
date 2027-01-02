@@ -272,7 +272,7 @@ fn zsh_exits_pipeline(p: st::Pipeline<'_>, from: super::ExitFrom, out: &mut Vec<
 	let stages = p.stages();
 	if stages.len() > 1 {
 		let id = p.id().0;
-		out.push(super::ExitItem { item: id, compound: id, from });
+		let _ = (id, from);
 	}
 	if let Some(cmd) = stages.last() {
 		zsh_exits_command(cmd, from, out);
