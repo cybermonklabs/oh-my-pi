@@ -217,7 +217,9 @@ it("keeps the endpoint's credentials out of the line that says why", async () =>
 	try {
 		await initTelemetryExport(true);
 		expect(isTelemetryExportEnabled()).toBe(false);
-		const lines = debug.mock.calls.filter(call => String(call[0]).includes("only to a receiver it declared"));
+		// The trace signal alone: a developer's own `.env` may name a generic endpoint, which the log and metric
+		// signals then decline with a line of their own.
+		const lines = debug.mock.calls.filter(call => String(call[0]).startsWith("OTEL trace export disabled"));
 		expect(lines).toHaveLength(1);
 		expect(JSON.stringify(lines[0])).not.toContain("a-password");
 		expect(JSON.stringify(lines[0])).not.toContain("a-token");
