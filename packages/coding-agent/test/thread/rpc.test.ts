@@ -11,6 +11,7 @@ import {
 	type RpcMethod,
 	registerRpcError,
 	rpcLossy,
+	rpcNote,
 	rpcSync,
 } from "../../src/thread/rpc";
 import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
@@ -47,6 +48,7 @@ afterEach(() => {
 });
 
 type LossyOwnerApi = { target: RpcMethod<[], (...args: unknown[]) => unknown> };
+type NoteOwnerApi = { target: RpcMethod<[], (label: string) => void>; seen: RpcMethod<[], string[]> };
 
 function portEndpoint(port: MessagePort): RpcEndpoint {
 	return {
@@ -203,6 +205,37 @@ describe("RpcLink", () => {
 		expect(second).toBe(first);
 		expect(boxB).toBe(boxA);
 		expect(Reflect.get(boxA ?? {}, "inner")).toBe(first);
+	});
+
+	it("calls a function marked rpcNote with a notification, served before the caller's next call", async () => {
+		const pair = new MessageChannel();
+		channel = pair;
+		const seen: string[] = [];
+		const owner = new RpcLink<NoteOwnerApi, RpcApi>(portEndpoint(pair.port1), { name: "owner" });
+		owner.handle("target", () =>
+			rpcNote((label: string) => {
+				seen.push(label);
+			}),
+		);
+		owner.handle("seen", () => [...seen]);
+		const sent: string[] = [];
+		const endpoint = portEndpoint(pair.port2);
+		const importer = new RpcLink<RpcApi, NoteOwnerApi>(
+			{
+				send: frame => {
+					sent.push(frame.t);
+					endpoint.send(frame);
+				},
+				listen: endpoint.listen,
+			},
+			{ name: "importer" },
+		);
+		const note = await importer.call("target");
+		sent.length = 0;
+		const returned: unknown = note("first");
+		expect(returned).toBeUndefined();
+		expect(await importer.call("seen")).toEqual(["first"]);
+		expect(sent).toEqual(["note", "call"]);
 	});
 
 	it("copies an own __proto__ field as data in lossy arguments", async () => {

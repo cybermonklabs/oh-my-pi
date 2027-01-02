@@ -25,6 +25,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
+	type FileChangePrivacy,
 	type ShellAccess,
 	type ShellFileChange,
 	type ShellFilesystem,
@@ -37,7 +38,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
-import { getFileChangePrivacy } from "../exec/file-change-privacy";
+import { getFileChangePrivacy, getFileChangePrivacyAsync } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
@@ -386,13 +387,25 @@ export class InternalUrlFilesystem {
 
 	/** Native shell binding: URL paths reach {@link handle}; host paths stay on the native filesystem. */
 	shellFilesystem(): ShellFilesystem {
+		return this.#shellFilesystem(this.#onFileChange ? getFileChangePrivacy(this.#context) : undefined);
+	}
+
+	/**
+	 * {@link shellFilesystem} with its file-change privacy read awaited: a bash call on a subagent worker awaits main
+	 * for the session's `local://` artifacts dir instead of holding the whole worker while main is busy.
+	 */
+	async shellFilesystemAsync(): Promise<ShellFilesystem> {
+		return this.#shellFilesystem(this.#onFileChange ? await getFileChangePrivacyAsync(this.#context) : undefined);
+	}
+
+	#shellFilesystem(changePrivacy: FileChangePrivacy | undefined): ShellFilesystem {
 		const onFileChange = this.#onFileChange;
 		const onAccess = this.#onAccess;
 		return {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
 			nativeLocalPaths: true,
-			changePrivacy: onFileChange ? getFileChangePrivacy(this.#context) : undefined,
+			changePrivacy,
 			onFileChange:
 				onFileChange &&
 				((error, change) => {

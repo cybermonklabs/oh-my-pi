@@ -144,6 +144,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("hasPendingWake");
 	}
 
+	hasPendingWakeAsync(): Promise<boolean> {
+		return this.#fieldAsync("hasPendingWake");
+	}
+
 	get messages(): AgentMessage[] {
 		return mainBridge().remote.callSync("readMessages", this);
 	}
@@ -192,6 +196,15 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.callSync("hasQueuedIrcFrom", this, from);
 	}
 
+	/** Both reads go out together; main answers them in order, one after the other. */
+	async canAnswerAsync(from: string): Promise<boolean> {
+		const [streaming, queued] = await Promise.all([
+			this.#fieldAsync("isStreaming"),
+			mainBridge().remote.call("hasQueuedIrcFrom", this, from),
+		]);
+		return streaming || queued;
+	}
+
 	/** Only ever called on the caller's own session; a peer is never that. */
 	hasIrcInterrupts(): boolean {
 		throw new Error(`hasIrcInterrupts must run on the session's home thread (${this.home}), not on a peer handle`);
@@ -221,6 +234,24 @@ export class PeerAgentSession implements AgentSessionHandle {
 				this.#dispatchRunState(state),
 			);
 		}
+		return this.#runStateRelease(listener);
+	}
+
+	/** Opens main's forwarding subscription by an awaited call when this handle has none open yet. */
+	async subscribeRunStateAsync(listener: (state: SessionRunState) => void): Promise<() => void> {
+		if (!this.#unsubscribeRunState) {
+			const opened = await mainBridge().remote.call("subscribeRunState", this, state =>
+				this.#dispatchRunState(state),
+			);
+			// A blocking subscribe may have opened one meanwhile: keep that one.
+			if (this.#unsubscribeRunState) opened();
+			else this.#unsubscribeRunState = opened;
+		}
+		this.#runStateListeners.add(listener);
+		return this.#runStateRelease(listener);
+	}
+
+	#runStateRelease(listener: (state: SessionRunState) => void): () => void {
 		return () => {
 			if (!this.#runStateListeners.delete(listener) || this.#runStateListeners.size > 0) return;
 			const unsubscribe = this.#unsubscribeRunState;
@@ -312,6 +343,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	#field<K extends PeerStateField>(field: K): SessionMirrorState[K] {
 		const value = mainBridge().remote.callSync("read", this, [field])[field];
+		return value === undefined ? DEFAULTS[field] : value;
+	}
+
+	/** {@link #field}, awaited: the worker does not park on main while main's event loop is busy. */
+	async #fieldAsync<K extends PeerStateField>(field: K): Promise<SessionMirrorState[K]> {
+		const value = (await mainBridge().remote.call("read", this, [field]))[field];
 		return value === undefined ? DEFAULTS[field] : value;
 	}
 

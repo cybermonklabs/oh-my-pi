@@ -483,6 +483,16 @@ export class RemoteAgentSession implements AgentViewSession {
 			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
 	}
 
+	/** {@link hasPendingWake}: a mirror lives on main, whose manager and registry it reads without a call. */
+	async hasPendingWakeAsync(): Promise<boolean> {
+		return this.hasPendingWake;
+	}
+
+	/** Answered from the mirror's state. */
+	async canAnswerAsync(from: string): Promise<boolean> {
+		return this.isStreaming || this.hasQueuedIrcFrom(from);
+	}
+
 	/** Main's job manager, which holds the jobs of the worker's session. */
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
 		return this.#asyncJobs;
@@ -969,6 +979,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		return () => {
 			this.#runStateListeners.delete(listener);
 		};
+	}
+
+	/** A mirror lives on main: {@link subscribeRunState} makes no call. */
+	async subscribeRunStateAsync(listener: (state: SessionRunState) => void): Promise<() => void> {
+		return this.subscribeRunState(listener);
 	}
 
 	subscribeSpeculationState(listener: () => void): () => void {

@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	type AsyncJob,
 	AsyncJobError,
 	type AsyncJobManagerApi,
 	type AsyncJobRunResult,
@@ -92,7 +93,7 @@ import {
 	type AgentReviver,
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -154,6 +155,7 @@ import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
+import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -2658,7 +2660,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
-							(activeSession?.wakeSources !== undefined ||
+							// A subagent worker always parks: its wake inputs live on main, and the run's settle reads
+							// them with awaited calls, then ends the run once nothing can wake it.
+							(activeSession?.readsWakeOnMain === true ||
+								activeSession?.wakeSources !== undefined ||
 								(stepsHeld && !yieldFailed) ||
 								(activeSession?.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.length ?? 0) > 0)
 						) {
@@ -3489,14 +3494,20 @@ async function driveSessionToResult(
 		const waitForJobs = async (known: ReadonlySet<string>, limitMs: number | undefined): Promise<void> => {
 			const { promise: interrupted, resolve: interrupt } = Promise.withResolvers<void>();
 			const timer = limitMs === undefined ? undefined : setTimeout(interrupt, limitMs);
+			// The running rows are main's on a subagent worker, awaited (see `readRunningJobs`); local state is read after.
+			const withRunning = (then: (running: readonly AsyncJob[]) => void): void => {
+				const read = session.readRunningJobs();
+				if (Array.isArray(read)) then(read);
+				else void read.then(then, () => {});
+			};
 			const onTurnEnd = () => {
-				const reportDue = monitor.budgetStopRequested() && !monitor.yieldCalled();
-				if (reportDue || session.getAsyncJobSnapshot?.()?.running.some(job => !known.has(job.id))) interrupt();
+				if (monitor.budgetStopRequested() && !monitor.yieldCalled()) interrupt();
+				else withRunning(running => running.some(job => !known.has(job.id)) && interrupt());
 			};
-			const endIfSettled = () => {
-				const named = session.getAsyncJobSnapshot?.()?.running.some(job => known.has(job.id));
-				if (!session.isRunActive && !named) interrupt();
-			};
+			const endIfSettled = () =>
+				withRunning(running => {
+					if (!session.isRunActive && !running.some(job => known.has(job.id))) interrupt();
+				});
 			const unsubscribe = session.subscribe(event => {
 				if (event.type === "agent_pause") onTurnEnd();
 			});
@@ -3505,7 +3516,19 @@ async function driveSessionToResult(
 				onTurnEnd();
 				endIfSettled();
 			});
-			const unsubscribeJobs = session.asyncJobManager?.onJobsChanged(endIfSettled, [...known]);
+			const jobManager = session.asyncJobManager;
+			let unsubscribeJobs: (() => void) | undefined;
+			let waiting = true;
+			if (jobManager instanceof RemoteAsyncJobManager) {
+				// Awaited on a subagent worker; a subscription that lands after the wait ended is dropped at once.
+				void jobManager.onJobsChangedAsync(endIfSettled, [...known]).then(
+					off => {
+						if (waiting) unsubscribeJobs = off;
+						else off();
+					},
+					() => {},
+				);
+			} else unsubscribeJobs = jobManager?.onJobsChanged(endIfSettled, [...known]);
 			let runEnd: Promise<void> | undefined;
 			try {
 				runEnd = session.waitForRunEnd().then(endIfSettled);
@@ -3515,6 +3538,7 @@ async function driveSessionToResult(
 				clearTimeout(timer);
 				unsubscribe();
 				unsubscribeRun();
+				waiting = false;
 				unsubscribeJobs?.();
 				void runEnd?.catch(() => {});
 			}
@@ -3541,7 +3565,9 @@ async function driveSessionToResult(
 				const yielded = monitor.yieldCalled();
 				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
 				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
-					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
+					// On a subagent worker the rows are main's, awaited (see `readRunningJobs`).
+					const read = session.readRunningJobs();
+					const running = read instanceof Promise ? await read : read;
 					if (running.length > 0) {
 						if (running.every(job => remindedJobs.has(job.id))) {
 							await waitForJobs(remindedJobs, jobWaitLimitMs(pendingJobs.idleTimeout, session.promptCacheEntry));
@@ -3562,7 +3588,7 @@ async function driveSessionToResult(
 					}
 				}
 				if (pendingJobs?.mode === "handoff" && (yielded || !structured)) {
-					const jobs = session.handOffBashJobs?.(pendingJobs.parentId) ?? [];
+					const jobs = (await session.handOffBashJobs?.(pendingJobs.parentId)) ?? [];
 					if (jobs.length > 0) {
 						handedOffJobs.push(...jobs);
 						if (session.isRunActive) continue;
@@ -3571,13 +3597,13 @@ async function driveSessionToResult(
 				if (!session.isRunActive) {
 					// An isolated/no-parent subagent cannot leave a writer in a checkout
 					// that is about to disappear. Its finite strict deadline bounds this join.
-					if (!pendingJobs) {
-						const owned = session.asyncJobManager
-							?.getAllJobs({ ownerId: session.getAgentId() })
-							.filter(
-								job => job.status === "running" || (job.status === "cancelled" && job.endTime === undefined),
-							);
-						if (owned?.length) {
+					if (!pendingJobs && session.asyncJobManager) {
+						// Awaited on a subagent worker, whose manager answers from main (see `readJobs`).
+						const read = session.readJobs({ ownerId: session.getAgentId() });
+						const owned = (read instanceof Promise ? await read : read).filter(
+							job => job.status === "running" || (job.status === "cancelled" && job.endTime === undefined),
+						);
+						if (owned.length) {
 							await awaitAbortable(Promise.all(owned.map(job => job.promise)));
 							continue;
 						}
@@ -3592,8 +3618,11 @@ async function driveSessionToResult(
 					asyncPendingNoticeSent = true;
 					// Only jobs that can wake the run are waited on: passive (observe-only), watched, acknowledged
 					// and `/tan` jobs never do, so the notice must not promise a wait on them.
-					const holding = new Set(session.wakeSources?.jobs);
-					const running = (session.getAsyncJobSnapshot()?.running ?? []).filter(job => holding.has(job.id));
+					// Both read with awaited calls on a subagent worker (see `readWakeSources`, `readRunningJobs`).
+					const sources = session.readWakeSources();
+					const holding = new Set((sources instanceof Promise ? await sources : sources)?.jobs);
+					const rows = session.readRunningJobs();
+					const running = (rows instanceof Promise ? await rows : rows).filter(job => holding.has(job.id));
 					if (running.length > 0) {
 						const notice = prompt.render(subagentAsyncPendingTemplate, {
 							count: running.length,
@@ -4149,7 +4178,8 @@ async function relayWakeTurnOutput(args: {
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		// Awaited: a worker's wake-turn end does not hold the worker while main's event loop is busy.
+		const alreadyMessaged = await bus.sentSinceAsync(args.id, source.from, args.turnStartTime);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
 		// lifecycle fact: `sentSince` cannot tell "already answered you" from
@@ -4412,6 +4442,23 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	// What a wake turn's start reads of this agent's ref, kept without a blocking call: a subagent worker's registry
+	// answers from main, whose loop can be busy when a turn starts there. Each turn's start reads the ref again for the
+	// next one. `parentId` never changes in a ref's life (agent-registry.ts register, registerIfAvailable, reopen);
+	// `sessionFile` changes there only on a project move (adoptProjectPaths), which the turn's frames can then name
+	// one move late. With no ref read yet, a turn's start reads main.
+	let knownRef: Pick<AgentRef, "parentId" | "sessionFile"> | undefined;
+	const readRef = (): void => {
+		AgentRegistry.global()
+			.getAsync(id)
+			.then(
+				ref => {
+					knownRef = ref && { parentId: ref.parentId, sessionFile: ref.sessionFile };
+				},
+				() => {},
+			);
+	};
+	readRef();
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -4437,27 +4484,35 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const turnStartTime = Date.now();
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
-		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
+		const ref = knownRef ?? AgentRegistry.global().get(id);
+		readRef();
+		const sessionFile = ref?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
 		// parent wake owns the whole turn; a mid-turn parent request owns it only
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
-		const ownerId = AgentRegistry.global().get(id)?.parentId;
+		const ownerId = ref?.parentId;
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
-		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		let wakeJob:
+			| { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult>; registered: Promise<boolean> }
+			| undefined;
+		// The register goes to main now, in the order a blocking one went, and the turn does not wait for its answer:
+		// a subagent worker's main can be busy. A failed register clears the job, so a later trigger registers again,
+		// and the turn's end reads `registered` before it routes the outcome through the job.
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
+			let registering: Promise<string>;
 			try {
-				manager.register(
+				registering = manager.registerAsync(
 					"task",
 					id,
 					({ jobId, signal, reportProgress }) => {
@@ -4499,13 +4554,22 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, outcome };
 			} catch (error) {
-				logger.warn("IRC wake-turn job registration failed", {
-					id,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				registering = Promise.reject(error);
 			}
+			const job = { ownerId, outcome, registered: Promise.resolve(false) };
+			job.registered = registering.then(
+				() => true,
+				(error: unknown) => {
+					logger.warn("IRC wake-turn job registration failed", {
+						id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					if (wakeJob === job) wakeJob = undefined;
+					return false;
+				},
+			);
+			wakeJob = job;
 		};
 		const turnMonitor = createSubagentRunMonitor({
 			index,
@@ -4589,7 +4653,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
 				// even when the run-state mirror never delivers `idle`.
-				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
+				await AgentRegistry.global().markResultAcceptedAsync(id, session, turnMonitor.yieldAcceptedAt());
 			}
 			// The answer is the final report turn, as a first run's message result
 			// is; the session's last assistant text stands in only when the monitor
@@ -4644,6 +4708,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				});
 				lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
 			} finally {
+				// The outcome goes through the wake job only once main took its register (a failed one cleared it).
+				if (wakeJob) await wakeJob.registered;
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
@@ -4651,7 +4717,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
-						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
+						await session.asyncJobManager.publishCompletedAsync(
+							"task",
+							id,
+							{ text },
+							{ id, agentId: id, ownerId },
+						);
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -4685,6 +4756,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
 				} else if (wakeJob || unanswered) {
 					const outcome = { error: errorForPeer, aborted, finalizeError };
+					const alreadyMessaged =
+						ownerId !== undefined && (await IrcBus.global().sentSinceAsync(id, ownerId, turnStartTime));
 					const text = buildWakeRelayBody({
 						...outcome,
 						id,
@@ -4692,7 +4765,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						alreadyMessaged,
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
@@ -4700,7 +4773,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					} else if (ownerId && session.asyncJobManager) {
 						// No execution slot is needed to report a turn that already stopped.
 						try {
-							session.asyncJobManager.publishFailed("task", id, text, { id, agentId: id, ownerId });
+							await session.asyncJobManager.publishFailedAsync("task", id, text, { id, agentId: id, ownerId });
 							notifiedOwnerId = ownerId;
 						} catch (error) {
 							logger.warn("Subagent failure delivery failed", { id, error: String(error) });
@@ -4765,7 +4838,8 @@ export async function finalizeSubagentLifecycle(args: {
 	onReleaseAdopted?: () => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
-	const ref = registry.get(args.id);
+	// Awaited: from a subagent worker, a run's end does not hold the worker while main's event loop is busy.
+	const ref = await registry.getAsync(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
 	const disposeSession = async (options?: AgentSessionDisposeOptions, after?: Promise<void>): Promise<void> => {
@@ -4833,7 +4907,7 @@ export async function finalizeSubagentLifecycle(args: {
 						error: String(error),
 					});
 					await disposeSession(shutdownDispose);
-					registry.unregister(args.id, ref);
+					await registry.unregisterAsync(args.id, ref);
 				}
 			} else {
 				// Route hard kills through the lifecycle owner so the terminal
@@ -4843,8 +4917,8 @@ export async function finalizeSubagentLifecycle(args: {
 					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
 				} catch (error) {
 					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
-					registry.setStatus(args.id, "aborted", ref);
-					registry.detachSession(args.id, ref);
+					await registry.setStatusAsync(args.id, "aborted", ref);
+					await registry.detachSessionAsync(args.id, ref);
 					await disposeSession();
 				}
 			}
@@ -4864,14 +4938,14 @@ export async function finalizeSubagentLifecycle(args: {
 	if (!args.keepAlive) {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
 		await disposeSession();
-		if (ref && ownsRef) registry.unregister(args.id, ref);
+		if (ref && ownsRef) await registry.unregisterAsync(args.id, ref);
 		await releaseOwnedResources();
 		return;
 	}
 
 	// Keep-alive: finished and failed subagents both stay interrogable.
 	// The lifecycle manager owns idle-TTL parking + revival from here on.
-	if (!ref || !ownsRef || !registry.setStatus(args.id, "idle", ref)) {
+	if (!ref || !ownsRef || !(await registry.setStatusAsync(args.id, "idle", ref))) {
 		await disposeSession();
 		await releaseOwnedResources();
 		return;
@@ -5068,7 +5142,8 @@ async function driveFollowUpTurn(
 	// run's incremental-section flag and retry counters so this turn's guards
 	// evaluate against its own state, not stale accumulators.
 	resetYieldTurnState(session.getToolByName("yield"));
-	const ref = AgentRegistry.global().get(id);
+	// Awaited: a subagent worker's registry answers from main, whose loop can be busy when a follow-up starts there.
+	const ref = await AgentRegistry.global().getAsync(id);
 	const sessionFile = ref?.sessionFile ?? undefined;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
@@ -5114,7 +5189,8 @@ async function driveFollowUpTurn(
 			// As in a first run: this turn's monitor would take a wake turn's answer
 			// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
 			releaseIrcWakes = session.holdIrcWakes();
-			const parentId = AgentRegistry.global().get(id)?.parentId;
+			// The ref read at this turn's start: a ref's parentId never changes in its life.
+			const parentId = ref?.parentId;
 			outcome = await driveSessionToResult(session, monitor, message, {
 				structured,
 				restore: options.restore,
@@ -5144,7 +5220,7 @@ async function driveFollowUpTurn(
 			if (resultDelivered(outcome, monitor, structured)) {
 				// A follow-up turn's accepted result is the run's final result too:
 				// terminalize the ref here, not just on the initial run (#11079).
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+				await AgentRegistry.global().markResultAcceptedAsync(id, session, monitor.yieldAcceptedAt());
 			}
 		} finally {
 			try {
@@ -5550,7 +5626,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			);
 		}
 		if (capture.parentArtifactManager) {
-			reopened.adoptArtifactManager(capture.parentArtifactManager);
+			await reopened.adoptArtifactManagerAsync(capture.parentArtifactManager);
 		}
 		// The stash died with the parked manager: hand the pending, never-promoted
 		// family candidate to the fresh one so the first eligible request after
@@ -6511,7 +6587,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (options.parentArtifactManager) {
-				sessionManager.adoptArtifactManager(options.parentArtifactManager);
+				await sessionManager.adoptArtifactManagerAsync(options.parentArtifactManager);
 			}
 			sessionOpenedAt = performance.now();
 			await resolveSubagentIrcRoot(sessionSpec.prompt, sessionManager, sessionFile);
@@ -6807,7 +6883,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
 			// `running` before the (possibly slow) cleanup below.
 			if (resultDelivered(outcome, monitor, structured)) {
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+				await AgentRegistry.global().markResultAcceptedAsync(id, session, monitor.yieldAcceptedAt());
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
@@ -6896,13 +6972,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				) {
 					const filter = { ownerId: id };
 					for (;;) {
-						const writers = jobManager
-							.getAllJobs(filter)
-							.filter(
-								job =>
-									job.origin === "shellChild" &&
-									(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
-							);
+						const writers = (await jobManager.getAllJobsAsync(filter)).filter(
+							job =>
+								job.origin === "shellChild" &&
+								(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
+						);
 						if (!writers.length) break;
 						await Promise.all(writers.map(job => job.promise));
 					}
@@ -7038,7 +7112,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		});
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		if (!done.refused) await AgentRegistry.global().setHistoryAsync(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		driver.publishing = false;
@@ -7052,9 +7126,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
 		const held = heldReservation;
 		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
+			const release = () => held.registry.releaseLaunchAsync(id, held.token);
 			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
-			else release();
+			else await release();
 		}
 	}
 }
