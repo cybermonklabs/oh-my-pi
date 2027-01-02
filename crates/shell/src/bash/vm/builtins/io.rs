@@ -707,7 +707,6 @@ fn read_line(
 		// the line first, or cuts the stream (no line end, the deadline
 		// passed). `finish_line` reports the refusal.
 		if st.over() && !eof {
-			ctx.probe(input(part + 1, true))?;
 			return Ok(finish_line(ctx, st, limit, Ended::Eof));
 		}
 		if timed_out {
