@@ -968,7 +968,6 @@ export async function shapeBlock(
 		steps = [];
 		outTokens = inTokens;
 	}
-	// A kept text names its saved copy: written now, so a result reverted or capped before the save leaves no artifact behind.
 	let textUrl = input.artifact;
 	if (run.copy !== undefined && text !== input.text && !capped) {
 		const url = await sink.save(run.copy, input.tool);
