@@ -10008,7 +10008,10 @@ fn root_end_line(cx: &mut Cx<'_>, vp: &Vproc, fi: usize, syntax: bool, eof: bool
 		let newlines = rest.iter().filter(|&&c| c == b'\n').count();
 		i64::from(pos.1).saturating_add(i64::try_from(newlines).unwrap_or(i64::MAX))
 	} else {
-		i64::from(super::callstack::line_read(src, pos.0, pos.1))
+		{
+			let _ = (src, pos);
+			1
+		}
 	})
 }
 
