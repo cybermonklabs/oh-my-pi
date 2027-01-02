@@ -60,9 +60,27 @@ export function addModelCallGuard(guard: ModelCallGuard, scope?: object): () => 
 	};
 }
 
+/**
+ * What a model-call scope may say about the calls made inside it. Any object is a scope; one with
+ * `ownerSessionId` names the session those calls are made for.
+ */
+export interface ModelCallScope {
+	/**
+	 * The session a call inside the scope is made for when it has no session id of its own
+	 * (`StreamOptions.ownerSessionId`). Read per call, so it follows a session that changes its id.
+	 */
+	readonly ownerSessionId?: () => string | undefined;
+}
+
 /** Runs `fn` with `scope` as the scope of every model call it makes, across its awaits and timers. */
 export function runInModelCallScope<T>(scope: object | undefined, fn: () => T): T {
 	return scope === undefined ? fn() : scopeStorage.run(scope, fn);
+}
+
+/** The session the innermost model-call scope around this call names, if it names one ({@link ModelCallScope}). */
+export function modelCallScopeOwner(): string | undefined {
+	const scope: ModelCallScope | undefined = scopeStorage.getStore();
+	return typeof scope?.ownerSessionId === "function" ? scope.ownerSessionId() : undefined;
 }
 
 function holdReason(model: Model<Api>): string | undefined {

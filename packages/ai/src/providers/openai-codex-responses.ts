@@ -536,8 +536,9 @@ interface CodexCompatibilityIdentity {
 	sessionId: string;
 	/**
 	 * Session the backend derives prompt-cache affinity from, sent in every
-	 * session header: the inherited route for a fork or side request
-	 * (`resolveCacheAffinitySessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
+	 * session header: the inherited route for a fork or side request, else the
+	 * session a one-shot is made for (`resolveCacheAffinitySessionId`), else
+	 * `sessionId`. Turn metadata keeps `sessionId`.
 	 */
 	affinitySessionId?: string;
 	threadId: string;

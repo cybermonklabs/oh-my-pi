@@ -247,7 +247,8 @@ export async function completeMediaRequest(
 		);
 	}
 
-	const telemetry = resolveTelemetry(session.getTelemetry?.(), session.getSessionId?.() ?? undefined);
+	const sessionId = session.getSessionId?.() ?? undefined;
+	const telemetry = resolveTelemetry(session.getTelemetry?.(), sessionId);
 	await agentPauseGate.waitOutUserPause(signal);
 	signal?.throwIfAborted();
 	const timeoutMs = cfgImagesQuestionTimeoutMs.get(session.settings);
@@ -291,6 +292,7 @@ export async function completeMediaRequest(
 				signal: effectiveSignal,
 				reasoning,
 				beforeDispatch: agentPauseGate.userPauseHold(effectiveSignal),
+				ownerSessionId: sessionId,
 			},
 			{ telemetry, oneshotKind: request.oneshotKind, completeImpl },
 		);

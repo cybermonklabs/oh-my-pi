@@ -4,6 +4,7 @@
 
 ### Added
 
+- `StreamOptions.ownerSessionId` names the session a request is made for when its `sessionId` is not that session's. Session headers (`X-Claude-Code-Session-Id`, `session-id`, `x-session-id`, `x-opencode-session`, a host's `sessionHeader` such as `x-litellm-session-id`) name it, so a gateway records one-shots under the session that made them; a request with no `sessionId` inside a model-call scope that names a session (`ModelCallScope.ownerSessionId`) takes that session.
 - `StreamOptions.connectTimeoutMs` gives up an HTTP attempt whose connection does not come up in that time; without it, packets that vanish hold an attempt for about two minutes. `OneshotRetryOptions.providerRetried(failure)` keeps `retryTransientCompletion` from repeating what the provider repeated already.
 - `ResolvedApiKey` names the kind of credential behind its bearer (`credentialType`: `oauth` or `api_key`) and, for an OAuth grant that another login minted, that login (`loginProvider`). `KeyCascade.getWithCredential` fills both.
 - `dispatchWhenOpen(hold, signal, send)` (`@oh-my-pi/pi-ai/utils/dispatch-hold`) sends in the step a `beforeDispatch` hook lets a request go, for a client that takes no such hook. `prewarmOpenAICodexResponses` takes a `beforeDispatch`, asked right before it opens a socket, and `prewarmModelConnection` a `skipIf`, asked right before it sends.

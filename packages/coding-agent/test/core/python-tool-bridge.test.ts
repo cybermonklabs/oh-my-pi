@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { modelCallScopeOwner, runInModelCallScope } from "@oh-my-pi/pi-ai";
 import { isEvalTimeoutControlEvent } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import {
 	disposePyToolBridge,
@@ -154,6 +155,27 @@ else:
 			expect(statusEvents.filter(event => !isEvalTimeoutControlEvent(event)).map(event => event.op)).toEqual([
 				"read",
 			]);
+		} finally {
+			unregister();
+		}
+	});
+
+	it("runs a call in the model-call scope of the execution that registered it, not the server's", async () => {
+		await disposePyToolBridge();
+		// One server serves every session; it starts inside whichever session first runs Python, here the parent.
+		await runInModelCallScope({ ownerSessionId: () => "parent" }, () => ensurePyToolBridge());
+		const owners: Array<string | undefined> = [];
+		const probe = fakeTool("probe", async () => {
+			owners.push(modelCallScopeOwner());
+			return text("ok");
+		});
+		const { callTool, unregister } = runInModelCallScope({ ownerSessionId: () => "subagent" }, () =>
+			register([probe]),
+		);
+		try {
+			expect((await callTool("probe")).status).toBe(200);
+			// A subagent's `completion()` and hint compressions reach the gateway under the subagent's session.
+			expect(owners).toEqual(["subagent"]);
 		} finally {
 			unregister();
 		}

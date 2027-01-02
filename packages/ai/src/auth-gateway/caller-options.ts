@@ -43,6 +43,8 @@ const OPTION_TIERS = {
 	anthropicCompaction: "client",
 	anthropicPrefixMismatchBehavior: "client",
 	sessionId: "client",
+	// Names the caller's own session, as `sessionId` does.
+	ownerSessionId: "client",
 	// Local host-lifecycle hint: never accepted from the wire.
 	oneOff: "server",
 	promptCacheKey: "client",

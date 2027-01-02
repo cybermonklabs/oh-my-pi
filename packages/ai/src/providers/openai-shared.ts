@@ -238,6 +238,8 @@ export interface OpenAIRequestSetupOptions {
 	promptCacheSessionId?: string;
 	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
 	affinitySessionId?: string;
+	/** Session the request is made for (`StreamOptions.ownerSessionId`): the host's session header names it over {@link sessionId}. */
+	ownerSessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
 	 * callers set it from the already-resolved `promptCacheSessionId` when an
@@ -421,7 +423,7 @@ export function resolveOpenAIRequestSetup(
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
-	applySessionHeader(headers, model.compat, options.sessionId);
+	applySessionHeader(headers, model.compat, options.ownerSessionId ?? options.sessionId);
 	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
