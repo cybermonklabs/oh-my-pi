@@ -10651,9 +10651,8 @@ pub fn set_try_block_flag(vp: &mut Vproc, value: i64, interrupt: bool) -> bool {
 	let set = match (value != 0, this, other) {
 		(false, true, true) => FlagSet::Only { interrupt: !interrupt },
 		(false, true, false) => {
-			*pending = exit
-				.map(TryEnd::Exit)
-				.or_else(|| returns.then_some(TryEnd::Return(*status)));
+			let _ = (returns, &status);
+			*pending = exit.map(TryEnd::Exit);
 			FlagSet::Gone
 		},
 		(true, false, true) => FlagSet::Both,
