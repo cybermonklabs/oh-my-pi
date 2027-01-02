@@ -255,7 +255,7 @@ mod cli {
 		let room = limit.saturating_sub(*held);
 		held::check_limit(read::json_cost(text.as_bytes()), room)
 			.map_err(|_| Refused::TooLong(TooLong { limit }))?;
-		let value = jaq_json::read::parse_one(text.as_bytes()).map_err(|_| Refused::Invalid)?;
+		let value = jaq_json::read::parse_single(text.as_bytes()).map_err(|_| Refused::Invalid)?;
 		bind(held, read::bound_size(&value, limit), limit).map_err(Refused::TooLong)?;
 		Ok(value)
 	}
