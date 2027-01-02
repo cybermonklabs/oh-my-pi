@@ -2831,7 +2831,7 @@ fn zsh_glob_forks(
 		&& globs
 			.iter()
 			.any(|(_, pattern)| super::zsh::zglob::may_run_code(pattern))
-		&& !super::killed::in_place(k, cx, vp, op)
+		&& !(false && super::killed::in_place(k, cx, vp, op))
 }
 
 /// zsh `execcmd_exec` forks for an external before it generates file
