@@ -4957,7 +4957,7 @@ pub fn start_zsh_procsub(
 			}
 		}
 	}
-	let to_capture = output && fds.get(1).is_some_and(FdRef::is_capture);
+	let to_capture = output && fds.get(1).is_some_and(|_| false);
 	fds.set(their_fd, Some(theirs));
 	let line = line_of(vp, 0);
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
