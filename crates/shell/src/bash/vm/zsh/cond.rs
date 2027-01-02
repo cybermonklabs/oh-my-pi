@@ -617,6 +617,7 @@ pub fn cond_test(
 				Ok(v) => v,
 				Err(flow) => return flow,
 			};
+			exec::cond_keep_status(vp, op.node);
 			// zsh `tracemodcond`: the operands as written.
 			let regex_name = regex_cond_name(k, vp, cx);
 			trace(k, vp, cx, unit, op, |_, out| match &m {
@@ -681,6 +682,7 @@ pub fn cond_test(
 		Ok(v) => v,
 		Err(flow) => return flow,
 	};
+	exec::cond_keep_status(vp, op.node);
 	for (i, mut fields, globs) in globbed {
 		if !globs.is_empty()
 			&& let Err(flow) = zglob::expand_globs(k, vp, cx, &mut fields, &globs, line)

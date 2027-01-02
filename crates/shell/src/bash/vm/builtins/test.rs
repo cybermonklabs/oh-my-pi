@@ -17,7 +17,7 @@ use crate::bash::{
 	vm::{
 		Cx, Kernel,
 		dynvars::{self, Site},
-		exec::{Flow, cleanup_jump, expanding, jump_out},
+		exec::{Flow, cleanup_jump, cond_keep_status, expanding, jump_out},
 		expand::arith_value,
 		probe::{self, absolute},
 		proc::{PendingWrite, Probe, ProbeResult, Slot, Vproc},
@@ -811,6 +811,7 @@ pub fn cond_test(
 		Err(flow) => return flow,
 	};
 	let (vals, v_subscript) = vals;
+	cond_keep_status(vp, op.node);
 	// `set -x`: bash shows a pattern operand with its quoting as
 	// backslashes (`[[ b == c\* ]]`), which is how it is expanded here.
 	if crate::bash::vm::xtrace::on(k, cx, vp) {
