@@ -34,11 +34,12 @@ use super::{
 use crate::bash::{
 	diag::Diag,
 	ids::Platform,
-	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table, VarValue},
+	store::{Attrs, Key, KeyBuf, MiscKey, Record, StateStore, StoreError, Table, VarValue},
 	syntax::zsh::tok::span,
 	vm::{
 		builtins::{zsh_mod_curses::CursesParam, zsh_mod_example::ExParam},
 		expand::{Expander, Stop, X},
+		proc::Vproc,
 		state::{self, Var},
 	},
 	zshopt::ZshOpt,
@@ -71,7 +72,7 @@ pub enum Tie {
 
 impl Tie {
 	/// Every tie.
-	const ALL: [Self; 10] = [
+	pub const ALL: [Self; 10] = [
 		Self::Path,
 		Self::Fpath,
 		Self::Cdpath,
@@ -130,6 +131,14 @@ impl Tie {
 			b':'
 		}
 	}
+}
+
+/// Whether `name` is the scalar side of a special tie that holds its own
+/// value (`PATH`, `FPATH`, `MANPATH`, …), not the computed
+/// `ZSH_EVAL_CONTEXT`: zsh keeps such a special through `unset`, and a
+/// function's `local` of it over an unset one is a new special.
+pub fn is_stored_tie_scalar(name: &[u8]) -> bool {
+	matches!(lookup(name), Some(Special::TiedScalar(t)) if t != Tie::ZshEvalContext)
 }
 
 /// A zsh special parameter.
@@ -810,7 +819,15 @@ pub fn make_local(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], scope: us
 		};
 		VarValue::Str(BString::from(format!("{}:{c}{base}", ex.k.seconds_origin(ex.vp))))
 	} else {
-		match get(ex, sp)? {
+		// The array side of a tie saves the value its scalar gives, set or
+		// not ([`tied_array_value`]): zsh keeps the value of a global array
+		// an `unset` marked ([`MiscKey::ZshUnsetTieArrays`]) and gives it
+		// back when the local ends.
+		let now = match sp {
+			Special::TiedArray(t) => tied_array_value(ex, t)?,
+			_ => get(ex, sp)?,
+		};
+		match now {
 			Some(PValue::Scalar(s)) => VarValue::Str(s),
 			Some(PValue::Array(a)) => super::params::indexed(a),
 			Some(PValue::Hash(h)) => VarValue::Assoc(h.into()),
@@ -824,6 +841,53 @@ pub fn make_local(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], scope: us
 	if !z.specials.iter().any(|n| n == name) {
 		z.specials.push(BString::from(name));
 		state::set_scope_zsh(&mut ex.k.root, ex.cx.store, ex.vp, scope, Some(z));
+	}
+	Ok(())
+}
+
+/// zsh `typeset_single`'s `newspecial` for the array side of a special tie
+/// (`local path`, `typeset -U path` in a function): the array itself
+/// becomes local in scope `scope` (its `-U` is `unique`, kept on its
+/// binding), and the scalar (`PATH`) stays what it was, not local (zsh
+/// 5.9: `${(t)PATH}` keeps no `-local`). zsh saves nothing when the scalar
+/// is a parameter of the same level (`same_level`: `local PATH` or `local
+/// -h PATH` before; its partner is "already local", builtin.c), so the
+/// array keeps its value, and a value given to it lands where the
+/// special's value is: in the scalar's local, or, past a local hiding the
+/// special, in the special itself, where it stays after the function
+/// returns (zsh 5.9). Otherwise the array starts empty and its value
+/// comes back when the scope ends ([`restore_locals`]).
+///
+/// # Errors
+/// Outside a zsh function scope; a store failure.
+pub fn make_local_array(
+	ex: &mut Expander<'_, '_>,
+	sp: Special,
+	name: &[u8],
+	scope: usize,
+	same_level: bool,
+	unique: bool,
+) -> X<()> {
+	if same_level {
+		let var = Var { attrs: Attrs::ZSH_LOCAL_SPECIAL, value: VarValue::Str(BString::default()) };
+		state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, scope, name, Some(var));
+	} else {
+		// Over an unset scalar the global array is unset too (zsh `unset
+		// PATH` sets `PM_UNSET` on both sides), and stays so when this
+		// local ends: zsh 5.9's `unset PATH; g() { local path=($C); }; g;
+		// print ${+PATH} ${+path}` prints `1 0` ([`end_tie_locals`]).
+		if let Special::TiedArray(t) = sp
+			&& t != Tie::ZshEvalContext
+			&& tied_array_value(ex, t)?.is_none()
+		{
+			mark_array_unset(ex, t, true)?;
+		}
+		make_local(ex, sp, name, scope)?;
+		set(ex, sp, name, PValue::Array(Vec::new()))?;
+	}
+	if unique && let Some(Some(mut var)) = state::scope_var(ex.cx.store, ex.vp, scope, name)? {
+		var.attrs = var.attrs.with(Attrs::ZSH_UNIQUE);
+		state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, scope, name, Some(var));
 	}
 	Ok(())
 }
@@ -849,40 +913,164 @@ pub fn restore_locals(ex: &mut Expander<'_, '_>) -> X<()> {
 		let Some(sp) = lookup(name).filter(|_| var.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL)) else {
 			continue;
 		};
-		let res = if sp == Special::Seconds {
-			let text = var.as_scalar().unwrap_or_default();
-			let (start, ty) = text.split_once_str(":").unwrap_or((text, &b"i"[..]));
-			if let Some(start) = std::str::from_utf8(start).ok().and_then(|s| s.parse().ok()) {
-				ex.k.set_seconds(ex.cx.store, ex.vp, start, 0);
-			}
-			let flags = match ty.first() {
-				Some(b'E') => PmFlags::EFLOAT,
-				Some(b'F') => PmFlags::FFLOAT,
-				_ => PmFlags::INTEGER,
-			};
-			let base = std::str::from_utf8(ty.get(1..).unwrap_or_default())
-				.ok()
-				.and_then(|s| s.parse().ok())
-				.unwrap_or(0);
-			set_seconds_type(ex, flags, base);
-			Ok(())
-		} else if var.attrs.contains(Attrs::INVISIBLE) {
-			unset(ex, sp, name)
-		} else {
-			let value = match var.value {
-				VarValue::Str(s) => PValue::Scalar(s),
-				VarValue::Indexed(items) => {
-					PValue::Array(items.iter().map(|(_, v)| v.clone()).collect())
-				},
-				VarValue::Assoc(items) => PValue::Hash(items.to_vec()),
-			};
-			set(ex, sp, name, value)
-		};
-		if let Err(Stop::Store(e)) = res {
-			return Err(Stop::Store(e));
-		}
+		restore_saved(ex, sp, name, var)?;
 	}
 	Ok(())
+}
+
+/// The ties of which the innermost scope (a zsh function's, about to end)
+/// holds a special local of either side: the scalar's own (`local PATH`,
+/// not a local hiding it) or the array's ([`make_local_array`]).
+/// [`end_tie_locals`] takes them once the scope has gone.
+///
+/// # Errors
+/// A store failure.
+pub fn tie_locals(ex: &mut Expander<'_, '_>) -> X<Vec<Tie>> {
+	let Some(top) = state::scope_count(&ex.k.root, ex.vp).checked_sub(1) else {
+		return Ok(Vec::new());
+	};
+	let mut ties = Vec::new();
+	for t in Tie::ALL {
+		if t == Tie::ZshEvalContext {
+			continue;
+		}
+		let scalar = matches!(
+			state::scope_var(ex.cx.store, ex.vp, top, t.scalar().as_bytes())?,
+			Some(Some(v)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
+		);
+		let array = matches!(
+			state::scope_var(ex.cx.store, ex.vp, top, t.array().as_bytes())?,
+			Some(Some(v)) if v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL)
+		);
+		if scalar || array {
+			ties.push(t);
+		}
+	}
+	Ok(ties)
+}
+
+/// zsh `scanendscope` puts a special local's saved value back through the
+/// special's set function, so the scalar of a tie that was unset where a
+/// function made either side local comes back set and empty. zsh 5.9:
+/// `unset PATH; f() { local PATH=$C; }; f; print ${+PATH} ${+path}` prints
+/// `1 0` (also for `local path=($C)`, `FPATH` and a caller's unset local
+/// `PATH`); a non-tie special such as `HISTSIZE` stays unset. The array
+/// keeps the state it has: unset since the local began (marked then:
+/// [`make_local_array`], `typeset_single`, [`unset_tie_side`]), or set
+/// again by an assignment to it in the function (`path=($B)`: zsh prints
+/// `1 1`). Called after the scope of [`tie_locals`] went.
+///
+/// # Errors
+/// A store failure.
+pub fn end_tie_locals(ex: &mut Expander<'_, '_>, ties: &[Tie]) -> X<()> {
+	for &t in ties {
+		let name = t.scalar().as_bytes();
+		if state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, name)?.is_some() {
+			continue;
+		}
+		let attrs = state::lookup_special_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+			.map_or(Attrs::NONE, |v| v.attrs)
+			.without(Attrs::INVISIBLE);
+		let var = state::Var::scalar(BString::default(), attrs);
+		state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+	}
+	Ok(())
+}
+
+/// The value `var`, the binding of the special `sp` made local
+/// ([`make_local`]), saved, put back through its set function, whose own
+/// complaints are not reported.
+fn restore_saved(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], var: Var) -> X<()> {
+	// A read-only special (`local status`, `local LINENO`) keeps the
+	// value it has: zsh 5.9's `f() { local status; false; }; f; print $?`
+	// prints `1`.
+	if sp.readonly() {
+		return Ok(());
+	}
+	let res = if sp == Special::Seconds {
+		let text = var.as_scalar().unwrap_or_default();
+		let (start, ty) = text.split_once_str(":").unwrap_or((text, &b"i"[..]));
+		if let Some(start) = std::str::from_utf8(start).ok().and_then(|s| s.parse().ok()) {
+			ex.k.set_seconds(ex.cx.store, ex.vp, start, 0);
+		}
+		let flags = match ty.first() {
+			Some(b'E') => PmFlags::EFLOAT,
+			Some(b'F') => PmFlags::FFLOAT,
+			_ => PmFlags::INTEGER,
+		};
+		let base = std::str::from_utf8(ty.get(1..).unwrap_or_default())
+			.ok()
+			.and_then(|s| s.parse().ok())
+			.unwrap_or(0);
+		set_seconds_type(ex, flags, base);
+		Ok(())
+	} else if var.attrs.contains(Attrs::INVISIBLE) {
+		unset(ex, sp, name)
+	} else {
+		let value = match var.value {
+			VarValue::Str(s) => PValue::Scalar(s),
+			VarValue::Indexed(items) => PValue::Array(items.iter().map(|(_, v)| v.clone()).collect()),
+			VarValue::Assoc(items) => PValue::Hash(items.to_vec()),
+		};
+		set(ex, sp, name, value)
+	};
+	match res {
+		Err(Stop::Store(e)) => Err(Stop::Store(e)),
+		_ => Ok(()),
+	}
+}
+
+/// zsh `typeset_single` for `local PATH` where the tie's array (`path`) is
+/// local at that level, scope `scope` ([`make_local_array`]): zsh saves
+/// nothing for the scalar (its partner is "already local", builtin.c) and
+/// does not empty it. Here the scalar's new local holds the value, so the
+/// value the array saved goes back to the special now, below that local,
+/// which brings it back when the scope ends; the array restores nothing.
+/// Returns the array's value now, which the scalar's local keeps (`None`
+/// when the array is not local at `scope`).
+///
+/// # Errors
+/// A store failure.
+pub fn hand_save_to_scalar(
+	ex: &mut Expander<'_, '_>,
+	array: &[u8],
+	scope: usize,
+) -> X<Option<PValue>> {
+	let Some(Some(var)) = state::scope_var(ex.cx.store, ex.vp, scope, array)? else {
+		return Ok(None);
+	};
+	let Some(sp) = lookup(array).filter(|_| var.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL)) else {
+		return Ok(None);
+	};
+	let now = get(ex, sp)?.unwrap_or(PValue::Array(Vec::new()));
+	if let Some(mut z) = state::scope_zsh(ex.cx.store, ex.vp, scope)?
+		&& let Some(at) = z.specials.iter().position(|n| n == array)
+	{
+		z.specials.remove(at);
+		state::set_scope_zsh(&mut ex.k.root, ex.cx.store, ex.vp, scope, Some(z));
+		// Below the scalar's new local, which holds the value the search
+		// reads: the command hash table stays (zsh 5.9 keeps a `hash` pin
+		// through `local path=($B); hash p=$C/p; local PATH`).
+		match sp {
+			Special::TiedArray(t) if !var.attrs.contains(Attrs::INVISIBLE) => {
+				let value = match var.value {
+					VarValue::Indexed(items) => {
+						PValue::Array(items.iter().map(|(_, v)| v.clone()).collect())
+					},
+					VarValue::Str(s) => PValue::Scalar(s),
+					VarValue::Assoc(items) => PValue::Hash(items.to_vec()),
+				};
+				store_tied_array(ex, t, value)?;
+			},
+			Special::TiedArray(t) => {
+				if !super::params::keep_hidden_path(ex, t.scalar().as_bytes(), true)? {
+					state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes());
+				}
+			},
+			_ => restore_saved(ex, sp, array, var)?,
+		}
+	}
+	Ok(Some(now))
 }
 
 /// The type `typeset` gave `SECONDS` (zsh `setsecondstype`;
@@ -1104,17 +1292,10 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		Special::TiedScalar(Tie::ZshEvalContext) => {
 			scalar(BString::from(eval_context(ex.vp).join(&b":"[..])))
 		},
-		Special::TiedArray(t) => {
-			// The array side is unset with its scalar (`unset MANPATH`).
-			let Some(v) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())? else {
-				return Ok(None);
-			};
-			let sep = t.separator(ex.k.engine.config().platform);
-			Ok(Some(PValue::Array(match v.as_scalar() {
-				Some(s) if !s.is_empty() => s.split(|&c| c == sep).map(BString::from).collect(),
-				_ => Vec::new(),
-			})))
-		},
+		// zsh's getter reads the scalar whatever `PM_UNSET` says: an array
+		// an `unset` left unset reads unset through getparam
+		// ([`array_left_unset`]).
+		Special::TiedArray(t) => tied_array_value(ex, t),
 		Special::Options => {
 			let mut out = Vec::with_capacity(ZshOpt::COUNT);
 			for o in ZshOpt::iter() {
@@ -1492,6 +1673,22 @@ pub(super) fn read_once(
 	Ok(words)
 }
 
+/// The directories a command search reads: zsh's `path` array, the
+/// special `PATH` split at its separator, past a local hiding it
+/// ([`state::lookup_special`]); none when `PATH` is unset or empty. Raw,
+/// as [`super::params::getaparam`] returns them.
+///
+/// # Errors
+/// A store failure.
+pub fn search_dirs(ex: &mut Expander<'_, '_>) -> X<Vec<BString>> {
+	let sep = Tie::Path.separator(ex.k.engine.config().platform);
+	let var = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?;
+	Ok(match var.as_deref().and_then(Var::as_scalar) {
+		Some(s) if !s.is_empty() => s.split(|&c| c == sep).map(BString::from).collect(),
+		_ => Vec::new(),
+	})
+}
+
 /// zsh `fillcmdnamtable` (`hashdir` of each directory of `$path` not
 /// checked yet): every entry of every absolute directory of `$PATH`
 /// (only executable plain files under `HASH_EXECUTABLES_ONLY`) not in the
@@ -1510,7 +1707,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 		fsprobe::FsReq,
 		proc::{Atom, Probe},
 	};
-	let path = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+	let path = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
 	if matches!(
@@ -1801,19 +1998,7 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 			crate::bash::vm::builtins::zsh_mod_example::param_set(ex, p, value)?;
 		},
 		Special::TiedArray(t) => {
-			let sep = t.separator(ex.k.engine.config().platform);
-			let joined = BString::from(as_array(value).join(&[sep][..]));
-			let attrs = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
-				.map_or(crate::bash::store::Attrs::NONE, |v| v.attrs)
-				.without(crate::bash::store::Attrs::INVISIBLE);
-			state::store_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				Some(state::Var::scalar(joined, attrs)),
-				state::Level::Dynamic,
-			);
+			store_tied_array(ex, t, value)?;
 			// zsh `arrfixenv`: a new `path` empties the command hash table.
 			if t.scalar() == "PATH" {
 				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
@@ -1898,6 +2083,267 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 		_ => return Err(Stop::Fail(Diag::Readonly { name: BString::from(name) })),
 	}
 	Ok(())
+}
+
+/// The value of the array side `t` of a special tie, split from its
+/// scalar: unset with the scalar (`unset MANPATH`), and the special
+/// scalar itself past a local hiding it (zsh 5.9: `local -h PATH=/q;
+/// print $path` prints the caller's). An empty scalar is one empty word
+/// when a store left it so ([`MiscKey::ZshTieEmptyWord`]), else none.
+pub fn tied_array_value(ex: &mut Expander<'_, '_>, t: Tie) -> X<Option<PValue>> {
+	let Some(v) = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+	else {
+		return Ok(None);
+	};
+	let sep = t.separator(ex.k.engine.config().platform);
+	let words = match v.as_scalar() {
+		Some(s) if !s.is_empty() => Some(s.split(|&c| c == sep).map(BString::from).collect()),
+		Some(_) => None,
+		None => Some(Vec::new()),
+	};
+	let words = match words {
+		Some(w) => w,
+		None if tie_marked(ex, MiscKey::ZshTieEmptyWord, t)? => vec![BString::default()],
+		None => Vec::new(),
+	};
+	Ok(Some(PValue::Array(words)))
+}
+
+/// zsh's setter of the scalar of tie `t` splits the value it stores into
+/// the array (`colonsplit`), so an empty one is one empty word: zsh 5.9's
+/// `path=(); PATH=; print ${#path}` prints `1`. Called at each store of
+/// the special scalar's value, not of a local hiding it.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn scalar_stored(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
+	Ok(scalar_stored_in(&mut ex.k.root, ex.cx.store, ex.vp, t)?)
+}
+
+/// [`scalar_stored`] over the state itself: a command's prefix
+/// assignment (`CDPATH= f`) and a value the shell imports.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn scalar_stored_in(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	t: Tie,
+) -> Result<(), StoreError> {
+	if t == Tie::ZshEvalContext {
+		return Ok(());
+	}
+	mark_tie_in(root, store, vp, MiscKey::ZshTieEmptyWord, t, true)
+}
+
+/// zsh `scanendscope`, and the end of a command's prefix assignments, put
+/// the value that scope `i`'s binding of a special tie's scalar hid back
+/// through the scalar's setter ([`scalar_stored`]): zsh 5.9's `path=();
+/// f() { local PATH=/x; }; f; print ${#path}` prints `1`. A local hiding
+/// the special (`local -h PATH`) set nothing. Called as the scope goes.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn end_tie_scope(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	i: usize,
+) -> Result<(), StoreError> {
+	if !state::scope_may_bind(root, vp, i) {
+		return Ok(());
+	}
+	for t in Tie::ALL {
+		if t == Tie::ZshEvalContext {
+			continue;
+		}
+		// A scalar that is no parameter ([`state::detached`]): its name's
+		// local was an ordinary one.
+		let name = t.scalar().as_bytes();
+		if matches!(
+			state::scope_var(store, vp, i, name)?,
+			Some(Some(v)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
+		) && state::detached(store, vp, name)?.is_none()
+		{
+			mark_tie_in(root, store, vp, MiscKey::ZshTieEmptyWord, t, true)?;
+		}
+	}
+	Ok(())
+}
+
+/// The array side `t` of a special tie takes `value`, joined into the
+/// special scalar itself, past a local hiding it: zsh 5.9's `local -h
+/// PATH=/q; path=($C)` sets the caller's `PATH`, which keeps `$C` after the
+/// function returns. A store at the array's global binding sets that
+/// array again after an `unset` left it unset ([`mark_array_unset`]). The
+/// command hash table is the caller's to empty ([`set`]).
+pub fn store_tied_array(ex: &mut Expander<'_, '_>, t: Tie, value: PValue) -> X<()> {
+	let sep = t.separator(ex.k.engine.config().platform);
+	let words = match value {
+		PValue::Array(a) => a,
+		PValue::Scalar(s) => vec![s],
+		PValue::Hash(h) => h.into_iter().flat_map(|(k, v)| [k, v]).collect(),
+	};
+	// `path=('')` joins to the same empty scalar as `path=()`.
+	let empty_word = matches!(words.as_slice(), [w] if w.is_empty());
+	let joined = BString::from(words.join(&[sep][..]));
+	let name = t.scalar().as_bytes();
+	let attrs = state::lookup_special_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+		.map_or(Attrs::NONE, |v| v.attrs)
+		.without(Attrs::INVISIBLE);
+	let var = state::Var::scalar(joined, attrs);
+	state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+	mark_tie(ex, MiscKey::ZshTieEmptyWord, t, empty_word)?;
+	if !array_bound_locally(ex, t)? {
+		mark_array_unset(ex, t, false)?;
+	}
+	Ok(())
+}
+
+/// Whether a scope binds the array side of tie `t` (`local path`,
+/// [`make_local_array`]): its own parameter there, not the global one.
+fn array_bound_locally(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
+	Ok(state::lookup_declared_scoped(&ex.k.root, ex.cx.store, ex.vp, t.array().as_bytes())?
+		.1
+		.is_some())
+}
+
+/// Whether an `unset` left the global array side of tie `t` unset
+/// ([`MiscKey::ZshUnsetTieArrays`]).
+pub fn array_marked_unset(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
+	tie_marked(ex, MiscKey::ZshUnsetTieArrays, t)
+}
+
+/// Whether the `Record::Words` of `key` holds the array name of tie `t`.
+fn tie_marked(ex: &mut Expander<'_, '_>, key: MiscKey, t: Tie) -> X<bool> {
+	Ok(matches!(
+		state::record(ex.cx.store, ex.vp, Key::Misc(key))?,
+		Some(Record::Words(w)) if w.iter().any(|n| n == t.array().as_bytes())
+	))
+}
+
+/// Whether the array side of tie `t` reads as unset where the shell is: an
+/// `unset` left the global array unset ([`array_marked_unset`]) and no
+/// scope binds the name ([`array_bound_locally`]). zsh keeps `PM_UNSET`
+/// on the global `path` node.
+pub fn array_left_unset(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
+	Ok(array_marked_unset(ex, t)? && !array_bound_locally(ex, t)?)
+}
+
+/// zsh `assignaparam` on the global array side of tie `t` left unset: the
+/// assignment sets it again, and `+=` appends to the value it still holds
+/// (its getter reads the scalar; zsh 5.9: `f() { local PATH=$B; unset
+/// path; }; f; path+=($C)` makes `PATH` `$A:$C`). Called before the
+/// assignment reads the old value.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn revive_tied_array(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
+	if array_left_unset(ex, t)? {
+		mark_array_unset(ex, t, false)?;
+	}
+	Ok(())
+}
+
+/// Mark (`on`) or clear the global array side of tie `t` as unset
+/// ([`MiscKey::ZshUnsetTieArrays`]).
+pub fn mark_array_unset(ex: &mut Expander<'_, '_>, t: Tie, on: bool) -> X<()> {
+	mark_tie(ex, MiscKey::ZshUnsetTieArrays, t, on)
+}
+
+/// Put the array name of tie `t` in (`on`) or take it out of the
+/// `Record::Words` of `key`.
+fn mark_tie(ex: &mut Expander<'_, '_>, key: MiscKey, t: Tie, on: bool) -> X<()> {
+	Ok(mark_tie_in(&mut ex.k.root, ex.cx.store, ex.vp, key, t, on)?)
+}
+
+/// [`mark_tie`] over the state itself.
+fn mark_tie_in(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	key: MiscKey,
+	t: Tie,
+	on: bool,
+) -> Result<(), StoreError> {
+	let mut words = match state::record(store, vp, Key::Misc(key))? {
+		Some(Record::Words(w)) => w.clone(),
+		_ => Vec::new(),
+	};
+	let name = t.array().as_bytes();
+	if words.iter().any(|n| n == name) == on {
+		return Ok(());
+	}
+	words.retain(|n| n != name);
+	if on {
+		words.push(BString::from(name));
+	}
+	let rec = (!words.is_empty()).then_some(Record::Words(words));
+	state::store_record(root, store, vp, KeyBuf::Misc(key), rec);
+	Ok(())
+}
+
+/// zsh `unsetparam_pm` of one side of tie `t` while the scalar's visible
+/// binding is a function's local of the special (not one hiding it) and
+/// the array has no local: the global array, the local's partner, is unset
+/// with it ([`MiscKey::ZshUnsetTieArrays`]), and stays so when the scope
+/// ends and the scalar comes back set. zsh 5.9: `PATH=$A; f() { local
+/// PATH=$B; unset path; }; f; print ${+PATH} ${+path}` prints `1 0`.
+/// Called before the unset.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn unset_tie_side(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
+	if t == Tie::ZshEvalContext || array_bound_locally(ex, t)? {
+		return Ok(());
+	}
+	let local_special = matches!(
+		state::lookup_declared_scoped(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?,
+		(Some(v), Some(_)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
+	);
+	if local_special {
+		mark_array_unset(ex, t, true)?;
+	}
+	Ok(())
+}
+
+/// zsh `unsetparam_pm` of the global side of tie `t` whose partner
+/// `other` (the other side's name) a function's local hides (`local -h
+/// PATH; unset path`, or `local -h path; unset PATH`): zsh walks past
+/// that ordinary local to the partner's global special and unlinks it, so
+/// the partner's name is an ordinary parameter from then on
+/// ([`state::detached`]). The side unset has no local of its own.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn drops_partner(ex: &mut Expander<'_, '_>, t: Tie, other: &[u8]) -> X<bool> {
+	if t == Tie::ZshEvalContext || state::detached(ex.cx.store, ex.vp, other)?.is_some() {
+		return Ok(false);
+	}
+	let own = if other == t.scalar().as_bytes() {
+		array_bound_locally(ex, t)?
+	} else {
+		state::lookup_declared_scoped(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+			.1
+			.is_some()
+	};
+	Ok(!own && state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, other)?)
+}
+
+/// Whether `typeset -h` marked the global array side of tie `t`
+/// ([`MiscKey::ZshHiddenTieArrays`]).
+pub fn array_marked_hidden(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
+	tie_marked(ex, MiscKey::ZshHiddenTieArrays, t)
+}
+
+/// `typeset ±h` of the global array side of tie `t`: zsh keeps `PM_HIDE`
+/// on the global `path` node, so a function's `local path` is an
+/// ordinary parameter (zsh 5.9's `typeset -h path; f() { local path=($C);
+/// print ${(t)path}; }; f` prints `array-local`, and a `hash` pin stays)
+/// ([`MiscKey::ZshHiddenTieArrays`]).
+pub fn mark_array_hidden(ex: &mut Expander<'_, '_>, t: Tie, on: bool) -> X<()> {
+	mark_tie(ex, MiscKey::ZshHiddenTieArrays, t, on)
 }
 
 /// zsh/parameter `setpmfunctions` (`functions=(…)`, `functions+=(…)`)
@@ -2050,13 +2496,35 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			Ok(())
 		},
 		Special::TiedArray(t) => {
-			state::unset_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				state::UnsetKeeps::AllScoped,
-			);
+			// The special scalar itself, past a local hiding it (zsh 5.9:
+			// `local -h PATH=/q; unset path` leaves the caller's unset).
+			let scalar = t.scalar().as_bytes();
+			unset_tie_side(ex, t)?;
+			let was_set = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?.is_some();
+			if drops_partner(ex, t, scalar)? {
+				// zsh `unsetparam_pm` walks past the local hiding `PATH` to
+				// the global special, unsets it and unlinks it from the
+				// local, so no `PATH` is left when the scope ends and the name
+				// is an ordinary parameter from then on ([`state::detached`]);
+				// `path` stays special and unset. zsh 5.9: `f() { local -h
+				// PATH=/q; unset path; }; f; PATH=/usr/bin; ls` is `command
+				// not found`, `${(t)PATH}` `scalar`.
+				state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar);
+				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, scalar, None);
+				mark_array_unset(ex, t, true)?;
+			} else if !super::params::keep_hidden_path(ex, scalar, true)? {
+				// A global `PATH` that `typeset -h` hid stays, unset and
+				// hidden, past a local hiding it too
+				// ([`super::params::keep_hidden_path`]).
+				state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar);
+			}
+			// zsh `arrfixenv`: `unset path` unsets `PATH` with it and
+			// empties the command hash table, as an assignment does. Over
+			// an unset `PATH` it changes nothing: zsh 5.9 keeps a pin made
+			// after `unset PATH` through a later `unset path`.
+			if was_set && t.scalar() == "PATH" {
+				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+			}
 			Ok(())
 		},
 		Special::Mapfile => crate::bash::vm::builtins::zsh_mod_mapfile::unset_whole(ex),

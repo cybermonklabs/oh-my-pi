@@ -175,7 +175,10 @@ pub fn spckword(zw: &mut Zw<'_, '_>, mut s: Vec<u8>, cmd: bool, k: SpK) -> WResu
 			return k(zw, s);
 		},
 	};
-	let path = zw.getaparam(b"path").unwrap_or_default();
+	// zsh's `path` array: the special's, past a local hiding it.
+	let path = zw
+		.params(crate::bash::vm::zsh::specials::search_dirs)
+		.unwrap_or_default();
 	let cdpath = zw
 		.getaparam(b"cdpath")
 		.unwrap_or_default()

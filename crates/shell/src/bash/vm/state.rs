@@ -12,7 +12,7 @@
 //! keeps only facts derived from the store ([`Root`]), kept exact by its own
 //! writes and dropped when the store's epoch says another writer changed it.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use bstr::{BStr, BString};
 use hashbrown::DefaultHashBuilder;
@@ -1092,16 +1092,25 @@ const fn private_hidden(at: usize, innermost: Option<usize>) -> bool {
 /// dynamic lookup: a zsh private parameter hidden from the running
 /// function ([`private_hidden`]) is skipped.
 fn vec_binding(vp: &Vproc, name: &[u8]) -> Option<usize> {
-	vp.scopes.iter().enumerate().rev().find_map(|(i, s)| {
-		let entry = s.vars.get(name)?;
-		let private = entry
-			.as_ref()
-			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_PRIVATE));
-		if private && vp.scopes[i + 1..].iter().any(|s| s.func.is_some()) {
-			return None;
-		}
-		Some(i)
-	})
+	vec_binding_below(vp, name, vp.scopes.len())
+}
+
+/// [`vec_binding`] among `vp`'s scopes below index `top`.
+fn vec_binding_below(vp: &Vproc, name: &[u8], top: usize) -> Option<usize> {
+	vp.scopes[..top.min(vp.scopes.len())]
+		.iter()
+		.enumerate()
+		.rev()
+		.find_map(|(i, s)| {
+			let entry = s.vars.get(name)?;
+			let private = entry
+				.as_ref()
+				.is_some_and(|v| v.attrs.contains(Attrs::ZSH_PRIVATE));
+			if private && vp.scopes[i + 1..].iter().any(|s| s.func.is_some()) {
+				return None;
+			}
+			Some(i)
+		})
 }
 
 /// Whether the innermost scope binding `name`, with no zsh/param/private
@@ -1445,6 +1454,186 @@ pub fn lookup_declared_scoped<'a>(
 		At::Global => None,
 	};
 	Ok((var_at(store, vp, name, at)?, scope))
+}
+
+/// Whether `var`, bound in a scope, is a zsh local that hides the special
+/// parameter of its name ([`Attrs::ZSH_ORDINARY`]: `local -h PATH`, or a
+/// local made where the visible parameter of that name is no special or
+/// carries `-h`): an ordinary parameter, which the special's own uses do
+/// not see.
+fn hides_special(var: Option<&Var>) -> bool {
+	var.is_some_and(|v| v.attrs.contains(Attrs::ZSH_ORDINARY))
+}
+
+/// Where `vp` binds the special parameter `name` itself: the innermost
+/// binding that is no scope's local hiding it ([`hides_special`]), else
+/// the global state; and whether a hiding local was passed on the way.
+/// A global binding with the mark (`typeset -h PATH` outside every
+/// function) is the special itself: zsh keeps it special.
+fn special_binding(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<(At, bool), StoreError> {
+	let mut at = bound_at(root, store, vp, name)?;
+	let mut passed = false;
+	while let At::Scope(inside) = at {
+		if !hides_special(var_at(store, vp, name, at)?) {
+			break;
+		}
+		passed = true;
+		at = match inside {
+			In::Vec(i) => vec_binding_below(vp, name, i).map_or(At::Global, |i| At::Scope(In::Vec(i))),
+			In::Store(depth) => root_binding_below(root, store, name, depth, true)?
+				.map_or(At::Global, |d| At::Scope(In::Store(d))),
+		};
+	}
+	Ok((at, passed))
+}
+
+/// [`lookup`] of the special parameter `name` itself, past every zsh
+/// local that hides it ([`special_binding`]): what a command search reads
+/// for `PATH` and `PATHEXT`, and what zsh's tied array `path` shows. zsh
+/// 5.9 runs `$A/p` for `PATH=$A; f() { local -h PATH=$B; p; }; f`: the
+/// hidden local is an ordinary parameter, and the search reads the
+/// special. With no hiding local this is [`lookup`]. A special that a
+/// dropped partner left ([`detached`]) reads the value its record holds.
+///
+/// # Errors
+/// [`StoreError`] when a variable cannot be read.
+pub fn lookup_special<'a>(
+	root: &Root,
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
+	name: &[u8],
+) -> Result<Option<Cow<'a, Var>>, StoreError> {
+	if let Some(held) = detached(store, vp, name)? {
+		return Ok(held.map(|v| Cow::Owned(Var::scalar(v, Attrs::NONE))));
+	}
+	let var = match special_binding(root, store, vp, name)? {
+		(_, false) => lookup(root, store, vp, name)?,
+		(at, true) => var_at(store, vp, name, at)?.filter(|v| !v.attrs.contains(Attrs::INVISIBLE)),
+	};
+	Ok(var.map(Cow::Borrowed))
+}
+
+/// zsh: whether `name` is a special tie side that is no parameter, and the
+/// value the special that stays holds for it ([`MiscKey::ZshDetachedTies`]):
+/// `None` when it is not one; `Some(None)` when its special holds no value.
+/// `local -h PATH; unset path` drops the global `PATH`, and zsh/watch
+/// loaded with its `WATCH` feature off has no `WATCH`: the name is an
+/// ordinary parameter from then on, and the value `path` (`watch`) sets is
+/// what the command search (the special) reads.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn detached(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<Option<Option<BString>>, StoreError> {
+	let Some(Record::Words(words)) = record(store, vp, Key::Misc(MiscKey::ZshDetachedTies))? else {
+		return Ok(None);
+	};
+	Ok(words.iter().find_map(|e| detached_entry(e, name)))
+}
+
+/// The value of `e`, an entry of [`MiscKey::ZshDetachedTies`], when it is
+/// `name`'s: `NAME` (none) or `NAME=value`.
+fn detached_entry(e: &[u8], name: &[u8]) -> Option<Option<BString>> {
+	let rest = e.strip_prefix(name)?;
+	match rest.split_first() {
+		None => Some(None),
+		Some((b'=', value)) => Some(Some(BString::from(value))),
+		Some(_) => None,
+	}
+}
+
+/// Record `name` as a dropped special tie side ([`detached`]) whose
+/// special holds `value`. A store failure is kept on `root`.
+pub fn set_detached(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	value: Option<&[u8]>,
+) {
+	let mut entry = BString::from(name);
+	if let Some(v) = value {
+		entry.push(b'=');
+		entry.extend_from_slice(v);
+	}
+	edit_detached(root, store, vp, name, Some(entry));
+}
+
+/// Give `name` back to its special tie ([`detached`]): zsh/watch turning
+/// a feature on again adds the parameter. A store failure is kept on
+/// `root`.
+pub fn clear_detached(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, name: &[u8]) {
+	edit_detached(root, store, vp, name, None);
+}
+
+/// Replace `name`'s entry of [`MiscKey::ZshDetachedTies`] with `entry`.
+fn edit_detached(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	entry: Option<BString>,
+) {
+	let mut words: Vec<BString> = match record(store, vp, Key::Misc(MiscKey::ZshDetachedTies)) {
+		Ok(Some(Record::Words(w))) => w
+			.iter()
+			.filter(|e| detached_entry(e, name).is_none())
+			.cloned()
+			.collect(),
+		Ok(_) => Vec::new(),
+		Err(err) => return root.fail(err),
+	};
+	words.extend(entry);
+	store_record(
+		root,
+		store,
+		vp,
+		KeyBuf::Misc(MiscKey::ZshDetachedTies),
+		(!words.is_empty()).then_some(Record::Words(words)),
+	);
+}
+
+/// [`lookup_declared`] of the special parameter `name` itself
+/// ([`special_binding`]): declared-but-unset variables are returned.
+///
+/// # Errors
+/// [`StoreError`] when a variable cannot be read.
+pub fn lookup_special_declared<'a>(
+	root: &Root,
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
+	name: &[u8],
+) -> Result<Option<&'a Var>, StoreError> {
+	// A dropped special ([`detached`]) has no binding.
+	if detached(store, vp, name)?.is_some() {
+		return Ok(None);
+	}
+	let (at, _) = special_binding(root, store, vp, name)?;
+	var_at(store, vp, name, at)
+}
+
+/// Whether the innermost binding of `name` is a scope's local that hides
+/// the special parameter of that name ([`hides_special`]); a global
+/// binding never is.
+///
+/// # Errors
+/// [`StoreError`] when a variable cannot be read.
+pub fn hidden_local(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<bool, StoreError> {
+	let at = bound_at(root, store, vp, name)?;
+	Ok(matches!(at, At::Scope(_)) && hides_special(var_at(store, vp, name, at)?))
 }
 
 /// A token for a cache of something derived from the locale variables
@@ -1977,15 +2166,7 @@ pub fn unset_var(
 		Ok(Unbind::Keep(at, var)) => {
 			// The local stays declared, unset, with its attributes
 			// (`local v=x; unset v; declare -p v` → `declare -- v`).
-			let kept = var.map(|v| {
-				let value = match v.value {
-					VarValue::Str(_) => VarValue::Str(BString::default()),
-					VarValue::Indexed(_) => VarValue::Indexed(Default::default()),
-					VarValue::Assoc(_) => VarValue::Assoc(Default::default()),
-				};
-				Var { attrs: v.attrs.with(Attrs::INVISIBLE), value }
-			});
-			put_scope(root, store, vp, at, name, kept);
+			put_scope(root, store, vp, at, name, var.map(unset_copy));
 		},
 		Ok(Unbind::Remove { at, call }) => {
 			for at in std::iter::once(at).chain(call) {
@@ -1999,6 +2180,75 @@ pub fn unset_var(
 		},
 		Ok(Unbind::Outer) => put_outer(root, store, vp, name, None),
 		Err(err) => root.fail(err),
+	}
+}
+
+/// `var` declared but unset, keeping its attributes and the shape of its
+/// value ([`unset_var`]).
+fn unset_copy(v: Var) -> Var {
+	let value = match v.value {
+		VarValue::Str(_) => VarValue::Str(BString::default()),
+		VarValue::Indexed(_) => VarValue::Indexed(Default::default()),
+		VarValue::Assoc(_) => VarValue::Assoc(Default::default()),
+	};
+	Var { attrs: v.attrs.with(Attrs::INVISIBLE), value }
+}
+
+/// Store `var` (or unset with `None`) into the special parameter `name`
+/// itself, past every zsh local that hides it ([`special_binding`]): zsh's
+/// `path=($C)` under `local -h PATH=/q` sets the special `PATH`, which
+/// keeps `$C` after the function returns. With no hiding local this is
+/// [`store_var`] at [`Level::Dynamic`].
+pub fn store_special(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	var: Option<Var>,
+) {
+	// A special a dropped partner leaves ([`detached`]) keeps its value in
+	// the record.
+	match detached(store, vp, name) {
+		Ok(Some(_)) => {
+			let value = var.as_ref().and_then(Var::as_scalar).map(|v| v.to_vec());
+			return set_detached(root, store, vp, name, value.as_deref());
+		},
+		Ok(None) => {},
+		Err(err) => return root.fail(err),
+	}
+	match special_binding(root, store, vp, name) {
+		Ok((_, false)) => store_var(root, store, vp, name, var, Level::Dynamic),
+		Ok((At::Scope(at), true)) => put_scope(root, store, vp, at, name, var),
+		Ok((At::Global, true)) => put_outer(root, store, vp, name, var),
+		Err(err) => root.fail(err),
+	}
+}
+
+/// zsh `unset` of the special parameter `name` itself, past every local
+/// that hides it ([`special_binding`]): a scope's binding stays declared
+/// but unset with its attributes, as [`UnsetKeeps::AllScoped`] keeps it,
+/// and a global one goes. zsh's `unset path` under `local -h PATH=/q`
+/// unsets the special `PATH`, still unset after the function returns.
+pub fn unset_special(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, name: &[u8]) {
+	match detached(store, vp, name) {
+		Ok(Some(_)) => return set_detached(root, store, vp, name, None),
+		Ok(None) => {},
+		Err(err) => return root.fail(err),
+	}
+	let at = match special_binding(root, store, vp, name) {
+		Ok((_, false)) => return unset_var(root, store, vp, name, UnsetKeeps::AllScoped),
+		Ok((at, true)) => at,
+		Err(err) => return root.fail(err),
+	};
+	match at {
+		At::Scope(inside) => match var_at(store, vp, name, at) {
+			Ok(var) => {
+				let kept = var.cloned().map(unset_copy);
+				put_scope(root, store, vp, inside, name, kept);
+			},
+			Err(err) => root.fail(err),
+		},
+		At::Global => put_outer(root, store, vp, name, None),
 	}
 }
 
@@ -3179,6 +3429,79 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 	root.write(store, Change::Del(Key::Scope(depth)));
 	root.depth = depth;
 	true
+}
+
+/// Whether scope `i` of `vp` binds a variable that chooses the file a
+/// bare command runs: the special `PATH`, on a Windows engine `PATHEXT`
+/// ([`super::builtins::resets_hash`]), and in zsh the `path` array tied to
+/// `PATH`. A zsh local that hides the special ([`hides_special`]: `local
+/// -h PATH`, `local -h path`) is an ordinary parameter, which no search
+/// reads ([`lookup_special`]): its scope changes no answer of the hash
+/// table, and zsh 5.9 still runs a `hash` pin after such a function.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+fn binds_search_var(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	i: usize,
+) -> Result<bool, StoreError> {
+	if !scope_may_bind(root, vp, i) {
+		return Ok(false);
+	}
+	let binds = |store: &mut dyn StateStore, name: &[u8]| -> Result<bool, StoreError> {
+		Ok(scope_var(store, vp, i, name)?.is_some_and(|var| !hides_special(var.as_ref())))
+	};
+	for name in [&b"PATH"[..], b"PATHEXT"] {
+		if super::builtins::resets_hash(root.platform(), name) && binds(store, name)? {
+			return Ok(true);
+		}
+	}
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !binds(store, b"path")? {
+		return Ok(false);
+	}
+	// `local path` beside its scalar's local at the same level saves
+	// nothing (zsh's partner "already local",
+	// [`super::zsh::specials::make_local_array`]): that binding only marks
+	// the array local, its scope's end gives back no search path, and zsh
+	// 5.9 keeps a `hash` pin made after `local -h PATH=$B; local path=($C)`
+	// when the function returns. A saved one is in the scope's list of
+	// specials to restore.
+	let marker = scope_var(store, vp, i, b"path")?
+		.flatten()
+		.is_some_and(|v| v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL));
+	Ok(!marker || scope_zsh(store, vp, i)?.is_some_and(|z| z.specials.iter().any(|n| n == b"path")))
+}
+
+/// Pop `vp`'s innermost scope as the function call, trap or command that
+/// pushed it ends ([`drop_scope`]), emptying the command hash table first
+/// when the scope bound a search variable ([`binds_search_var`]): the
+/// value the scope hid comes back, and a name hashed while the scope's own
+/// value was in force may now be another file. bash 5.2.37 and zsh 5.9
+/// both search again, so after a function with a `local PATH` returns the
+/// caller's own file runs. In zsh the scalar of a special tie the scope
+/// bound comes back through its setter
+/// ([`super::zsh::specials::end_tie_scope`]). A store failure is kept on
+/// `root`.
+pub fn close_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
+	if let Some(top) = scope_count(root, vp).checked_sub(1) {
+		match binds_search_var(root, store, vp, top) {
+			Ok(true) => {
+				if let Err(err) = super::builtins::flush_hash(root, store, vp) {
+					root.fail(err);
+				}
+			},
+			Ok(false) => {},
+			Err(err) => root.fail(err),
+		}
+		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			&& let Err(err) = super::zsh::specials::end_tie_scope(root, store, vp, top)
+		{
+			root.fail(err);
+		}
+	}
+	drop_scope(root, store, vp)
 }
 
 /// Pop `vp`'s innermost scope and return it.

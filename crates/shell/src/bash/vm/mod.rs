@@ -2571,6 +2571,26 @@ impl Shell {
 				Some(Record::Words(foreign)),
 			);
 		}
+		// zsh imports a special tie's scalar through its setter, which
+		// splits it: an empty `CDPATH` in the environment makes `cdpath` one
+		// empty word (zsh 5.9; [`zsh::specials::scalar_stored`]). zsh never
+		// imports `MODULE_PATH` or `WATCH`.
+		if init.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+			use zsh::specials::Tie;
+			let names: Vec<BString> = Tie::ALL
+				.into_iter()
+				.filter(|&t| !matches!(t, Tie::ZshEvalContext | Tie::ModulePath | Tie::Watch))
+				.filter(|t| init.env.iter().any(|(n, _)| n == t.scalar()))
+				.map(|t| BString::from(t.array()))
+				.collect();
+			if !names.is_empty() {
+				k.root.set_record(
+					cx.store,
+					KeyBuf::Misc(MiscKey::ZshTieEmptyWord),
+					Some(Record::Words(names)),
+				);
+			}
+		}
 		k.root
 			.set_var(cx.store, b"PWD", Some(Var::scalar(cwd.clone(), Attrs::EXPORT)));
 		let zsh = init.mode.dialect() == crate::bash::ids::Dialect::Zsh;
@@ -3907,7 +3927,7 @@ impl Shell {
 			}
 		}
 		exec::unwind(&mut self.k.root, cx.store, p, 0);
-		while state::drop_scope(&mut self.k.root, cx.store, p) {}
+		while state::close_scope(&mut self.k.root, cx.store, p) {}
 		p.out.clear();
 		p.blocked = None;
 		p.stopped = false;

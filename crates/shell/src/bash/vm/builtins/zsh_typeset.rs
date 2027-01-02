@@ -29,7 +29,7 @@ use crate::bash::{
 		zsh::{
 			math::{self, FloatKind, Number},
 			params::{self, PValue, Param, PmFlags},
-			specials::Special,
+			specials::{self, Special},
 		},
 	},
 	zshopt::ZshOpt,
@@ -381,7 +381,12 @@ pub fn printparamnode(
 	out.push(b'\n');
 }
 
-/// [`printparamnode`] of `p`, looking up its tied partner.
+/// [`printparamnode`] of `p`, looking up its tied partner. The array side
+/// of a special tie that an `unset` left unset
+/// ([`specials::array_left_unset`]) still shows the value its scalar gives:
+/// zsh's getter of `path` reads the scalar whatever `PM_UNSET` says, so
+/// zsh 5.9's `f() { local PATH=$B; unset path; }; f; typeset -p PATH`
+/// prints `export -T PATH path=( $A )`.
 pub fn print_param(
 	ex: &mut Expander<'_, '_>,
 	pe: &PrintEnv,
@@ -389,10 +394,17 @@ pub fn print_param(
 	printflags: u32,
 	out: &mut Vec<u8>,
 ) -> X<()> {
-	let peer = match &p.tied {
+	let mut peer = match &p.tied {
 		Some((other, _)) if p.flags.bits() & PM_TIED != 0 => params::getparam(ex, other)?,
 		_ => None,
 	};
+	if let Some(q) = peer.as_mut()
+		&& let Some(Special::TiedArray(t)) = q.special
+		&& q.flags.contains(PmFlags::UNSET)
+		&& let Some(v) = specials::tied_array_value(ex, t)?
+	{
+		q.value = v;
+	}
 	printparamnode(pe, p, peer.as_ref(), printflags, out);
 	Ok(())
 }
@@ -522,6 +534,9 @@ enum Single {
 	Fail,
 	/// `zerr`/`zerrnam`: reported, the command line is abandoned.
 	Abort,
+	/// [`Self::Abort`] with the status 0: a set function reported the
+	/// failure, and zsh's `typeset_single` returned the parameter.
+	AbortKeep,
 }
 
 /// The builtin's state shared by every [`typeset_single`] call.
@@ -655,7 +670,16 @@ fn typeset_single(
 	let mut usepm: u8 = u8::from(
 		pm.is_some() && (pmf & PM_UNSET == 0 || (ts.posix && pmf & (PM_READONLY | PM_EXPORTED) != 0)),
 	);
-	if usepm == 0 && pm.is_some() && pmf & PM_SPECIAL != 0 {
+	// zsh keeps an unset special and sets it again with its flags (`usepm =
+	// 2`). The global `PATH` that `typeset -h` hid reads as an ordinary
+	// parameter here, but zsh 5.9 keeps it the same way through an unset
+	// ([`params::kept_unset`]): `export PATH=$C` keeps its `-h`, so a later
+	// `local PATH` in a function keeps the command hash table.
+	if usepm == 0
+		&& pm
+			.as_ref()
+			.is_some_and(|p| pmf & PM_SPECIAL != 0 || params::kept_unset(p))
+	{
 		usepm = 2;
 	}
 	let mut newspecial = false;
@@ -734,22 +758,52 @@ fn typeset_single(
 	// un-hidden module special) or `typeset +h` of a module's `PM_HIDE`
 	// one: the local copy is the special itself here (no stored variable
 	// shadows it), keeping `PM_READONLY` (a value fails); `+h` takes the
-	// module special's `PM_HIDE` off until its feature goes.
+	// module special's `PM_HIDE` off until its feature goes. A read-only
+	// one is a local of the function's level, as zsh's `pm->level =
+	// locallevel` makes it ([`specials::make_local`]): zsh 5.9 prints
+	// `integer-local-readonly-special` for `f() { local status; print
+	// ${(t)status}; }; f`, and `typeset -p status` lists it.
 	let computed = |s: Special| {
 		!s.is_plain()
 			&& !matches!(s, Special::TiedScalar(_) | Special::TiedArray(_))
 			&& (pmf & PM_READONLY != 0 || s.flags().contains(PmFlags::HIDE))
 	};
-	if newspecial && let Some(p) = pm.as_ref().filter(|p| p.special.is_some_and(computed)) {
-		let flags = PmFlags::from_bits((pmf | on) & !(off | PM_LOCAL));
+	if newspecial
+		&& let Some(p) = pm.as_ref()
+		&& let Some(sp) = p.special.filter(|&s| computed(s))
+	{
 		let (width, base) = (p.width, p.base);
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
-		let r = px(ctx, |ex| {
-			params::set_flags(ex, pname, flags, width, base)?;
-			assign(ex, pname, &asg.value, array_param)
+		let level = locallevel.filter(|_| pmf & PM_READONLY != 0);
+		// zsh `newspecial` gives the new local the type, the flags given and
+		// `PM_SPECIAL`, and keeps `PM_READONLY`: a module special's `PM_HIDE`
+		// and `PM_HIDEVAL` go (zsh 5.9's `f() { local -H +h EPOCHSECONDS;
+		// print ${(t)EPOCHSECONDS}; }` prints
+		// `integer-local-readonly-hideval-special`, without `-H`
+		// `integer-local-readonly-special`).
+		let kept = if level.is_some() {
+			pm_type(pmf) | (pmf & (PM_READONLY | PM_SPECIAL))
+		} else {
+			pmf
+		};
+		let flags = PmFlags::from_bits((kept | on) & !(off | PM_LOCAL));
+		let made = px(ctx, |ex| {
+			if let Some(i) = level {
+				crate::bash::vm::zsh::specials::make_local(ex, sp, pname, i)?;
+			}
+			params::set_flags(ex, pname, flags, width, base)
 		})?;
-		return Ok(if r.is_some() {
+		if made.is_none() {
+			return Ok(Single::Abort);
+		}
+		// zsh reports the value's failure in the special's set function,
+		// past the checks `typeset_single` makes, and returns the new
+		// local: the command line is abandoned, but the status stays 0
+		// (zsh 5.9's `f() { local -r PPID=3; }; f` exits 0).
+		return Ok(if px(ctx, |ex| assign(ex, pname, &asg.value, array_param))?.is_some() {
 			Single::Ok
+		} else if level.is_some() {
+			Single::AbortKeep
 		} else {
 			Single::Abort
 		});
@@ -857,10 +911,18 @@ fn typeset_single(
 		let print = ts.ops.isset(b'p');
 		let pe = ts.pe;
 		let r = px(ctx, |ex| {
-			params::set_flags(ex, pname, PmFlags::from_bits(flags), width, base)?;
+			params::set_flags_given(
+				ex,
+				pname,
+				PmFlags::from_bits(flags),
+				width,
+				base,
+				PmFlags::from_bits(on),
+			)?;
 			assign(ex, pname, &asg.value, array_param)?;
 			if readonly_on != 0 {
-				params::set_flags(ex, pname, PmFlags::from_bits(flags | readonly_on), width, base)?;
+				let f = PmFlags::from_bits(flags | readonly_on);
+				params::set_flags_given(ex, pname, f, width, base, PmFlags::from_bits(on))?;
 			}
 			let mut out = Vec::new();
 			if print && let Some(p) = params::getparam(ex, pname)? {
@@ -978,39 +1040,167 @@ fn typeset_single(
 	if ts.unset && !value_given(&value) {
 		flags |= PM_DEFAULTED;
 	}
+	// zsh makes a local that is no new special (`newspecial`) a fresh,
+	// ordinary parameter, also of a special's name: under `local -h`, or
+	// where the visible parameter of the name is no special (a function's
+	// ordinary local) or carries `-h` (`typeset -h PATH` at the top level,
+	// or `local PATH; typeset -h PATH` in a caller). zsh 5.9 runs the
+	// caller's `$A/p` and keeps a `hash` pin for `g() { local PATH=$C; p;
+	// }; f() { local -h PATH=/q; g; }`. The local carries the ordinary
+	// mark, which the command search reads past
+	// ([`state::lookup_special`]); `-h` is only its flag, which `typeset
+	// ±h` changes without making either kind the other. On a Windows
+	// engine `PATHEXT`, which the search reads as it reads `PATH` but zsh
+	// has no special for, follows the same rule: a local of it is
+	// ordinary under `-h` or over a visible one that is ordinary or
+	// carries `-h` (zsh `newspecial` with the special flag taken as set).
+	// At the top level no local is made: zsh's `typeset` there sets the
+	// special itself, also an unset one, whose binding the shell removed
+	// (zsh 5.9's `FPATH=$A; unset FPATH; typeset FPATH=$C; print
+	// ${(t)FPATH}` prints `scalar-tied-special`).
+	let pathext =
+		pname == b"PATHEXT" && ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	let pathext_ordinary = pathext
+		&& (on & PM_HIDE != 0
+			|| pm.as_ref().is_some_and(|p| {
+				p.scope != locallevel
+					&& off & PM_HIDE == 0
+					&& p.flags.intersects(PmFlags::ORDINARY.with(PmFlags::HIDE))
+			}));
+	// After a global `unset PATH` (or `unset path`) zsh keeps the special,
+	// unset, at level 0, so `local PATH` in a function is a new special
+	// too, not an ordinary local; here no parameter of the name is left
+	// (`pm` is none). The same holds for every tie's scalar that holds its
+	// own value (`FPATH`, `CDPATH`, `MANPATH`, …;
+	// [`specials::is_stored_tie_scalar`]): zsh 5.9's `unset FPATH; g() {
+	// local FPATH=$C; print ${(t)FPATH}; }; g` prints
+	// `scalar-local-tied-special`. A global one that `typeset -h` hid
+	// (kept through an unset: [`params::keep_hidden_path`]) is no new
+	// special for `local PATH` (zsh `newspecial` reads its `-h`), and is
+	// one for `local +h PATH`. One an `unset` dropped (`local -h PATH;
+	// unset path` in a function: [`state::detached`]) has no node left, so
+	// a later `local PATH` is ordinary, and so is a module's that no module
+	// provides and no autoload stub names (zsh 5.9's `unset WATCH; f() {
+	// local WATCH=/c; print ${(t)WATCH}; }; f` prints `scalar-local`).
+	let special_path = locallevel.is_some()
+		&& on & PM_LOCAL != 0
+		&& on & PM_HIDE == 0
+		&& specials::is_stored_tie_scalar(pname)
+		&& pm
+			.as_ref()
+			.is_none_or(|p| p.scope.is_none() && p.flags.bits() & PM_HIDE != 0 && off & PM_HIDE != 0)
+		&& px(ctx, |ex| {
+			let module = specials::lookup(pname).is_some_and(|s| s.module().is_some());
+			Ok(state::detached(ex.cx.store, ex.vp, pname)?.is_none()
+				&& (!module || super::zsh_module::param_listed(ex.cx.store, ex.vp, pname)?))
+		})? == Some(true);
+	// A stored plain special that was never set (`COLUMNS`, `LINES`,
+	// `TERMINFO`, `LC_ALL`, …) has no binding here either, but zsh's node
+	// of it always exists, so `local COLUMNS=3+4` in a function is a new
+	// special: zsh 5.9 prints `7 integer-local-special` for `f() { local
+	// COLUMNS=3+4; print $COLUMNS ${(t)COLUMNS}; }; f` (`local -h
+	// COLUMNS=3+4` makes the ordinary `3+4 scalar-local-hide`).
+	let unset_plain = pm.is_none()
+		&& on & PM_HIDE == 0
+		&& matches!(specials::lookup(pname), Some(Special::Plain(_)));
+	if locallevel.is_some()
+		&& on & PM_LOCAL != 0
+		&& !newspecial
+		&& !special_path
+		&& !unset_plain
+		&& (specials::lookup(pname).is_some() || pathext_ordinary)
+	{
+		flags |= PmFlags::ORDINARY.bits();
+	}
 	let readonly_on = on & PM_READONLY;
 	let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;
-	// A local tied special (`local path`): zsh keeps it special at the new
-	// level, starting empty; here the scalar it is computed from (`PATH`)
-	// becomes local, keeping its export.
-	let tied_local = pm.as_ref().and_then(|p| p.special).and_then(|s| match s {
-		Special::TiedArray(t) if newspecial => Some(t.scalar()),
+	// One side of a special tie made local (zsh `newspecial`): `local path`
+	// makes the array itself local, `local PATH` the scalar.
+	let tie_local = pm.as_ref().and_then(|p| p.special).filter(|_| newspecial);
+	// zsh 5.9 empties the command hash table at `local PATH` and `local
+	// path`: a new special starts empty through its setter, also over a
+	// global unset one (`special_path`). An ordinary local (`local -h PATH`)
+	// keeps the table, since the search reads past it. On a Windows engine
+	// a new `PATHEXT` the search reads empties it too
+	// ([`super::resets_hash`]).
+	let empties_hash = if newspecial || special_path {
+		matches!(pname, b"PATH" | b"path")
+	} else {
+		pathext && !pathext_ordinary
+	};
+	// A new local of a tie's scalar over another level's sets no global
+	// array again (zsh `createparam` revives only a parameter of its own
+	// level; [`specials::mark_array_unset`]).
+	let new_tie_local = match specials::lookup(pname) {
+		Some(Special::TiedScalar(t))
+			if on & PM_LOCAL != 0 && pm.as_ref().is_none_or(|p| p.scope != locallevel) =>
+		{
+			Some(t)
+		},
 		_ => None,
-	});
+	};
+	// zsh `createparam` gives a new numeric parameter the value 0: zsh
+	// 5.9's `local -i x; print x${x}x` prints `x0x` (`-E` and `-F` show it
+	// in their style). Under `TYPESET_TO_UNSET` (`PM_DEFAULTED`) it stays
+	// unset.
+	if matches!(value, AsgVal::None)
+		&& flags & (PM_UNSET | PM_DEFAULTED) == 0
+		&& pm_type(flags) & (PM_INTEGER | PM_EFLOAT | PM_FFLOAT) != 0
+	{
+		value = AsgVal::Scalar(BString::from("0"));
+	}
 	let r = px(ctx, |ex| {
-		if let Some(partner) = tied_local {
-			let partner = partner.as_bytes();
-			let cur = params::getparam(ex, partner)?;
-			// Already local here (`typeset MANPATH` then `typeset -T
-			// MANPATH manpath`): the special keeps its value.
-			if cur
-				.as_ref()
-				.is_none_or(|p| !matches!(scope, Where::Scope(s) if s == p.scope))
-			{
-				// `local -U path`: its uniqueness lives on the scalar's record
-				// ([`params::set_flags`]), local with it.
-				let kept = cur.map_or(0, |p| p.flags.bits() & PM_EXPORTED) | (flags & PM_UNIQUE);
-				create_in(ex, partner, PmFlags::from_bits(kept), (0, 0), scope);
-			}
-		} else {
-			// zsh `createparam` without `PM_LOCAL` over a private
-			// parameter (zsh/param/private) fails.
-			if matches!(scope, Where::Dynamic) {
-				params::refuse_private(ex, pname)?;
-			}
-			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+		// The second side of a tie made local at one level (its partner
+		// "already local", builtin.c): zsh saves and empties nothing, and
+		// the command hash table stays (zsh 5.9 keeps a `hash` pin through
+		// `local path=($B); hash p=$C/p; local PATH` and the other order).
+		// A value given to it empties the table through its setter.
+		let mut second = false;
+		match (tie_local, scope) {
+			(Some(sp @ Special::TiedArray(t)), Where::Scope(Some(i))) => {
+				let cur = params::getparam(ex, t.scalar().as_bytes())?;
+				let same_level = cur.is_some_and(|c| c.scope == Some(i) && !c.is_temp());
+				second = same_level;
+				specials::make_local_array(ex, sp, pname, i, same_level, flags & PM_UNIQUE != 0)?;
+			},
+			(Some(Special::TiedScalar(t)), Where::Scope(Some(i))) => {
+				let array = t.array().as_bytes();
+				let kept = specials::hand_save_to_scalar(ex, array, i)?;
+				second = kept.is_some();
+				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+				// The new special starts empty through its setter: zsh 5.9's
+				// `f() { local CDPATH; print ${#cdpath}; }` prints `1`.
+				specials::scalar_stored(ex, t)?;
+				if let (Some(v), AsgVal::None, Some(Special::TiedArray(at))) =
+					(kept, &value, specials::lookup(array))
+				{
+					specials::store_tied_array(ex, at, v)?;
+				}
+			},
+			_ => {
+				// zsh `createparam` without `PM_LOCAL` over a private
+				// parameter (zsh/param/private) fails.
+				if matches!(scope, Where::Dynamic) {
+					params::refuse_private(ex, pname)?;
+				}
+				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+			},
 		}
+		if empties_hash && !second {
+			super::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+		}
+		// Over an unset scalar (`special_path`) the global array is unset
+		// too (zsh `unset PATH` sets `PM_UNSET` on both sides) and stays so
+		// in the function: zsh 5.9's `unset PATH; g() { local PATH=$C; print
+		// ${+path}; }; g` prints `0`.
+		let marked = match new_tie_local {
+			Some(t) => special_path || specials::array_marked_unset(ex, t)?,
+			None => false,
+		};
 		assign(ex, pname, &value, array_param)?;
+		if let (true, Some(t)) = (marked, new_tie_local) {
+			specials::mark_array_unset(ex, t, true)?;
+		}
 		if readonly_on != 0 {
 			let p = params::getparam(ex, pname)?;
 			let (f, w, b) = p.map_or((flags, width, base), |p| (p.flags.bits(), p.width, p.base));
@@ -1214,6 +1404,9 @@ pub fn typeset(
 					Single::Ok => {},
 					Single::Fail => returnval = 1,
 					Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+					Single::AbortKeep => {
+						return Ok(Outcome { status: 0, control: Control::DiscardAll });
+					},
 				}
 			}
 		}
@@ -1245,6 +1438,7 @@ pub fn typeset(
 			Single::Ok => {},
 			Single::Fail => returnval = 1,
 			Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+			Single::AbortKeep => return Ok(Outcome { status: 0, control: Control::DiscardAll }),
 		}
 	}
 	done(returnval)

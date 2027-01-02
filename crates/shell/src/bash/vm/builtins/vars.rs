@@ -2882,6 +2882,13 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 					super::emit_assignment(ctx.k, ctx.cx, ctx.vp, name, level);
 				}
 				propagate_temp(ctx, name, kind, on, level);
+				// bash 5.2.37 drops a `hash -p` pin at `local PATH`,
+				// `declare PATH` and `declare -x PATH`; `export PATH` and
+				// `readonly PATH` keep it. bash tests the word as written:
+				// `declare ref` through `declare -n ref=PATH` keeps it too.
+				if !matches!(kind, DeclareKind::Export | DeclareKind::Readonly) {
+					flush_for_bash_search_var(ctx, written)?;
+				}
 			},
 			Some(value) if on.contains(Attrs::NAMEREF) && index.is_none() => {
 				// `declare -n ref=target`: the reference itself, never its
@@ -3600,6 +3607,27 @@ fn subscript_end(s: &[u8], mut i: usize, flat: bool) -> Option<usize> {
 	None
 }
 
+/// bash's `stupidly_hack_special_variables` for a name that `declare`,
+/// `typeset`, `local` or `unset` handles without giving it a value: for
+/// `PATH` (and `PATHEXT` on a Windows engine, [`super::names::resets_hash`])
+/// it empties the command hash table whether or not the name held a value.
+/// bash 5.2.37 answers 127 for a `hash -p` entry after `unset PATH; hash -p
+/// … ; unset PATH`, and drops the entry at `local PATH`. zsh 5.9 keeps it
+/// at the second `unset PATH`; its `local PATH` empties the table in the
+/// zsh `typeset` code ([`super::zsh_typeset`]). So only the bash dialect
+/// empties it here.
+///
+/// # Errors
+/// [`Need`] when the store fails.
+fn flush_for_bash_search_var(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<(), Need> {
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& super::names::resets_hash(ctx.k.engine.config().platform, name)
+	{
+		super::names::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+	}
+	Ok(())
+}
+
 /// `unset [-fvn] name …`.
 pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let o = match opts(ctx, args, b"fvn", b"", false) {
@@ -3744,6 +3772,18 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			ctx.k.set_cell_plain(ctx.cx.store, ctx.vp, i);
 			continue;
 		}
+		// `unset PATH` of a name that holds no value still runs bash's
+		// hook, unless it unsets a function of that name instead: bash
+		// 5.2.37 keeps a `hash -p` pin after `PATH() { :; }; unset PATH`,
+		// and drops it at `unset -v PATH` (`unset -f` names a function and
+		// chooses no file).
+		if var.is_none()
+			&& index.is_none()
+			&& !o.has(b'n')
+			&& (o.has(b'v') || ctx.function(name)?.is_none())
+		{
+			flush_for_bash_search_var(ctx, name)?;
+		}
 		if var.is_none() && !o.has(b'v') && !o.has(b'n') && index.is_none() {
 			status |= unset_function(ctx, name)?;
 			continue;
@@ -3885,6 +3925,10 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						if let Some(s) = special {
 							ctx.k.set_plain(ctx.cx.store, ctx.vp, s);
 						}
+						// bash's hook runs for `unset 'PATH[0]'` of a scalar
+						// `PATH`, which unsets it: bash 5.2.37 then answers 127
+						// for a `hash -p` pin.
+						flush_for_bash_search_var(ctx, name)?;
 						continue;
 					}
 					Elem::Index(i)
