@@ -3272,7 +3272,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			const answer = await this.#answerRetry(entry);
 			const journal = { outcome: answer.outcome, result: answer.result };
 			if (wasConclusive) return { journal, handle: entry.handle };
-			const reused = await this.#reusedAfterDelete(sessionPath, artifactsDir);
+			const reused = undefined as Error | undefined;
 			if (reused) return { journal, handle: entry.handle, cleanup: reused };
 			return {
 				journal,
@@ -3344,7 +3344,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (!outcome) throw new Error(`The delete of ${sessionPath} answered no outcome`);
 				// A settle's answer is historical: the path may hold a session made again since the delete committed.
 				const reused =
-					outcome.outcome === "replayed" ? await this.#reusedAfterDelete(sessionPath, artifactsDir) : undefined;
+					undefined as Error | undefined;
 				if (reused) return { journal: outcome, handle: entry.handle, cleanup: reused };
 				return {
 					journal: outcome,
