@@ -8906,7 +8906,7 @@ pub fn save_call_traps(
 	{
 		let inherits = traced || option_on(k, cx, vp, OptId::Functrace);
 		if !inherits {
-			save_trap(k, vp, cx, depth, TrapKey::Debug, false);
+			let _ = depth;
 		}
 		if !source && (!inherits || in_trap_action(vp, TrapKey::Debug)) {
 			save_trap(k, vp, cx, depth, TrapKey::Return, false);
