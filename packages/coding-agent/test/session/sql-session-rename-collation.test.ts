@@ -10,7 +10,8 @@
  * cases make their own database on the server that `OMP_TEST_SQL_POSTGRES_URL` names, and drop it after; they are
  * skipped when that login may not create a database or the server cannot make such a collation. The case of a login
  * without the privilege also needs `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, as it makes a role. Last, without a server: a
- * rename keeps its place ahead of a later write to its paths, whether its backend compares the paths or not.
+ * rename compares its paths only in their turn, keeps its place ahead of a later write of its paths that waits for
+ * its turn, and a refusal leaves the store's view, the backend and a writer of the source as they were.
  */
 import { SQL } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -401,14 +402,16 @@ describe("a rename keeps its place ahead of a later write to its source", () => 
 	}
 });
 
-describe("a rename keeps its place ahead of a later synchronous write while its backend compares", () => {
-	/** A store over a backend whose comparison waits for `answer`; `compared` resolves once the comparison starts. */
+describe("a rename compares its two paths in their turn, and a refusal changes nothing", () => {
+	/** A store over a backend whose comparison waits for `answer` and records its calls; `compared` resolves at the first. */
 	async function heldComparison() {
 		const backend = new MemoryBackend();
 		const compared = Promise.withResolvers<void>();
 		const answer = Promise.withResolvers<void>();
+		const calls: string[][] = [];
 		Object.assign(backend, {
-			refuseRename: () => {
+			refuseRename: (src: string, dst: string) => {
+				calls.push([src, dst]);
 				compared.resolve();
 				return answer.promise;
 			},
@@ -417,64 +420,133 @@ describe("a rename keeps its place ahead of a later synchronous write while its 
 		await storage.initialize();
 		await storage.writeText(FILE, transcript(ID, "kept"));
 		await storage.drain();
-		return { backend, storage, compared, answer };
+		return { backend, storage, compared, answer, calls };
 	}
 
+	/** Which comes first: the backend's comparison starting, or the rename settling without one. */
+	function firstOf(compared: Promise<void>, moving: Promise<unknown>): Promise<string> {
+		return Promise.race([compared.then(() => "compared"), moving.then(() => "settled without comparing")]);
+	}
+
+	const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+	const refusal = "refused by the comparison";
+	const lines = ['{"type":"custom","id":"a1"}\n', '{"type":"custom","id":"a2"}\n'];
+
 	for (const form of ["renameNoReplace", "rename"] as const) {
-		it(`${form} runs before a write of its destination called while the comparison runs`, async () => {
-			// If this regresses, the rename changes the store's view only once its backend's comparison answers, and a
-			// synchronous write of the destination called meanwhile goes first: rename overwrites it with the source,
-			// and renameNoReplace fails with EEXIST.
+		it(`a refused ${form} leaves the store's view and the backend as they were`, async () => {
+			// If this regresses, a refused rename leaves the source unconfirmed or gone from the store's view, or the
+			// destination in it, or the backend moved the session before the comparison answered.
+			const { backend, storage, compared, answer, calls } = await heldComparison();
+			const moving = settled(storage[form](FILE, MOVED));
+			expect(await firstOf(compared.promise, moving)).toBe("compared");
+			// While the comparison runs, the store's view has not changed.
+			expect([storage.existsConfirmedSync(FILE), storage.existsSync(MOVED)]).toEqual([true, false]);
+			answer.reject(new Error(refusal));
+
+			expect(await moving).toMatchObject({ message: refusal });
+			await storage.drain();
+			expect(calls).toEqual([[FILE, MOVED]]);
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [FILE]: transcript(ID, "kept") });
+			expect([storage.existsConfirmedSync(FILE), storage.existsSync(MOVED)]).toEqual([true, false]);
+			expect(await storage.readText(FILE)).toBe(transcript(ID, "kept"));
+		});
+
+		it(`a ${form} compares only once an earlier write of its source has settled`, async () => {
+			// If this regresses, the comparison starts before the rename's turn, so it answers for paths that earlier
+			// writes still change, and the rename's place behind them is not kept.
+			const backend = new MemoryBackend();
+			let compares = 0;
+			const held = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const later = transcript(ID, "held");
+			const writeFull = backend.writeFull.bind(backend);
+			Object.assign(backend, {
+				refuseRename: () => {
+					compares++;
+					return Promise.resolve();
+				},
+				writeFull: async (path: string, content: string) => {
+					if (content === later) {
+						started.resolve();
+						await held.promise;
+					}
+					return writeFull(path, content);
+				},
+			});
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			await storage.writeText(FILE, transcript(ID, "kept"));
+			await storage.drain();
+			const earlier = storage.writeText(FILE, later);
+			await started.promise;
+			const moving = settled(storage[form](FILE, MOVED));
+			await tick();
+			const whileHeld = compares;
+			held.resolve();
+			await earlier;
+
+			expect(await moving).toBe("renamed");
+			expect({ whileHeld, after: compares }).toEqual({ whileHeld: 0, after: 1 });
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [MOVED]: later });
+		});
+
+		it(`an allowed ${form} runs before a write of its destination called while the comparison runs`, async () => {
+			// If this regresses, a write that waits for its turn goes ahead of a rename called before it while the
+			// comparison runs: rename then replaces it with the source, and renameNoReplace fails with EEXIST.
 			const { backend, storage, compared, answer } = await heldComparison();
 			const moving = settled(storage[form](FILE, MOVED));
-			await compared.promise;
-			storage.writeTextSync(MOVED, transcript(OTHER_ID, "later"));
+			expect(await firstOf(compared.promise, moving)).toBe("compared");
+			const writing = storage.writeText(MOVED, transcript(OTHER_ID, "later"));
+			await tick();
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [FILE]: transcript(ID, "kept") });
 			answer.resolve();
 
 			expect(await moving).toBe("renamed");
+			await writing;
 			await storage.drain();
 			expect(Object.fromEntries(backend.sessions)).toEqual({ [MOVED]: transcript(OTHER_ID, "later") });
-			expect([storage.existsSync(FILE), await storage.readText(MOVED)]).toEqual([
-				false,
-				transcript(OTHER_ID, "later"),
-			]);
 		});
 
-		it(`a refused ${form} keeps writes of both paths called while the comparison ran`, async () => {
-			// If this regresses, taking back a refused rename's change to the store's view drops the writes that came
-			// after it, or the rename moves the source before its backend answers.
+		it(`a refused ${form} keeps writes of both paths called while the comparison ran, which wait for it`, async () => {
+			// If this regresses, writes called after the rename go ahead of it while the comparison runs, or its
+			// refusal takes them with it.
 			const { backend, storage, compared, answer } = await heldComparison();
-			const refusal = new Error("refused by the comparison");
 			const moving = settled(storage[form](FILE, MOVED));
-			await compared.promise;
-			storage.writeTextSync(FILE, transcript(ID, "later source"));
-			storage.writeTextSync(MOVED, transcript(OTHER_ID, "later destination"));
-			answer.reject(refusal);
+			expect(await firstOf(compared.promise, moving)).toBe("compared");
+			const writing = [
+				storage.writeText(FILE, transcript(ID, "later source")),
+				storage.writeText(MOVED, transcript(OTHER_ID, "later destination")),
+			];
+			await tick();
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [FILE]: transcript(ID, "kept") });
+			answer.reject(new Error(refusal));
 
-			expect(await moving).toMatchObject({ message: refusal.message });
+			expect(await moving).toMatchObject({ message: refusal });
+			await Promise.all(writing);
 			await storage.drain();
 			expect(Object.fromEntries(backend.sessions)).toEqual({
 				[FILE]: transcript(ID, "later source"),
 				[MOVED]: transcript(OTHER_ID, "later destination"),
 			});
-			expect([await storage.readText(FILE), await storage.readText(MOVED)]).toEqual([
-				transcript(ID, "later source"),
-				transcript(OTHER_ID, "later destination"),
-			]);
 		});
 
-		it(`a refused ${form} leaves the store's view as it was, the source confirmed`, async () => {
-			// If this regresses, a refusal takes back the rename's change as a failed move that may have run, and the
-			// source stays unconfirmed, or the destination stays in the view.
+		it(`a refused ${form} leaves a writer of its source that appended while the comparison ran able to append`, async () => {
+			// If this regresses, the refusal fails the operations queued on the source behind it: the writer's append
+			// is not stored, and the writer keeps the error and refuses every later append.
 			const { backend, storage, compared, answer } = await heldComparison();
+			const writer = storage.openWriter(FILE, { flags: "a" });
 			const moving = settled(storage[form](FILE, MOVED));
-			await compared.promise;
-			answer.reject(new Error("refused by the comparison"));
+			expect(await firstOf(compared.promise, moving)).toBe("compared");
+			const appending = settled(writer.append(lines[0]));
+			answer.reject(new Error(refusal));
 
-			expect(await moving).toMatchObject({ message: "refused by the comparison" });
+			expect(await moving).toMatchObject({ message: refusal });
+			expect(await appending).toBe("renamed");
+			expect(await settled(writer.append(lines[1]))).toBe("renamed");
+			await writer.close();
 			await storage.drain();
-			expect([...backend.sessions.keys()]).toEqual([FILE]);
-			expect([storage.existsConfirmedSync(FILE), storage.existsSync(MOVED)]).toEqual([true, false]);
+			expect(writer.getError()).toBeUndefined();
+			expect(Object.fromEntries(backend.sessions)).toEqual({ [FILE]: transcript(ID, "kept") + lines.join("") });
 		});
 	}
 });
