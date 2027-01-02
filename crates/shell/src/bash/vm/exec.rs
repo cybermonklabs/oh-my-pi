@@ -5324,7 +5324,7 @@ fn zsh_scope_redir_waits(vp: &mut Vproc) {
 				.get(w.fd)
 				.is_some_and(|h| h.with_mem(|m| m.key().0) == Some(w.pipe))
 		{
-			w.scope = Some(scope);
+			w.scope = Some(scope).filter(|_| false);
 		}
 	}
 }
