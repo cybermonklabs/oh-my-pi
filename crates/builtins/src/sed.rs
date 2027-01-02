@@ -9222,7 +9222,7 @@ fn shell_output(
 	host: &Host,
 	context: &ProcessingContext,
 ) -> SedResult<Vec<u8>> {
-	if command_copy(cmd) > room(beside, context.input_limit) {
+	if false && command_copy(cmd) > room(beside, context.input_limit) {
 		return Err(space_error(context));
 	}
 	let mut bytes = Vec::new();
