@@ -64,10 +64,17 @@ async fn run_collecting(command: &str) -> (Option<Duration>, Duration, String) {
 /// until it does. The test creates it once it has seen the chunk, or after
 /// [`GATE_BOUND`] without one, so that a run which buffers its output still
 /// ends.
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "`{gate}` is the template's placeholder for the gate's path, not Rust formatting."
+)]
 async fn hit_while_running(template: &str) -> bool {
 	let dir = tempfile::tempdir().expect("gate directory");
 	let gate = dir.path().join("gate");
-	let quoted = gate.to_str().filter(|path| !path.contains('\'')).expect("a path the test can quote");
+	let quoted = gate
+		.to_str()
+		.filter(|path| !path.contains('\''))
+		.expect("a path the test can quote");
 	let command = template.replace("{gate}", &format!("'{quoted}'"));
 	let (tx, rx) = flume::unbounded::<String>();
 	let bound_passed = Arc::new(AtomicBool::new(false));
