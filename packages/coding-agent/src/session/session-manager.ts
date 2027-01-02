@@ -6845,11 +6845,6 @@ export class SessionManager {
 		durable.issued = end;
 		durable.issuedSize += bytes;
 		const appendedTo = this.#sessionFile ?? "";
-		// Hold the path's write turn in the store while the chunk waits, so that a drain and the exit wait see it.
-		if (!calls.turns.has(appendedTo)) {
-			const release = this.#storage.holdWriteTurn?.(appendedTo);
-			if (release) calls.turns.set(appendedTo, release);
-		}
 		const last = calls.waiting.at(-1);
 		if (last?.writer === writer && last.end === start && last.bytes + bytes <= SESSION_TAIL_APPEND_CHUNK_BYTES) {
 			last.chunk += chunk;
