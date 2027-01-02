@@ -3446,6 +3446,7 @@ export class SessionManager {
 				this.#pinMoveProof(window);
 				return;
 			}
+			if (window.adopted) throw this.#moveRefusal("changed", file);
 		}
 		const read = await readStoredRow(storage, file);
 		this.#assertMoveWindow(window, at, row);
