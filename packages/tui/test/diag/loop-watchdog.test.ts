@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as path from "node:path";
 import {
 	createJscLoopSampler,
+	type LoopBlockSummary,
 	type LoopSample,
 	type LoopSampleFrame,
 	type LoopSampler,
@@ -14,7 +16,9 @@ import {
 	pushLoopPhase,
 	resetLoopPhaseWindow,
 	takeLoopPhaseAttribution,
+	TempDir,
 } from "@oh-my-pi/pi-utils";
+import { loadRecordInDelegateProbe } from "./fixtures/loop-delegate";
 
 function harness(options: LoopWatchdogOptions = {}) {
 	let now = 0;
@@ -288,6 +292,10 @@ function blockLoopInSamplerProbe(ms: number): number {
 	return acc;
 }
 
+function askDelegateInSamplerProbe(ms: number): number {
+	return loadRecordInDelegateProbe(ms) + 1;
+}
+
 describe("LoopWatchdog with the JSC sampler", () => {
 	test("keeps the sampling interval when the last watchdog pauses the profiler", async () => {
 		const samplerModule = Bun.resolveSync("@oh-my-pi/pi-tui/diag/loop-sampler", import.meta.dir);
@@ -335,6 +343,115 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		const named = [ctx.cause ?? "", ...(ctx.top ?? [])].join("\n");
 		expect(named).toContain("blockLoopInSamplerProbe");
 	});
+
+	test.skipIf(createJscLoopSampler() === null)("names the code that asked a delegate module for what blocked", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let scheduled: (() => void) | undefined;
+		const wd = new LoopWatchdog({
+			intervalMs: 50,
+			thresholdMs: 50,
+			schedule: cb => {
+				scheduled = cb;
+				return {};
+			},
+		});
+		try {
+			wd.start();
+			askDelegateInSamplerProbe(400);
+			scheduled?.();
+		} finally {
+			wd.stop();
+		}
+
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		const ctx = warnSpy.mock.calls[0]![1] as { cause?: string; askedBy?: string };
+		expect(ctx.cause).toContain("loadRecordInDelegateProbe");
+		expect(ctx.askedBy).toMatch(/^askDelegateInSamplerProbe \(tui\/test\/diag\/loop-watchdog\.test\.ts:\d+\) \d+%$/);
+	});
+
+	test.skipIf(createJscLoopSampler() === null)(
+		"names no caller under the npm bundle's minify options, where a delegate's marks share one line",
+		async () => {
+			const dir = TempDir.createSync("pi-loop-delegate-bundle-");
+			try {
+				const entry = path.join(dir.path(), "entry.ts");
+				const samplerModule = Bun.resolveSync("@oh-my-pi/pi-tui/diag/loop-sampler", import.meta.dir);
+				const fixtureModule = path.join(import.meta.dir, "fixtures", "loop-delegate.ts");
+				await Bun.write(
+					entry,
+					[
+						`import { createJscLoopSampler, summarizeBlock } from ${JSON.stringify(samplerModule)};`,
+						`import { loadRecordInDelegateProbe } from ${JSON.stringify(fixtureModule)};`,
+						blockLoopInSamplerProbe.toString(),
+						"function askDelegateInBundleProbe(ms) { return loadRecordInDelegateProbe(ms) + 1; }",
+						"const sampler = createJscLoopSampler();",
+						"sampler.start();",
+						"const rows = [];",
+						// A block away from the store, then one in it. The minifier prints "\n" as a template
+						// literal that ends a line, so the calls below start the next one: code on the marks'
+						// line called from another line, as in `dist/cli.js`.
+						"for (const block of [blockLoopInSamplerProbe, askDelegateInBundleProbe]) {",
+						"	const label = `\\n` + block.name;",
+						"	sampler.discard();",
+						"	const start = performance.now();",
+						"	block(300);",
+						"	rows.push(summarizeBlock(sampler.drain(), performance.now() - start) ?? { label });",
+						"}",
+						"sampler.stop();",
+						"process.stdout.write(JSON.stringify(rows));",
+					].join("\n"),
+				);
+				// coding-agent's scripts/bundle-dist.ts minifies `dist/cli.js` so.
+				const minify = { whitespace: true, syntax: true, identifiers: true, keepNames: true };
+				// The probe takes from utils only the module the marks live in: the whole index loads the native addon.
+				const loopPhase = path.join(
+					path.dirname(Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir)),
+					"loop-phase.ts",
+				);
+				const utilsLoopPhase: Bun.BunPlugin = {
+					name: "utils-loop-phase",
+					setup(build) {
+						build.onResolve({ filter: /^@oh-my-pi\/pi-utils$/ }, () => ({ path: loopPhase }));
+					},
+				};
+				const built = await Bun.build({
+					entrypoints: [entry],
+					outdir: path.join(dir.path(), "out"),
+					target: "bun",
+					minify,
+					plugins: [utilsLoopPhase],
+				});
+				expect(built.success, built.logs.join("\n")).toBe(true);
+				const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", built.outputs[0]!.path], {
+					env: { ...process.env, PI_LOOP_SAMPLER: "1" },
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 10_000,
+					killSignal: "SIGKILL",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				expect(exitCode, stderr).toBe(0);
+				const rows = JSON.parse(stdout) as LoopBlockSummary[];
+				const lineOf = (frame: string | undefined) => frame?.match(/:(\d+)\)/)?.[1];
+				// The layout the fault needs: the block away from the store runs on the line of the store
+				// and its marks, and its caller is on another line. Both blocks were sampled, so no
+				// `askedBy` is not a recorder that saw nothing.
+				const storeLine = lineOf(rows[1]?.cause);
+				expect(rows[1]?.cause).toStartWith("loadRecordInDelegateProbe ");
+				expect(storeLine).toMatch(/^\d+$/);
+				expect(rows[0]?.cause).toStartWith("blockLoopInSamplerProbe ");
+				expect(lineOf(rows[0]?.cause)).toBe(storeLine);
+				expect(rows[0]?.top.some(frame => lineOf(frame) !== storeLine)).toBe(true);
+				expect(rows.map(row => row.askedBy)).toEqual([undefined, undefined]);
+			} finally {
+				dir.removeSync();
+			}
+		},
+	);
 
 	test.skipIf(createJscLoopSampler() === null)(
 		"pauses the profiler once the last running watchdog stops",
@@ -455,5 +572,17 @@ describe("summarizeBlock", () => {
 			"c2 (tui/src/x.ts:3) 100%",
 			"c1 (tui/src/x.ts:2) 100%",
 		]);
+	});
+
+	test("names the function that called a delegate module most, at its commonest line", () => {
+		// Inside the fixture's marks (lines 3 to 15), which its import above registered.
+		const store = frame("load", path.join(import.meta.dir, "fixtures", "loop-delegate.ts"), 8);
+		const url = "/work/pi/packages/tui/src/reader.ts";
+		const lines = [10, 10, 11, 12, 13, 14];
+		const samples = [
+			...samplesFrom(0, 6, i => [store, frame("big", url, lines[i]!), MAIN]),
+			...samplesFrom(6, 4, () => [store, frame("small", url, 20), MAIN]),
+		];
+		expect(summarizeBlock(samples, 100)?.askedBy).toBe("big (tui/src/reader.ts:10) 60%");
 	});
 });

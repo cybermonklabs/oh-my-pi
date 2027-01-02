@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as path from "node:path";
 import {
 	currentLoopPhase,
+	isLoopDelegateFrame,
 	popLoopPhase,
 	pushLoopPhase,
 	resetLoopPhaseWindow,
+	TempDir,
 	takeLoopPhaseAttribution,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
@@ -191,5 +194,48 @@ describe("loop phase late-window attribution", () => {
 		expect(takeLoopPhaseAttribution()).toEqual({ label: "live", ms: 200 });
 		expect(currentLoopPhase()).toBe("live");
 		popLoopPhase();
+	});
+});
+
+describe("loop delegate marks", () => {
+	/** Writes a module that marks its lines 2 to 4 and imports it (the test is of a module's own load). */
+	async function loadMarkedModule(dir: TempDir, name: string): Promise<string> {
+		const file = path.join(dir.path(), name);
+		const utils = Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir);
+		await Bun.write(
+			file,
+			[
+				`import { beginLoopDelegate, endLoopDelegate } from ${JSON.stringify(utils)};`,
+				"const mark = beginLoopDelegate();",
+				"export const inside = 3;",
+				"endLoopDelegate(mark);",
+				"",
+			].join("\n"),
+		);
+		await import(file);
+		return file;
+	}
+
+	test("marks a module whose path holds a space and parentheses", async () => {
+		const dir = TempDir.createSync("pi-loop delegate (marks)-");
+		try {
+			const file = await loadMarkedModule(dir, "marked (copy).ts");
+			expect([1, 2, 3, 4, 5].map(line => isLoopDelegateFrame(file, line))).toEqual([false, true, true, true, false]);
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	test("leaves a module unmarked, and loading, under a stack hook that returns no string", async () => {
+		const dir = TempDir.createSync("pi-loop-delegate-hook-");
+		const saved = Error.prepareStackTrace;
+		Error.prepareStackTrace = () => ({ frames: [] });
+		try {
+			const file = await loadMarkedModule(dir, "marked.ts");
+			expect(isLoopDelegateFrame(file, 3)).toBe(false);
+		} finally {
+			Error.prepareStackTrace = saved;
+			dir.removeSync();
+		}
 	});
 });
