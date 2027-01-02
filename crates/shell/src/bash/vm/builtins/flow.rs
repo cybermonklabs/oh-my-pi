@@ -195,7 +195,7 @@ fn source_text(
 				});
 				return done(126);
 			}
-			clean.extend(bytes.next());
+			clean.extend(bytes.next().filter(|&c| c != 0));
 		}
 		if let Some(end) = clean.iter().position(|&c| c == 0) {
 			clean.truncate(end);
