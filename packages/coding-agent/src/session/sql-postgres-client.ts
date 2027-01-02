@@ -27,6 +27,7 @@
 /// <reference path="./postgres-package.d.ts" />
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
+import * as tls from "node:tls";
 import postgres, { PostgresError } from "postgres";
 import postgresPackage from "postgres/package.json" with { type: "json" };
 import type {
@@ -234,6 +235,14 @@ class Opening {
 	}
 }
 
+/** What {@link measuredSocket} reads of postgres.js's parsed options. */
+interface SocketOptions {
+	path?: string | false;
+	connect_timeout?: number;
+	ssl?: unknown;
+	sslnegotiation?: string | null;
+}
+
 /**
  * The unix socket file `path` names for a server on `port`: in a directory,
  * `<path>/.s.PGSQL.<port>`, the file libpq names, as Bun's SQL opened it; a
@@ -245,12 +254,40 @@ async function socketFile(path: string, port: number): Promise<string> {
 	return stats?.isDirectory() ? `${path}/.s.PGSQL.${port}` : path;
 }
 
-/** postgres.js's `socket` option: a TCP connection whose opening writes go to `opening`. */
-function measuredSocket(onOpening: (opening: Opening) => void) {
-	return async (options: { path?: string | false; connect_timeout?: number }, host: string, port: number) => {
+/**
+ * postgres.js's `socket` option: a TCP connection whose opening writes go to
+ * `opening`, with its host's name resolved by `lookup` when one is given, or
+ * a connection to the unix socket file {@link socketFile} finds for `path`.
+ * postgres.js names no host (`null`) for a Unix socket.
+ *
+ * With `sslnegotiation=direct` it also starts the TLS, as postgres.js 4.4.0
+ * would (socket.js `connect` and `upgrade`: ALPN `postgresql`, the TLS
+ * options of `secureOptions` for the URL's `sslmode` and certificate files,
+ * no host and no server_name for a Unix socket or an IP address), and hands
+ * postgres.js a socket that is already secure, so postgres.js starts none.
+ * The one difference is the ClientHello's server_name, and the name the
+ * server's certificate is checked against: the host without a final dot. A
+ * login may name its host as an absolute DNS name, with the dot, so that a
+ * resolver with search domains takes the name as given; a server_name carries
+ * no final dot (RFC 6066, section 3), and a TLS passthrough that routes by
+ * server_name (an actor's way to its pooler) names the host without one.
+ * postgres.js would send the host as given. The dial, the password file and
+ * postgres.js's errors keep the host as given.
+ *
+ * postgres.js's own `connect_timeout` fails the attempt but cannot reach a
+ * socket it did not make (it tracks none made by a `socket` option), so this
+ * ends the connection itself when `connect_timeout` passes between the dial
+ * and the hand-off, and on any error or close before the hand-off. A throw
+ * while it dials reaches postgres.js, which awaits this; a throw in one of its
+ * event callbacks fails the connection the same way.
+ */
+function measuredSocket(onOpening: (opening: Opening) => void, lookup: net.LookupFunction | undefined) {
+	return async (options: SocketOptions, host: string | null, port: number) => {
 		const opening = new Opening();
 		onOpening(opening);
-		const target = options.path ? { path: await socketFile(options.path, port) } : { host, port };
+		const target = options.path
+			? { path: await socketFile(options.path, port) }
+			: { host: host ?? undefined, port, ...(lookup && { lookup }) };
 		const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
 		const socket = net.connect(target);
 		const write = socket.write;
@@ -259,24 +296,91 @@ function measuredSocket(onOpening: (opening: Opening) => void) {
 			if (opening.writes.length >= OPENING_WRITES) socket.write = write;
 			return (write as (...args: unknown[]) => boolean).call(this, chunk, ...rest);
 		} as typeof socket.write;
-		// postgres.js's own timeout fails the attempt but cannot reach a socket it did not make.
-		if (options.connect_timeout) {
-			socket.setTimeout(options.connect_timeout * 1000, () => socket.destroy(connectTimeout(host, port)));
-		}
-		socket.once("error", reject);
-		socket.once("connect", () => {
+		let secure: tls.TLSSocket | undefined;
+		let settled = false;
+		// The error listeners stay on a socket that failed, so an error it emits while it is destroyed is still handled.
+		const fail = (err: unknown) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(deadline);
+			socket.off("close", closed).off("connect", connected);
+			secure?.off("close", closed).off("secureConnect", secured);
+			secure?.destroy();
+			socket.destroy();
+			reject(err);
+		};
+		/** `step`, with a throw in it taken as the connection's failure: nothing else catches one in an event callback. */
+		const guarded = (step: () => void) => () => {
+			try {
+				step();
+			} catch (err) {
+				fail(err);
+			}
+		};
+		// Bun reports a server's close during the TLS handshake as an error (ECONNRESET) before the close; a close
+		// with no error is postgres.js's CONNECTION_CLOSED, as in its own attempt (startup.js `attempt`).
+		const closed = () => fail(connectionError("CONNECTION_CLOSED", options, host, port));
+		const handOff = (ready: net.Socket) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(deadline);
+			for (const s of [socket, secure]) s?.off("error", fail).off("close", closed);
+			resolve(ready);
+		};
+		// postgres.js reads `secure` to tell a socket it need not start TLS on (socket.js `wrap`, `negotiated`).
+		const secured = guarded(() => handOff(Object.assign(secure as tls.TLSSocket, { secure: true })));
+		const connected = guarded(() => {
 			opening.connected = true;
-			socket.setTimeout(0);
-			socket.off("error", reject);
 			socket.setNoDelay(true);
-			resolve(socket);
+			const direct = !!options.ssl && options.ssl !== "disable" && options.sslnegotiation === "direct";
+			if (!direct) {
+				handOff(socket);
+				return;
+			}
+			const name = options.path || !host ? undefined : host.endsWith(".") ? host.slice(0, -1) : host;
+			secure = tls.connect({
+				socket,
+				host: name,
+				servername: name && !net.isIP(name) ? name : undefined,
+				...postgresTlsOptions(options.ssl),
+				ALPNProtocols: ["postgresql"],
+			});
+			secure.on("error", fail);
+			secure.once("close", closed);
+			secure.once("secureConnect", secured);
 		});
+		const deadline = options.connect_timeout
+			? setTimeout(
+					() => fail(connectionError("CONNECT_TIMEOUT", options, host, port)),
+					options.connect_timeout * 1000,
+				)
+			: undefined;
+		socket.on("error", fail);
+		socket.once("close", closed);
+		socket.once("connect", connected);
 		return promise;
 	};
 }
 
-function connectTimeout(host: string, port: number): Error {
-	return Object.assign(new Error(`write CONNECT_TIMEOUT ${host}:${port}`), { code: "CONNECT_TIMEOUT" });
+/** postgres.js 4.4.0's TLS options for its `ssl` option under Bun (socket.js `secureOptions`). */
+function postgresTlsOptions(ssl: unknown): tls.ConnectionOptions {
+	if (ssl === "require" || ssl === "allow" || ssl === "prefer") return { rejectUnauthorized: false };
+	return typeof ssl === "object" && ssl !== null ? (ssl as tls.ConnectionOptions) : {};
+}
+
+/**
+ * A connection error as postgres.js 4.4.0 makes one (errors.js `connection`): `code` and `errno` the code, and the
+ * Unix socket, or the host and port, in its message and fields. Its pool tries a connection that ended with
+ * `CONNECTION_CLOSED` again until `connect_timeout` has passed since the first failure.
+ */
+function connectionError(
+	code: "CONNECTION_CLOSED" | "CONNECT_TIMEOUT",
+	options: SocketOptions,
+	host: string | null,
+	port: number,
+): Error {
+	const error = new Error(`write ${code} ${options.path || `${host}:${port}`}`);
+	return Object.assign(error, { code, errno: code, address: options.path || host }, options.path ? {} : { port });
 }
 
 /** A SQLSTATE: five digits or upper-case letters. */
@@ -480,6 +584,8 @@ export interface PostgresStoreClientOptions {
 	max: number;
 	/** Seconds an unused connection stays open. */
 	idleTimeoutSeconds: number;
+	/** How a host's name is resolved to an address; the system's resolver when not given. */
+	lookup?: net.LookupFunction;
 }
 
 /** The store's PostgreSQL client (see the module doc). */
@@ -502,7 +608,7 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 	 * postgres.js's own error when it cannot read `url` (that error embeds the
 	 * URL; a caller must not show it).
 	 */
-	constructor(url: string, { max, idleTimeoutSeconds }: PostgresStoreClientOptions) {
+	constructor(url: string, { max, idleTimeoutSeconds, lookup }: PostgresStoreClientOptions) {
 		const refusal = directTlsRefusal(url);
 		if (refusal) throw new PostgresUrlRefusal(refusal);
 		const { url: driverUrl, path } = withoutSocketPath(url);
@@ -517,7 +623,7 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 			path,
 			socket: measuredSocket(opening => {
 				this.#opening = opening;
-			}),
+			}, lookup),
 		});
 		const sent = clientParameterRefusal(this.#sql.options.connection);
 		if (sent) throw new PostgresUrlRefusal(sent);
