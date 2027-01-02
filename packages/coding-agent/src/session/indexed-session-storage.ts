@@ -341,6 +341,19 @@ export interface SessionStorageBackend {
 	 * `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/**
+	 * Reject a rename of `src` to `dst` that this backend refuses whatever
+	 * either path holds; resolve when it refuses none, and return no promise
+	 * when it has nothing to compare. {@link IndexedSessionStorage}'s `rename`
+	 * and `renameNoReplace` call it for two different paths in the paths' turn,
+	 * after earlier writes to either path and before they look at or change the
+	 * index, so a later write keeps its place behind the rename and a refusal
+	 * changes nothing. Optional: a backend without it refuses no such rename.
+	 * The SQL backend refuses, on PostgreSQL, two paths that compare equal
+	 * under a nondeterministic collation of a `path` column
+	 * (`SessionRenameCollationError`).
+	 */
+	refuseRename?(src: string, dst: string): Promise<void> | undefined;
 	/** See {@link SessionStorage.idLookupFallback}. */
 	readonly idLookupFallback?: SessionStorage["idLookupFallback"];
 	/**
@@ -2793,6 +2806,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
+			// In the paths' turn, so a later write stays behind this rename, and before the index's look and change,
+			// so a refusal leaves the index as it was. A backend with nothing to compare returns no promise.
+			const refusal = src === dst ? undefined : this.#backend.refuseRename?.(src, dst);
+			if (refusal) await refusal;
 			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
