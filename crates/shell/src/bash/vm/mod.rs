@@ -5048,7 +5048,7 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	// reads them before `line_number` starts counting: the text's first
 	// line is line 0 (`declare -F`, `$LINENO`, messages).
 	let read = |src: &[u8]| {
-		ir::function_from_source_numbered(src, ModeId::Bash, crate::bash::syntax::Features::NONE, 0)
+		ir::function_from_source_numbered(src, ModeId::Bash, crate::bash::syntax::Features::NONE, 1)
 			.filter(|f| f.name.as_slice() == name)
 	};
 	let func = read(&src)?;
