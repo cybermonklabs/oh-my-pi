@@ -2258,6 +2258,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link AgentSession.#claimQueuedOnMain}): a take takes an entry once it has one, and drops it unless main said take.
 	 */
 	readonly #takeVerdicts = new WeakMap<object, QueuedDeliveryVerdict>();
+	/**
+	 * On a subagent worker, the job runs whose notice takes main revoked after it answered them (see
+	 * `AsyncJobManager.claimQueuedDeliveries`): a build after the revoke drops their notices. Main revokes a run's take
+	 * once at most, so this holds one number per job this session owned.
+	 */
+	readonly #revokedNotices = new Set<number>();
 	/** The claim main is answering now, if any: a second take waits for it instead of claiming the same entries. */
 	#claimRound: Promise<boolean> | undefined;
 	/**
@@ -4476,7 +4482,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// are dropped while another session holds the transcript.
 		// A job's notice goes only while main's row of the job is the one it came from and names this agent. A
 		// subagent worker asks main for every entry a take is about to take, in one awaited call (see
-		// #claimQueuedOnMain), and the build reads that answer; elsewhere the build reads the row.
+		// #claimQueuedOnMain), and the build reads that answer and any revoke of it main sent since; elsewhere the
+		// build reads the row.
 		const notifyDispatch = (passive: boolean): YieldDispatcher<QueuedNotifyEntry> => {
 			if (this.#asyncJobManager instanceof RemoteAsyncJobManager) {
 				return {
@@ -4484,7 +4491,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						entry.generation === undefined ||
 						this.#takeVerdicts.has(entry) ||
 						this.#notifyStaleHere(entry, passive),
-					isStale: entry => this.#notifyStaleHere(entry, passive) || this.#takeVerdicts.get(entry)?.take === false,
+					isStale: entry =>
+						this.#notifyStaleHere(entry, passive) ||
+						this.#takeVerdicts.get(entry)?.take === false ||
+						(entry.generation !== undefined && this.#revokedNotices.has(entry.generation)),
 					build: buildAsyncNotifyBatchMessage,
 				};
 			}
@@ -4801,6 +4811,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#agentId,
 				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
 				batch => this.#receiveJobNotify(batch),
+				notice => {
+					this.#revokedNotices.add(notice.generation);
+				},
 			);
 			// A subagent worker asks main at the take, one awaited call for every entry (see #claimQueuedOnMain), and
 			// the build reads that answer; elsewhere the build reads main's manager directly.

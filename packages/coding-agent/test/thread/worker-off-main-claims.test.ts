@@ -133,6 +133,37 @@ it(
 	ROW_TIMEOUT_MS,
 );
 
+it.each(["handoff", "reuse"] as const)(
+	"never builds a notice whose job main changes by a %s after it answered the take, before the worker builds it",
+	async change => {
+		const { manager, probe, gate } = await start();
+		const job = ownedJob(manager, "notice", { id: `late-${change}` });
+		const row = manager.getJob(job.id)!;
+		if (change === "reuse") {
+			job.finish("done");
+			await deliveriesSettled(manager, [job.id]);
+		}
+		manager.notifyJob({ ...notice(row, "late change hit") });
+		await waitFor(async () => (await queuedCount(probe, "async-notify", job.id)) === 1);
+		let changed = false;
+		// Main said take; it changes the job before the worker builds the notice it took.
+		gate.afterServing("claimQueuedDeliveries", () => {
+			if (change === "handoff") {
+				expect(manager.transferJobs(WORKER_AGENT_ID, "Parent").map(moved => moved.id)).toEqual([job.id]);
+			} else {
+				expect(manager.evictCompletedJobs({ ownerId: WORKER_AGENT_ID })).toBe(1);
+				const next = ownedJob(manager, "replacement", { id: job.id });
+				expect(manager.getJob(next.id)?.generation).not.toBe(row.generation);
+			}
+			changed = true;
+		});
+		expect(await probe("stageNotices")).toBe(true);
+		expect(changed).toBe(true);
+		expect(await probe("buildStagedNotices")).toEqual([]);
+	},
+	ROW_TIMEOUT_MS,
+);
+
 it(
 	"control: a worker wait consumes the result of the run it returns",
 	async () => {

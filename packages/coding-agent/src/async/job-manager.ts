@@ -99,6 +99,15 @@ export interface JobNotify extends NotifyBatch {
 	pattern: string;
 }
 
+/**
+ * Main no longer stands by its answer that a worker may take a job's notice (see
+ * {@link AsyncJobManager.claimQueuedDeliveries}): the job left its owner, or its run's row went.
+ */
+export interface JobNoticeRevoke {
+	id: string;
+	generation: number;
+}
+
 /** Settled job-body payload: delivery text plus its parsed structured output. */
 export interface AsyncJobRunResult {
 	text: string;
@@ -606,8 +615,16 @@ export interface AsyncJobManagerApi {
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
 	getEvictedJobs(filter?: AsyncJobFilter): EvictedJob[];
 	waitForAll(): Promise<void>;
-	/** Route completions of jobs owned by `ownerId` to `sink`; returns the unregister. */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void;
+	/**
+	 * Route completions of jobs owned by `ownerId` to `sink`, their notices to `notify`, and the revokes of the notice
+	 * takes main answered for `ownerId` to `revoke`; returns the unregister.
+	 */
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		revoke?: (notice: JobNoticeRevoke) => void,
+	): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
@@ -719,6 +736,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #interactive: () => boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
 	readonly #notifySinks = new Map<string, (batch: JobNotify) => void>();
+	readonly #revokeSinks = new Map<string, (notice: JobNoticeRevoke) => void>();
+	/** Notice takes main said yes to, by job id: the owner that asked and the run (see {@link #revokeNoticeTake}). */
+	readonly #noticeTakes = new Map<string, { ownerId: string; generation: number }>();
 	readonly #deliveries: AsyncJobDelivery[] = [];
 	readonly #inFlightDeliveries: AsyncJobDelivery[] = [];
 	readonly #suppressedDeliveries = new Set<string>();
@@ -1413,7 +1433,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * For each job notice or result a subagent worker's session holds queued for `ownerId`, whether the worker may
 	 * take it into its transcript now: the checks its yield queue would otherwise make by blocking calls to main as
-	 * it builds them. A notice is taken while its job's row is the one it came from and `ownerId` still owns it.
+	 * it builds them. A notice is taken while its job's row is the one it came from and `ownerId` still owns it. The
+	 * worker builds a notice after this answer reaches it, so a hand-off or an eviction of the job first tells it the
+	 * answer went (see {@link #revokeNoticeTake}); main's messages reach the worker in order, so it drops a notice it
+	 * builds later.
 	 * A result is taken unless its row moved on, a `wait` holds it back, or something consumed it. Taking a result
 	 * consumes it here, in the same step as the checks, so a snapshot after this answer reports it delivered and
 	 * does not hand it over a second time; the receipt of its delivery then ends the claim (see
@@ -1424,6 +1447,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const row = this.#jobs.get(jobId);
 			if (kind === "notice") {
 				if (!row || row.generation !== generation || row.ownerId !== ownerId) return { take: false };
+				this.#noticeTakes.set(jobId, { ownerId, generation });
 				return { take: true, running: row.status === "running" };
 			}
 			if (row && generation !== undefined && (row.generation !== generation || row.ownerId !== ownerId)) {
@@ -1468,8 +1492,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#watchedJobs.delete(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
-		for (const job of moved) this.#notifyJobsChanged(job.id);
+		for (const job of moved) {
+			this.#revokeNoticeTake(job.id);
+			this.#notifyJobsChanged(job.id);
+		}
 		return moved;
+	}
+
+	/** Tells the owner a notice take of `jobId` was answered for that the answer no longer holds; the take ends. */
+	#revokeNoticeTake(jobId: string): void {
+		const take = this.#noticeTakes.get(jobId);
+		if (!take) return;
+		this.#noticeTakes.delete(jobId);
+		this.#revokeSinks.get(take.ownerId)?.({ id: jobId, generation: take.generation });
 	}
 
 	retireShellJob(id: string, generation: number): boolean {
@@ -1552,14 +1587,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * mapping only while it still points at `sink`, so a revived session's fresh
 	 * registration survives its parked predecessor's late cleanup.
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		revoke?: (notice: JobNoticeRevoke) => void,
+	): () => void {
 		this.#deliverySinks.set(ownerId, sink);
 		if (notify) this.#notifySinks.set(ownerId, notify);
 		else this.#notifySinks.delete(ownerId);
+		if (revoke) this.#revokeSinks.set(ownerId, revoke);
+		else this.#revokeSinks.delete(ownerId);
 		return () => {
 			if (this.#deliverySinks.get(ownerId) !== sink) return;
 			this.#deliverySinks.delete(ownerId);
 			this.#notifySinks.delete(ownerId);
+			this.#revokeSinks.delete(ownerId);
 		};
 	}
 
@@ -1711,6 +1754,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#usedAutoIds.clear();
 		this.#deliverySinks.clear();
 		this.#notifySinks.clear();
+		this.#revokeSinks.clear();
+		this.#noticeTakes.clear();
 		this.widgets?.dispose();
 		this.widgets = undefined;
 		return jobsSettled && drained;
@@ -1920,6 +1965,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
 		this.#deliveryClaims.delete(jobId);
+		this.#revokeNoticeTake(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);

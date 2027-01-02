@@ -356,13 +356,14 @@ function serveManager(
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink, notify) =>
+		registerDeliverySink: (manager, ownerId, sink, notify, revoke) =>
 			subscriptions.track(
 				threadId,
 				manager.registerDeliverySink(
 					ownerId,
 					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
 					notify ? batch => ignoreSettle(notify(batch)) : undefined,
+					revoke ? notice => ignoreSettle(revoke(notice)) : undefined,
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),

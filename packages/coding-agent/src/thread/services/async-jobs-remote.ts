@@ -30,6 +30,7 @@ import type {
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
 	AsyncJobType,
+	JobNoticeRevoke,
 	JobNotify,
 } from "../../async/job-manager";
 import type { JobOutputSet, JobResultTail } from "../../async/job-output";
@@ -591,7 +592,12 @@ export class RemoteAsyncJobManager
 	 * Registered by an awaited call: main serves it before any later frame of this worker, so a job this worker
 	 * registers, hands over or claims afterwards finds the sink in place ({@link openedOnMain}).
 	 */
-	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
+	registerDeliverySink(
+		ownerId: string,
+		sink: AsyncJobDeliverySink,
+		notify?: (batch: JobNotify) => void,
+		revoke?: (notice: JobNoticeRevoke) => void,
+	): () => void {
 		return openedOnMain(
 			"registerDeliverySink",
 			this.#remote.call(
@@ -599,6 +605,7 @@ export class RemoteAsyncJobManager
 				ownerId,
 				(jobId, text, job) => sink(jobId, text, job ? this.#row(job) : undefined),
 				notify,
+				revoke,
 			),
 		);
 	}

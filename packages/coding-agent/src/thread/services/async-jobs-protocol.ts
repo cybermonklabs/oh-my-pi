@@ -28,6 +28,7 @@ import {
 	type AsyncJobRunResult,
 	type AsyncJobType,
 	type EvictedJob,
+	type JobNoticeRevoke,
 	type JobNotify,
 	type QueuedDelivery,
 	type QueuedDeliveryVerdict,
@@ -238,7 +239,12 @@ export type AsyncJobManagerProtocol = {
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<
-		[ownerId: string, sink: WireDeliverySink, notify?: WireCallback<[JobNotify]>],
+		[
+			ownerId: string,
+			sink: WireDeliverySink,
+			notify?: WireCallback<[JobNotify]>,
+			revoke?: WireCallback<[JobNoticeRevoke]>,
+		],
 		WireUnsubscribe
 	>;
 	waitForOwnerJobs: RpcMethod<
