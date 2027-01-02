@@ -1535,7 +1535,7 @@ impl Lower {
 				// bash's `make_arith_command`: the line once `))` is read; its
 				// lexer does not look past it.
 				let at = self.local(a.span().hi);
-				self.bash_line(cid, at);
+				let _ = at;
 				self.emit(Opcode::Enter, 0, 0, id);
 				let (i, b) = self.arith(a.src());
 				self.emit(Opcode::Arith, i, b, id);
