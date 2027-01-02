@@ -230,7 +230,7 @@ function namespacePrelude(
 	// The docs list the resources from this copy of the servers' catalogs: a read of the docs cannot wait, and on a
 	// subagent worker a blocking read of main's catalogs would hold the thread mid-turn. `refresh` fills it once the
 	// catalogs load (started now, so the docs list them by the time they are read), again after each read of the
-	// docs, and before a `help://eval` read, which waits for it.
+	// docs, and before a `help://eval/<name>` read of these docs, which waits for it.
 	let catalogs = new Map<string, MCPResourceCatalog>();
 	let refreshing: Promise<void> | undefined;
 	const refresh = (): Promise<void> => {
