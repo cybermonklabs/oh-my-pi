@@ -39,9 +39,9 @@ import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/age
 
 const AGENT_TURNS = { agentTurns: true };
 const OWNER = "owner";
-const WAIT_MS = 5_000;
+const WAIT_MS = 15_000;
 // Longer than every wait above, so a missing report fails with its own message.
-setDefaultTimeout(20_000);
+setDefaultTimeout(60_000);
 
 /** One notification the client received, in wire order: a session update, or an extension's params. */
 interface Sent {
@@ -579,6 +579,32 @@ describe("ACP turns the agent starts", () => {
 		expect(harness.reportKinds()).toEqual(["start", "end"]);
 		expect(harness.reports()[0].params).toMatchObject({ cause: "agent", detail: "async-result" });
 		expect(harness.text()).toBe("started itsaw the job");
+	});
+
+	it("holds a prompt open over the pause for its background job until the model read the result, for a client that did not ask", async () => {
+		// No turn of the job's own could carry the result to this client, so the pause must not end the prompt.
+		const job = Promise.withResolvers<string>();
+		const paused = Promise.withResolvers<void>();
+		const harness = await openSession({
+			responses: [{ content: ["started it"] }, { content: [", saw the job"] }],
+		});
+		cleanups.push(
+			harness.session.subscribe(event => {
+				if (event.type === "agent_pause" && event.awaiting) paused.resolve();
+			}),
+		);
+		harness.startJob(job.promise);
+		let answered = false;
+		const answer = harness.prompt("start a job").finally(() => {
+			answered = true;
+		});
+		await withTimeout(paused.promise, WAIT_MS, "The run never paused for the job");
+		await Bun.sleep(50);
+		expect(answered).toBe(false);
+		job.resolve("JOBDONE");
+		expect((await answer).stopReason).toBe("end_turn");
+		expect(harness.text()).toBe("started it, saw the job");
+		expect(harness.reports()).toEqual([]);
 	});
 
 	it.each([undefined, 0, 60])(

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, onTestFinished, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -83,6 +83,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { coldDirIn } from "./helpers/account-id";
+import { installFullDisk } from "./helpers/refusing-session-stores";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
@@ -1941,6 +1942,49 @@ describe("ACP agent", () => {
 			}
 		},
 	);
+
+	it("tells the client when the store refuses the session, once per failure, and when every entry is stored again", async () => {
+		const { harness, session } = await openWithFakeTimers({}, false);
+		const manager = session.sessionManager;
+		const reports = () =>
+			harness.extNotifications
+				.filter(entry => entry.method === "_omp/session/persistence")
+				.map(entry => entry.params);
+		const disk = installFullDisk(() => true, false);
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		disk.full = true;
+		const since = Date.now();
+		const append = async (text: string) => {
+			manager.appendMessage(userMessage(text));
+			await manager.flush().catch(() => {});
+		};
+		await append("refused before the client knows the session");
+		vi.advanceTimersByTime(20);
+		expect(disk.refused).toBeGreaterThan(0);
+		expect(reports()).toEqual([]);
+
+		await advanceBootstrapGuard();
+		const failed = { sessionId: session.sessionId, failed: true, error: disk.error().message };
+		expect(reports()).toEqual([{ ...failed, since }]);
+		await append("refused again");
+		expect(reports()).toHaveLength(1);
+
+		disk.full = false;
+		await append("stored with the two before it");
+		const stored = { sessionId: session.sessionId, failed: false };
+		expect(reports()).toEqual([{ ...failed, since }, stored]);
+		await append("stored too");
+		expect(reports()).toHaveLength(2);
+
+		disk.full = true;
+		const later = Date.now();
+		await append("refused in a second failure");
+		expect(later).toBeGreaterThan(since);
+		expect(reports().slice(2)).toEqual([{ ...failed, since: later }]);
+	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
