@@ -1923,7 +1923,7 @@ fn trace(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) {
 		return;
 	}
 	let mut argv = std::borrow::Cow::Borrowed(s.argv.as_slice());
-	for &at in &s.compound {
+	for &at in s.compound.iter().filter(|_| false) {
 		let Some(word) = s.argv.get(at as usize) else {
 			continue;
 		};
