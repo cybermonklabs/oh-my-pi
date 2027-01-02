@@ -603,7 +603,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 						Some(FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
 					);
 				unwind(&mut k.root, cx.store, vp, i + 1);
-				if bash && errexit_immediate(k, cx, vp) {
+				if bash_trap && errexit_immediate(k, cx, vp) {
 					// bash `parser_error`: under `set -e` the shell exits with 2
 					// where it reports the error (error.c): no ERR trap, in the
 					// script, `eval`, `.` and a trap's action alike.
