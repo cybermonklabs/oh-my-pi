@@ -9487,7 +9487,6 @@ fn held_apart(context: &ProcessingContext) -> usize {
 	context
 		.input_held
 		.saturating_add(queue_held(context))
-		.saturating_add(context.io_held)
 }
 
 /// What the append queue keeps: the buffers its entries own
