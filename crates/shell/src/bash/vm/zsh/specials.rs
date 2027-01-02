@@ -1585,6 +1585,7 @@ pub(crate) fn funcstack_levels_of(argv0: &BString, vp: &Vproc) -> Vec<FuncLevel>
 		};
 		let counted = |line: u32| held.unwrap_or_else(|| (i64::from(line) - base).max(0));
 		let level = match &c.kind {
+			CallKind::Eval { .. } => return,
 			// A function's lines count from its definition's (zsh `lineno`
 			// in a function).
 			CallKind::Function { name, file, line, def, .. } => FuncLevel {
