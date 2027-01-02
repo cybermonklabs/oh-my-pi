@@ -9154,7 +9154,7 @@ fn zsh_arith(
 		.get(op.node as usize)
 		.is_some_and(|n| n.kind == NodeKind::ArithFor);
 	// The trace's pieces go out once across replays: the pass is recorded.
-	let record = traced || crate::bash::syntax::zsh::tok::has_token(text);
+	let record = crate::bash::syntax::zsh::tok::has_token(text);
 	let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
 		let v = if traced {
 			ex.zsh_arith_traced(text, for_part)
