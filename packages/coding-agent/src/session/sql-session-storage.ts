@@ -12167,7 +12167,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 					// Every row under `dir` this attempt locked (or, on SQLite, read), including the paths the caller named.
 					const lockedUnder = under
-						? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
+						? [...new Set(locked.map(({ path }) => path))].filter(
+								path => path.startsWith(under.dir) && (!base?.frozenTargets || base.request?.expect.has(path) === true),
+							)
 						: [];
 					// The delete's target set (CHAIN9 section 3): every path it removes, each with its revision under the lock,
 					// and every named path it finds no row of, as absent. The first attempt freezes it into the request; every
