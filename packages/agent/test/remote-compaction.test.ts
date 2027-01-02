@@ -992,6 +992,245 @@ describe("remote compaction input forwarding", () => {
 		expect(requests[0]?.body.input).toEqual([{ ...call, arguments: '{"path":"notes.txt","limit":1.50}' }, result]);
 	});
 
+	// OpenAI refuses the request when one string in it is too long (`string_above_max_length`). Compaction fits
+	// its requests with the helper the request builders use, tested at OpenAI's limits in pi-ai; these tests set
+	// small limits. Stored history stays as it was, each call keeps its result, V2 retains the whole text of the
+	// turns it keeps, and V1 keeps the items its endpoint hands back as they are.
+	const SMALL = { string: 400, text: 1_000 } as const;
+	const NOTE = "characters left out here";
+	const developerText = (input: Array<Record<string, unknown>> = []) => {
+		const developer = input.find(item => item.role === "developer");
+		return typeof developer?.content === "string"
+			? developer.content
+			: textsOf(developer ? [developer] : []).join("");
+	};
+
+	test("V1 compaction sends strings over the length limits shortened, and strings at the limits as stored", async () => {
+		const model = makeOpenAiModel({ contextWindow: 50_000_000 });
+		const content = "x".repeat(500);
+		const patch = `*** Begin Patch\n${"+line\n".repeat(70)}*** End Patch\n`;
+		const log = "z".repeat(1_001);
+		const exactArgs = `{"path":"exact.txt","content":"${"y".repeat(400 - 33)}"}`;
+		expect(exactArgs.length).toBe(400);
+		const items = [
+			{
+				type: "function_call",
+				call_id: "call_write",
+				name: "write",
+				arguments: JSON.stringify({ path: "a.txt", content }),
+			},
+			{ type: "function_call_output", call_id: "call_write", output: "wrote a.txt" },
+			{ type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: patch },
+			{ type: "custom_tool_call_output", call_id: "call_patch", output: "patch applied" },
+			{ type: "function_call", call_id: "call_log", name: "read", arguments: '{"path":"a.log"}' },
+			{ type: "function_call_output", call_id: "call_log", output: log },
+			{ type: "function_call", call_id: "call_exact", name: "write", arguments: exactArgs },
+			{ type: "function_call_output", call_id: "call_exact", output: "wrote exact.txt" },
+		];
+		// As a resumed session reads it back from its file, frozen so the request cannot write to it.
+		const stored = Object.freeze(
+			JSON.parse(
+				JSON.stringify(
+					assistantMsg([], {
+						providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items },
+					}),
+				),
+			),
+		);
+		const before = JSON.stringify(stored);
+		const { fetch, requests } = recordFetch();
+
+		await requestOpenAiRemoteCompaction(
+			model,
+			"test-key",
+			buildOpenAiNativeHistory([stored], model),
+			"i".repeat(401),
+			undefined,
+			{ fetch, stringLimits: SMALL },
+		);
+
+		const body = requests[0]?.body;
+		expect(String(body?.instructions).length).toBeLessThanOrEqual(400);
+		expect(String(body?.instructions)).toContain(`of 401 ${NOTE}`);
+		const input = body?.input ?? [];
+		const sent = (callId: string, field: string) =>
+			String(input.find(item => item.call_id === callId && !String(item.type).endsWith("_output"))?.[field]);
+		expect(input.map(item => [item.type, item.call_id])).toEqual(items.map(item => [item.type, item.call_id]));
+		const args = sent("call_write", "arguments");
+		expect(args.length).toBeLessThanOrEqual(400);
+		const parsed = JSON.parse(args);
+		expect(parsed.path).toBe("a.txt");
+		expect(parsed.content.startsWith("x".repeat(200))).toBe(true);
+		expect(parsed.content).toContain(`of 500 ${NOTE}`);
+		const customInput = sent("call_patch", "input");
+		expect(customInput.length).toBeLessThanOrEqual(400);
+		expect(customInput.startsWith(patch.slice(0, 200))).toBe(true);
+		expect(customInput).toContain(`of ${patch.length} ${NOTE}`);
+		const output = String(
+			input.find(item => item.call_id === "call_log" && item.type === "function_call_output")?.output,
+		);
+		expect(output.length).toBeLessThanOrEqual(1_000);
+		expect(output.startsWith("z".repeat(800))).toBe(true);
+		expect(output).toContain(`of 1001 ${NOTE}`);
+		expect(sent("call_exact", "arguments")).toBe(exactArgs);
+		expect(input.filter(item => String(item.type).endsWith("_output")).map(item => item.output)).toEqual([
+			"wrote a.txt",
+			"patch applied",
+			output,
+			"wrote exact.txt",
+		]);
+		expect(JSON.stringify(stored)).toBe(before);
+	});
+
+	// The V1 endpoint hands back the user turns it keeps, as they were sent or with their middle cut out, then its
+	// compaction item. The session keeps them as they are; its file still holds the whole text.
+	test("V1 compaction keeps the items the endpoint hands back as they are", async () => {
+		const long = `${"x".repeat(1_000)}ORIGINAL TAIL`;
+		const { model, preparation } = protocolCase("v1", {
+			messagesToSummarize: [{ role: "user", content: long, timestamp: 1 }],
+		});
+		const keptTurn = (id: string, text: string) => ({
+			type: "message",
+			id,
+			role: "user",
+			content: [{ type: "input_text", text }],
+		});
+		let returned: Array<Record<string, unknown>> = [];
+		const { fetch, requests } = recordFetch(() => {
+			const wire = String(textsOf(requests.at(-1)?.body.input ?? []).find(text => text.startsWith("xxx")));
+			returned = [
+				keptTurn("msg_sent", wire),
+				keptTurn("msg_cut", `${wire.slice(0, 100)}…${wire.length - 200} chars truncated…${wire.slice(-100)}`),
+				{ type: "compaction", id: `cmp_${wire}`, encrypted_content: wire },
+			];
+			return Response.json({ output: returned });
+		});
+
+		const result = await runCompact(preparation, model, { fetch, stringLimits: SMALL });
+
+		expect(pathnames(requests)).toEqual(["/v1/responses/compact"]);
+		const wireText = textsOf(requests[0]?.body.input ?? []).find(text => text.startsWith("xxx"));
+		expect(String(wireText).length).toBeLessThanOrEqual(1_000);
+		expect(wireText).toContain(`of 1013 ${NOTE}`);
+		// The V1 result is kept under the same key as V2's, which this reader accepts.
+		expect(getCompactionV2PreserveData(result.preserveData)?.replacementHistory).toEqual(returned);
+	});
+
+	// A model on another Responses endpoint may compact through the Codex V2 protocol, which sends the system
+	// prompt as a developer message: it is fitted there, where it has the text limit.
+	test("Codex V2 adapter sends a system prompt over the length limits shortened in its developer message", async () => {
+		const model: Model = {
+			...makeOpenAiModel(),
+			remoteCompaction: {
+				enabled: true,
+				api: "openai-codex-responses",
+				v2StreamingEnabled: true,
+				v2Endpoint: "https://compact.example/v1/responses",
+			},
+		};
+		const preparation = v2Preparation();
+		const { fetch, requests } = recordFetch(() => compactionSse({ type: "compaction", encrypted_content: "enc" }));
+
+		const result = await runCompact(preparation, model, {
+			fetch,
+			stringLimits: SMALL,
+			remoteSystemPrompt: ["p".repeat(1_001)],
+		});
+
+		expect(pathnames(requests)).toEqual(["/v1/responses"]);
+		const developer = developerText(requests[0]?.body.input);
+		expect(developer.length).toBeLessThanOrEqual(1_000);
+		expect(developer.startsWith("p".repeat(800))).toBe(true);
+		expect(developer).toContain(`of 1001 ${NOTE}`);
+		expect(getCompactionV2PreserveData(result.preserveData)?.replacementHistory.at(-1)).toEqual({
+			type: "compaction",
+			encrypted_content: "enc",
+		});
+	});
+
+	// Codex sends the instructions as a developer message, where they have the text limit, not the string limit
+	// of a top-level `instructions` field.
+	test("Codex V1 compaction fits its instructions to the length limits of the developer message", async () => {
+		const model = asCodexModel(makeOpenAiModel());
+		const sent = async (instructions: string) => {
+			const { fetch, requests } = recordFetch();
+			await requestOpenAiRemoteCompaction(model, CODEX_RESIDENCY_TOKEN, INPUT, instructions, undefined, {
+				fetch,
+				stringLimits: SMALL,
+			});
+			expect(requests[0]?.body.instructions).toBeUndefined();
+			return developerText(requests[0]?.body.input);
+		};
+
+		expect(await sent("p".repeat(401))).toBe("p".repeat(401));
+		const over = await sent("p".repeat(1_001));
+		expect(over.length).toBeLessThanOrEqual(1_000);
+		expect(over.startsWith("p".repeat(800))).toBe(true);
+		expect(over).toContain(`of 1001 ${NOTE}`);
+	});
+
+	test.each(["v2", "codex-v2"])(
+		"V2 compaction sends long user turns shortened and keeps them whole (%s)",
+		async protocol => {
+			const compactionItem = { type: "compaction", encrypted_content: "enc-v2" };
+			const long = `${"x".repeat(1_000)}ORIGINAL TAIL`;
+			const { model, preparation } = protocolCase(protocol, {
+				messagesToSummarize: [{ role: "user", content: long, timestamp: 1 }],
+			});
+			const { fetch, requests } = recordFetch(() => compactionSse(compactionItem));
+
+			const result = await runCompact(preparation, model, { fetch, stringLimits: SMALL });
+
+			const wireText = textsOf(requests[0]?.body.input ?? []).find(text => text.startsWith("xxx"));
+			expect(String(wireText).length).toBeLessThanOrEqual(1_000);
+			expect(wireText).toContain(`of 1013 ${NOTE}`);
+			const remote = getCompactionV2PreserveData(result.preserveData);
+			expect(remote?.replacementHistory.at(-1)).toEqual(compactionItem);
+			const retained = remote?.replacementHistory.slice(0, -1) ?? [];
+			expect(textsOf(retained)).toContain(long);
+			expect(JSON.stringify(retained)).not.toContain(NOTE);
+		},
+	);
+
+	test("V2 request builder fits the body it sends to the length limits and keeps the caller's turns whole", () => {
+		const long = `${"x".repeat(1_000)}ORIGINAL TAIL`;
+		const model = v2Model();
+
+		const request = buildCompactionV2Request(model, turnBody(model, [userInput(long)], "i".repeat(401)), {
+			stringLimits: SMALL,
+		});
+
+		expect(String(request.prefix.root.instructions).length).toBeLessThanOrEqual(400);
+		expect(request.prefix.root.instructions).toContain(`of 401 ${NOTE}`);
+		const [wireText] = textsOf([...request.prefix.input].filter(isRecord));
+		expect(String(wireText).length).toBeLessThanOrEqual(1_000);
+		expect(wireText).toContain(`of 1013 ${NOTE}`);
+		expect(request.retainedUserItems).toEqual([userInput(long)]);
+		expect(Object.isFrozen(request.retainedUserItems)).toBe(true);
+	});
+
+	test("Chat Completions compaction sends a system prompt and prompt over the text limit shortened", async () => {
+		const sent = async (systemPrompt: string, prompt: string) => {
+			const { fetch, requests } = recordFetch(() =>
+				Response.json({ choices: [{ message: { content: "summary" } }] }),
+			);
+			await requestRemoteCompaction(
+				"https://summary.test/v1/chat/completions",
+				{ systemPrompt, prompt, maxTokens: 20 },
+				undefined,
+				{ fetch, stringLimits: SMALL },
+			);
+			return (requests[0]?.body.messages ?? []).map(message => message.content);
+		};
+
+		const [system, user] = await sent("s".repeat(1_001), "p".repeat(1_001));
+		for (const text of [system, user]) {
+			expect(String(text).length).toBeLessThanOrEqual(1_000);
+			expect(text).toContain(`of 1001 ${NOTE}`);
+		}
+		expect(await sent("s".repeat(1_000), "p".repeat(1_000))).toEqual(["s".repeat(1_000), "p".repeat(1_000)]);
+	});
+
 	test("V1 compaction rewrites an oversized trailing tool output without dropping native history", async () => {
 		const nativeInput = [
 			{ type: "custom_tool_call", call_id: "call_apply_1", name: "apply_patch", input: "{}" },

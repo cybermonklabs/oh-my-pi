@@ -8,13 +8,19 @@ import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { stream } from "@oh-my-pi/pi-ai";
+import {
+	buildParams,
+	type OpenAIResponsesOptions,
+	streamOpenAIResponses,
+} from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import {
 	type BuildResponsesInputOptions,
 	buildResponsesInput,
 	convertResponsesAssistantMessage,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { OpenAIStringLimits } from "@oh-my-pi/pi-ai/utils/openai-string-limits";
 import { SYNTHETIC_REASONING_REPLAY_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import type {
 	AssistantMessage,
@@ -24,6 +30,7 @@ import type {
 	ProviderSessionState,
 	TextContent,
 	ThinkingContent,
+	TJsonSchema,
 	Tool,
 	ToolResultMessage,
 	UserMessage,
@@ -38,6 +45,8 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
+import { assistantMessage as responsesAssistant, responsesModel } from "./helpers/tai4";
+import { inspectPayload, modelFixture } from "./helpers/uai9";
 
 beforeEach(() => {
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
@@ -219,6 +228,10 @@ function records(input: readonly unknown[] | undefined): Item[] {
 	return (input ?? []).filter(isRecord);
 }
 
+function asArray(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
 function hasText(input: readonly unknown[] | undefined, role: "user" | "assistant", text: string): boolean {
 	const partType = role === "user" ? "input_text" : "output_text";
 	return records(input).some(
@@ -337,6 +350,23 @@ function selfHostedTurn(
 	});
 }
 
+/** Freeze `value` and everything it holds, as a caller that owns stored history may. */
+function deepFreeze<T>(value: T): T {
+	if (value && typeof value === "object") {
+		for (const child of Object.values(value)) deepFreeze(child);
+		Object.freeze(value);
+	}
+	return value;
+}
+
+/** Text of a tool output item, whether it is a string or a list of content parts. */
+function outputText(item: Item | undefined): string | undefined {
+	const output = item?.output;
+	if (typeof output === "string") return output;
+	if (!Array.isArray(output)) return undefined;
+	return output.map(part => (isRecord(part) && typeof part.text === "string" ? part.text : "")).join("");
+}
+
 describe("OpenAI responses history payload", () => {
 	// A model can pad a call's JSON with whitespace between tokens past OpenAI's 1,048,576-character
 	// limit on a replayed `arguments` string (#22900). Both request builders must send it compacted,
@@ -363,7 +393,7 @@ describe("OpenAI responses history payload", () => {
 				],
 			};
 			const input = incremental
-				? responsesInput(gpt5Mini, context)
+				? buildParams(gpt5Mini, context, undefined, undefined).params.input
 				: convertCodexResponsesMessages(codexModel, context);
 			expect(JSON.stringify(input).length, provider).toBeLessThanOrEqual(1_048_576);
 			expect(findItem(input, "function_call", "call_read"), provider).toMatchObject({
@@ -456,6 +486,899 @@ describe("OpenAI responses history payload", () => {
 			const body = await buildTransformedCodexRequestBody(createCodexModel("gpt-oss-120b"), { messages }, undefined);
 
 			expectEscapedWithinCap(body.input);
+		});
+	});
+
+	// OpenAI refuses the whole request when one string in it is too long (`string_above_max_length`): past
+	// 1,048,576 code points for most strings, past 10,485,760 for message text, reasoning text, tool outputs, shell
+	// output and patches. Each request builder fits its finished request, with the system prompt and tools it adds:
+	// a string still too long once JSON whitespace is removed goes out as its head and a note that says how long it
+	// was and why the rest is left out. Stored history stays as it was, and each call keeps its result. The first
+	// test uses OpenAI's limits; the others set small ones (`stringLimits`). openai-string-limits.test.ts tests the
+	// cutting itself.
+	describe("strings over OpenAI's length limits", () => {
+		const SMALL: OpenAIStringLimits = { string: 400, text: 1_000 };
+		const codexModel = createCodexModel("gpt-5.5");
+		const elsewhere = { api: "openai-responses", provider: "openai", model: "gpt-5" } as const;
+		/** History as a resumed session reads it back from its file, frozen so a request cannot write to it. */
+		const persisted = <T>(value: T): T => deepFreeze(JSON.parse(JSON.stringify(value)) as T);
+		const builders = {
+			openai: async (context: Context, stringLimits?: OpenAIStringLimits) =>
+				(buildParams(gpt5Mini, context, { stringLimits }, undefined).params.input ?? []) as unknown[],
+			"openai-codex": async (context: Context, stringLimits?: OpenAIStringLimits) =>
+				((await buildTransformedCodexRequestBody(codexModel, context, { stringLimits })).input ?? []) as unknown[],
+		} as const;
+		/** Every string inside `value`, keys excluded. */
+		const allStrings = (value: unknown): string[] => {
+			if (typeof value === "string") return [value];
+			return value && typeof value === "object" ? Object.values(value).flatMap(allStrings) : [];
+		};
+		const writeArgs = (id: string, content: string) => ({ path: `${id}.txt`, content });
+		const writeCall = (id: string, content: string) => ({
+			type: "function_call",
+			id: `fc_${id}`,
+			call_id: `call_${id}`,
+			name: "write",
+			arguments: JSON.stringify(writeArgs(id, content)),
+		});
+		const writeToolCall = (id: string, content: string) => ({
+			type: "toolCall" as const,
+			id: `call_${id}|fc_${id}`,
+			name: "write",
+			arguments: writeArgs(id, content),
+		});
+		const writeResult = (id: string) => toolResult(`call_${id}|fc_${id}`, "write", `wrote ${id}.txt`);
+
+		function expectPaired(input: readonly unknown[] | undefined, type: string, callId: string, output: string): void {
+			const items = records(input);
+			const call = items.findIndex(item => item.type === type && item.call_id === callId);
+			const result = items.findIndex(item => item.type === `${type}_output` && item.call_id === callId);
+			expect(call, callId).toBeGreaterThanOrEqual(0);
+			expect(result, callId).toBeGreaterThan(call);
+			expect(outputText(items[result]), callId).toBe(output);
+		}
+
+		it.each(["openai", "openai-codex"] as const)(
+			"sends %s strings over OpenAI's limits shortened and strings at the limits as stored, and keeps stored history",
+			async provider => {
+				const big = "x".repeat(1_100_000);
+				const exact = "y".repeat(1_048_576 - JSON.stringify(writeArgs("exact", "")).length);
+				const nativeCalls = [writeCall("native", big), writeCall("exact", exact)];
+				expect(nativeCalls[1]!.arguments.length).toBe(1_048_576);
+				const calls = persisted<Context>({
+					messages: [
+						nativeTurn(nativeCalls, {
+							provider,
+							incremental: true,
+							content: [writeToolCall("native", big), writeToolCall("exact", exact)],
+							stopReason: "toolUse",
+						}),
+						writeResult("native"),
+						writeResult("exact"),
+						assistant([writeToolCall("rebuilt", big)], { ...elsewhere, stopReason: "toolUse" }),
+						writeResult("rebuilt"),
+						user("Continue"),
+					],
+				});
+				const overOutput = "z".repeat(10_485_800);
+				const exactOutput = "e".repeat(10_485_760);
+				const outputs = persisted<Context>({
+					messages: [
+						user(
+							"Stored history",
+							historyPayload(provider, [
+								{ type: "function_call", call_id: "call_stored", name: "read", arguments: '{"path":"a.log"}' },
+								{ type: "function_call_output", call_id: "call_stored", output: overOutput },
+								{ type: "function_call", call_id: "call_exact", name: "read", arguments: '{"path":"b.log"}' },
+								{ type: "function_call_output", call_id: "call_exact", output: exactOutput },
+							]),
+						),
+						assistant([readToolCall("rebuilt", "c.log")], { ...elsewhere, stopReason: "toolUse" }),
+						readResult("rebuilt", overOutput),
+						user("Continue"),
+					],
+				});
+				const before = JSON.stringify([calls, outputs]);
+
+				const callInput = await builders[provider](calls);
+				const outputInput = await builders[provider](outputs);
+
+				for (const id of ["native", "rebuilt"]) {
+					const sent = String(findItem(callInput, "function_call", `call_${id}`)?.arguments);
+					expect([...sent].length, id).toBeLessThanOrEqual(1_048_576);
+					const args = JSON.parse(sent);
+					expect(args.path, id).toBe(`${id}.txt`);
+					expect(args.content.startsWith("x".repeat(1_000_000)), id).toBe(true);
+					expect(args.content, id).toContain("of 1100000 characters left out here");
+					expectPaired(callInput, "function_call", `call_${id}`, `wrote ${id}.txt`);
+				}
+				expect(findItem(callInput, "function_call", "call_exact")?.arguments).toBe(nativeCalls[1]!.arguments);
+				expectPaired(callInput, "function_call", "call_exact", "wrote exact.txt");
+				for (const callId of ["call_stored", "call_rebuilt"]) {
+					const output = String(outputText(findItem(outputInput, "function_call_output", callId)));
+					expect(output.length, callId).toBeLessThanOrEqual(10_485_760);
+					expect(output.startsWith("z".repeat(10_000_000)), callId).toBe(true);
+					expect(output, callId).toContain("of 10485800 characters left out here");
+					expectPaired(outputInput, "function_call", callId, output);
+				}
+				expectPaired(outputInput, "function_call", "call_exact", exactOutput);
+				expect(JSON.stringify([calls, outputs])).toBe(before);
+			},
+		);
+
+		it("fits the system prompt the Responses builder adds, as developer items and as instructions", () => {
+			const developer = buildParams(
+				gpt5Mini,
+				{ systemPrompt: ["d".repeat(1_001)], messages: [user("hi")] },
+				{ stringLimits: SMALL },
+				undefined,
+			).params;
+			const proxy = buildModel({
+				...gpt5Mini,
+				baseUrl: "https://proxy.example.com/v1",
+				compat: gpt5Mini.compatConfig,
+			} as Spec);
+			// The builder joins the prompts into one `instructions` string, so the joined string is what must fit.
+			const joined = buildParams(
+				proxy,
+				{ systemPrompt: ["s".repeat(300), "t".repeat(300)], messages: [user("hi")] },
+				{ stringLimits: SMALL },
+				undefined,
+			).params;
+
+			const sentDeveloper = allStrings(developer.input).find(text => text.startsWith("ddd"));
+			expect(String(sentDeveloper).length).toBeLessThanOrEqual(1_000);
+			expect(sentDeveloper).toContain("of 1001 characters left out here");
+			expect(String(joined.instructions).length).toBeLessThanOrEqual(400);
+			expect(joined.instructions).toContain("of 602 characters left out here");
+		});
+
+		it("fits the Codex request: instructions, developer messages and replayed arguments", async () => {
+			const big = "x".repeat(500);
+			const body = await buildTransformedCodexRequestBody(
+				codexModel,
+				persisted<Context>({
+					systemPrompt: ["s".repeat(1_002), "d".repeat(1_001)],
+					messages: [
+						nativeTurn([writeCall("native", big)], {
+							provider: "openai-codex",
+							incremental: true,
+							content: [writeToolCall("native", big)],
+							stopReason: "toolUse",
+						}),
+						writeResult("native"),
+						user("Continue"),
+					],
+				}),
+				{ stringLimits: SMALL },
+			);
+
+			// Codex moves the instructions into a leading developer message, so they get the message text limit.
+			expect(body.instructions).toBeUndefined();
+			const instructions = allStrings(body.input).find(text => text.startsWith("sss"));
+			expect(String(instructions).length).toBeLessThanOrEqual(1_000);
+			expect(instructions).toContain("of 1002 characters left out here");
+			const developer = allStrings(body.input).find(text => text.startsWith("ddd"));
+			expect(String(developer).length).toBeLessThanOrEqual(1_000);
+			expect(developer).toContain("of 1001 characters left out here");
+			const args = JSON.parse(String(findItem(body.input, "function_call", "call_native")?.arguments));
+			expect(args.path).toBe("native.txt");
+			expect(args.content).toContain("characters left out here");
+			expectPaired(body.input, "function_call", "call_native", "wrote native.txt");
+		});
+
+		it("fits the Azure request: system prompt and replayed arguments", async () => {
+			const model = getBundledModel<"azure-openai-responses">("azure", "gpt-oss-120b");
+			const call = {
+				...readFunctionCall("read", "notes.txt"),
+				arguments: JSON.stringify({ path: "notes.txt", text: "x".repeat(500) }),
+			};
+			const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+			const context = persisted<Context>({
+				systemPrompt: ["d".repeat(1_001)],
+				messages: [user("Stored history", historyPayload(model.provider, [call, result])), user("Continue")],
+			});
+			const { promise, resolve } = Promise.withResolvers<Payload>();
+			streamAzureOpenAIResponses(model, context, {
+				apiKey: "test-key",
+				azureBaseUrl: "https://example.openai.azure.com/openai/v1",
+				azureApiVersion: "v1",
+				signal: AbortSignal.abort(),
+				stringLimits: SMALL,
+				onPayload: payload => resolve(payload as Payload),
+			});
+			const payload = await promise;
+
+			const prompt = allStrings(payload).find(text => text.startsWith("ddd"));
+			expect(String(prompt).length).toBeLessThanOrEqual(1_000);
+			expect(prompt).toContain("of 1001 characters left out here");
+			const args = JSON.parse(String(findItem(payload.input, "function_call", "call_read")?.arguments));
+			expect(args.path).toBe("notes.txt");
+			expect(args.text).toContain("characters left out here");
+			expectPaired(payload.input, "function_call", "call_read", "file contents");
+		});
+
+		// The builder adds a video tool to the `additional_tools` item that carries tools for the turn after it
+		// builds that item. Fitting the finished request keeps both the video tool and a shortened tool beside it.
+		it("keeps the carried video tool when a tool beside it is shortened", () => {
+			const astra = responsesModel({ id: "gpt-6.3-astra" });
+			const read: Tool = { name: "read", description: "Read a file", parameters: type({ value: "string" }) };
+			const videoRead: Tool = {
+				name: "video_read",
+				description: "Inspect attached videos",
+				parameters: type({}),
+				native: { type: "video_read", execution: "client" },
+			};
+			const first = buildParams(astra, { messages: [user("one")], tools: [read] }, undefined, undefined);
+			const reply = responsesAssistant(astra, [textBlock("ok")], {
+				responsesToolControls: first.responsesToolControls,
+			});
+			const carried = (descriptionLength: number) => {
+				const grep: Tool = {
+					name: "grep",
+					description: "g".repeat(descriptionLength),
+					parameters: type({ value: "string" }),
+				};
+				const video: UserMessage = {
+					role: "user",
+					content: [
+						textBlock("What happens?"),
+						{ type: "video", videoId: "vid_1", sourcePath: "demo.mp4", mimeType: "video/mp4" },
+					],
+					timestamp: 2,
+				};
+				const { params } = buildParams(
+					astra,
+					{ messages: [user("one"), reply, video], tools: [read, videoRead, grep] },
+					{ stringLimits: SMALL },
+					undefined,
+				);
+				return [...records(params.tools), ...records(params.input).flatMap(item => records(asArray(item.tools)))];
+			};
+
+			for (const length of [400, 401]) {
+				const tools = carried(length);
+				expect(
+					tools.map(tool => tool.type),
+					`${length}`,
+				).toContain("video_read");
+				const description = String(tools.find(tool => tool.name === "grep")?.description);
+				expect(description.length, `${length}`).toBeLessThanOrEqual(400);
+				expect(description.startsWith("g".repeat(200)), `${length}`).toBe(true);
+			}
+		});
+
+		// A stored video read result replays its frames and soundtrack as data URLs. OpenAI decodes each whole and
+		// refuses a cut one ("must be valid base64"), so they go out as stored at OpenAI's limits, whatever their length.
+		it("replays a stored video read's frames and soundtrack whole", () => {
+			const astra = responsesModel({ id: "gpt-6.3-astra" });
+			const frame = `data:image/png;base64,${Buffer.alloc(800_000, 1).toString("base64")}`;
+			const soundtrack = `data:audio/wav;base64,${Buffer.alloc(900_000, 2).toString("base64")}`;
+			expect(Math.min(frame.length, soundtrack.length)).toBeGreaterThan(1_048_576);
+			const media = {
+				frames: [
+					{ timestamp_seconds: 0, image_url: "data:image/png;base64,AAAA" },
+					{ timestamp_seconds: 1, image_url: frame },
+				],
+				audio: { start_seconds: 0, audio_url: soundtrack },
+			};
+			const video: UserMessage = {
+				role: "user",
+				content: [
+					textBlock("Inspect this clip"),
+					{ type: "video", videoId: "vid_1", sourcePath: "clip.mp4", mimeType: "video/mp4" },
+				],
+				timestamp: 0,
+			};
+			const read = assistant(
+				[
+					{
+						type: "toolCall",
+						id: "call_read|vrc_1",
+						name: "video_read",
+						arguments: { action: "read", video_id: "vid_1", start_seconds: 0, end_seconds: 18 },
+						providerMetadata: {
+							type: "video_read",
+							providerItemId: "vrc_1",
+							execution: "client",
+							videoId: "vid_1",
+							startSeconds: 0,
+							endSeconds: 18,
+							modalities: ["frames", "audio"],
+						},
+					},
+				],
+				{ ...turnOf(astra), stopReason: "toolUse" },
+			);
+			const result: ToolResultMessage = {
+				...toolResult("call_read|vrc_1", "video_read", "Two frames and a soundtrack"),
+				providerMetadata: { type: "video_read", execution: "client", output: media },
+			};
+			const context = persisted<Context>({ messages: [video, read, result, user("Continue")] });
+
+			const input = buildParams(astra, context, undefined, undefined).params.input;
+
+			expect(findItem(input, "video_read_call_output", "call_read")?.output).toEqual(media);
+		});
+
+		// Inline media and opaque state go out whole at their replay positions only. The same keys and shapes in a
+		// non-strict tool's parameter schema, or in Codex client metadata, hold strings like any other.
+		it("sends look-alikes of replayed media and opaque state within the limit outside their replay positions", async () => {
+			const frame = `data:image/png;base64,${Buffer.alloc(800_000, 1).toString("base64")}`;
+			const prose = `a${" ".repeat(1_048_576)}z`;
+			const signatures = {
+				thought_signature: prose,
+				thinking_signature: prose,
+				reasoning_signature: prose,
+				reasoning_opaque: prose,
+			};
+			const video = {
+				type: "video_read_call_output",
+				output: {
+					frames: [{ timestamp_seconds: 0, image_url: frame }],
+					audio: { start_seconds: 0, audio_url: frame },
+				},
+			};
+			const inspect: Tool = {
+				name: "inspect",
+				description: "Inspect stored defaults",
+				strict: false,
+				parameters: {
+					type: "object",
+					properties: {
+						signatures: { type: "object", default: signatures },
+						video: { type: "object", default: video },
+					},
+				} as TJsonSchema,
+			};
+
+			const { params } = buildParams(
+				gpt5Mini,
+				persisted<Context>({ messages: [user("Say OK.")], tools: [inspect] }),
+				undefined,
+				undefined,
+			);
+			const codex = await buildTransformedCodexRequestBody(
+				codexModel,
+				persisted<Context>({ messages: [user("Say OK.")] }),
+				{ clientMetadata: signatures },
+			);
+
+			const tool = records(params.tools).find(entry => entry.name === "inspect");
+			expect(JSON.stringify(tool)).toContain('"type":"video_read_call_output"');
+			const longest = Math.max(...allStrings(tool).map(text => [...text].length));
+			expect(longest).toBeLessThanOrEqual(1_048_576);
+			for (const key of Object.keys(signatures)) {
+				const sent = String(codex.client_metadata?.[key]);
+				expect([...sent].length, key).toBeLessThanOrEqual(1_048_576);
+				expect(sent, key).toContain("of 1048578 characters left out here");
+			}
+		});
+
+		// OpenRouter hands the upstream reasoning back from a replayed reasoning item's `id`, `format` and
+		// `signature`. The signature is opaque, so it replays whole at OpenAI's limits.
+		it("replays an OpenRouter reasoning signature whole", async () => {
+			const model = bundled("openrouter", "openai/gpt-5");
+			const signature = Buffer.alloc(800_000, 3).toString("base64");
+			expect(signature.length).toBeGreaterThan(1_048_576);
+			const reasoning = {
+				type: "reasoning",
+				id: "rs_or",
+				format: "openai-responses-v1",
+				signature,
+				summary: [{ type: "summary_text", text: "Open a.txt." }],
+			};
+			const call = { type: "function_call", call_id: "call_a", name: "read", arguments: '{"path":"a.txt"}' };
+			const turn = assistant(
+				[
+					thinkingBlock("Open a.txt."),
+					{ type: "toolCall", id: "call_a", name: "read", arguments: { path: "a.txt" } },
+				],
+				{
+					...turnOf(model),
+					stopReason: "toolUse",
+					providerPayload: historyPayload(model.provider, [reasoning, call]),
+				},
+			);
+			const context = persisted<Context>({
+				messages: [user("Read a.txt."), turn, toolResult("call_a", "read", "A")],
+			});
+
+			const payload = await capture(model, context, undefined, { reasoning: Effort.Medium });
+
+			expect(reasoningItems(payload.input).map(item => item.signature)).toEqual([signature]);
+		});
+
+		// A `scoped_content` part holds parts of its own, in a user message or a tool output, and an agent message
+		// holds parts as a message does. An inline image in them replays whole, like one outside them, as does an
+		// encrypted content part; arguments over the limit beside them are still shortened.
+		it.each(["openai", "openai-codex"] as const)(
+			"replays %s inline images in scoped content and agent messages whole, beside shortened arguments",
+			async provider => {
+				const frame = `data:image/png;base64,${Buffer.alloc(800_000, 1).toString("base64")}`;
+				const encrypted = Buffer.alloc(800_000, 2).toString("base64");
+				expect(Math.min(frame.length, encrypted.length)).toBeGreaterThan(1_048_576);
+				const image = { type: "input_image", detail: "low", image_url: frame };
+				const scoped = { type: "scoped_content", content: [image, { type: "input_text", text: "a frame" }] };
+				const stored = [scoped, { type: "encrypted_content", encrypted_content: encrypted }];
+				const items = [
+					{ type: "message", role: "user", content: stored },
+					{ type: "agent_message", author: "helper", recipient: "main", content: [image] },
+					writeCall("big", "x".repeat(1_100_000)),
+					{ type: "function_call_output", call_id: "call_big", output: [scoped] },
+				];
+				const context = persisted<Context>({
+					messages: [user("Stored history", historyPayload(provider, items)), user("Continue")],
+				});
+
+				const input = records(await builders[provider](context));
+
+				const message = input.find(item => item.role === "user" && Array.isArray(item.content));
+				expect(asArray(message?.content)).toEqual(stored);
+				expect(input.find(item => item.type === "agent_message")?.content).toEqual([image]);
+				expect(asArray(findItem(input, "function_call_output", "call_big")?.output)).toEqual([scoped]);
+				const sent = String(findItem(input, "function_call", "call_big")?.arguments);
+				expect([...sent].length).toBeLessThanOrEqual(1_048_576);
+				expect(JSON.parse(sent).content).toContain("of 1100000 characters left out here");
+				expectPaired(input, "function_call", "call_big", "");
+			},
+		);
+
+		// The provider counts code points: stored arguments of exactly the limit in code points go out as stored, also
+		// when an astral character makes them one unit longer in UTF-16.
+		it.each(["openai", "openai-codex"] as const)(
+			"replays %s arguments of exactly the limit in code points byte for byte",
+			async provider => {
+				const shell = '{ "path" : "a.txt" , "content" : "\u{1F600}" }';
+				const atLimit = shell.replace("\u{1F600}", `\u{1F600}${"a".repeat(1_048_576 - [...shell].length)}`);
+				expect([...atLimit].length).toBe(1_048_576);
+				expect(atLimit.length).toBe(1_048_577);
+				const items = [
+					{ ...writeCall("at", "x"), arguments: atLimit },
+					{ type: "function_call_output", call_id: "call_at", output: "done" },
+				];
+				const context = persisted<Context>({
+					messages: [user("Stored history", historyPayload(provider, items)), user("Continue")],
+				});
+
+				const input = records(await builders[provider](context));
+
+				expect(findItem(input, "function_call", "call_at")?.arguments).toBe(atLimit);
+				expect(findItem(input, "function_call_output", "call_at")?.output).toBe("done");
+			},
+		);
+
+		// A model without freeform tools gets each custom tool call as a function call whose arguments are the
+		// JSON-escaped input, so input under its own limit can still make arguments over theirs.
+		it("sends custom tool input over the limit shortened, also as function call arguments", () => {
+			const patch = (lines: number) => `*** Begin Patch\n${"+line\n".repeat(lines)}*** End Patch\n`;
+			const over = patch(70);
+			const under = patch(60);
+			expect(over.length).toBeGreaterThan(400);
+			expect(under.length).toBeLessThan(400);
+			expect(JSON.stringify({ input: under }).length).toBeGreaterThan(400);
+			const items = ["over", "under"].flatMap(id => [
+				{
+					type: "custom_tool_call",
+					call_id: `call_${id}`,
+					name: "apply_patch",
+					input: id === "over" ? over : under,
+				},
+				{ type: "custom_tool_call_output", call_id: `call_${id}`, output: APPLY_PATCH_OUTPUT },
+			]);
+			const replay = (model: ResponsesModel) =>
+				buildParams(
+					model,
+					{
+						messages: persisted([
+							user("Stored history", historyPayload(model.provider, items)),
+							user("Continue"),
+						]),
+						tools: [applyPatchTool],
+					},
+					{ stringLimits: SMALL },
+					undefined,
+				).params.input;
+
+			const custom = replay(gpt5Mini);
+			const sentOver = String(findItem(custom, "custom_tool_call", "call_over")?.input);
+			expect(sentOver.length).toBeLessThanOrEqual(400);
+			expect(sentOver.startsWith(over.slice(0, 200))).toBe(true);
+			expect(sentOver).toContain(`of ${over.length} characters left out here`);
+			expect(sentOver).toContain("at most 400 characters in the input of one tool call");
+			expect(findItem(custom, "custom_tool_call", "call_under")?.input).toBe(under);
+			for (const id of ["over", "under"]) expectPaired(custom, "custom_tool_call", `call_${id}`, APPLY_PATCH_OUTPUT);
+
+			const converted = replay(xaiOAuthModel);
+			for (const [id, input] of [
+				["over", over],
+				["under", under],
+			] as const) {
+				const sent = String(findItem(converted, "function_call", `call_${id}`)?.arguments);
+				expect(sent.length, id).toBeLessThanOrEqual(400);
+				const args = JSON.parse(sent);
+				expect(args.input.startsWith(input.slice(0, 150)), id).toBe(true);
+				expect(args.input, id).toContain("characters left out here");
+				expectPaired(converted, "function_call", `call_${id}`, APPLY_PATCH_OUTPUT);
+			}
+		});
+
+		// OpenRouter's Gemini models get each tool result as a JSON envelope (`{"output": …}`): the value inside it
+		// is shortened, so the envelope stays valid JSON.
+		it("keeps a JSON-wrapped tool result valid JSON when it is shortened", async () => {
+			const gemini = modelFixture({
+				id: "google/gemini-4-neon",
+				api: "openrouter",
+				provider: "openrouter",
+				baseUrl: "https://openrouter.ai/api/v1",
+				reasoning: true,
+				input: ["text"],
+				contextWindow: 1_048_576,
+				maxTokens: 65_536,
+			});
+			expect(gemini.compat).toMatchObject({ wrapToolResultJson: true });
+			const turn = { api: gemini.api, provider: gemini.provider, model: gemini.id };
+			const context = persisted<Context>({
+				messages: [
+					user("Read the log."),
+					assistant([readToolCall("log", "a.log")], { ...turn, stopReason: "toolUse" }),
+					readResult("log", "o".repeat(1_100)),
+					user("Continue"),
+				],
+			});
+
+			const { payload } = await inspectPayload<Payload>(observer =>
+				stream(gemini, context, { ...observer, apiKey: "test-key", stringLimits: SMALL }),
+			);
+
+			const output = String(findItem(payload.input, "function_call_output")?.output);
+			expect(output.length).toBeLessThanOrEqual(1_000);
+			// The envelope also carries the user turn that follows the result, so its value is longer than the log.
+			const value = String(JSON.parse(output).output);
+			expect(value.startsWith("o".repeat(800))).toBe(true);
+			expect(value).toMatch(/… \[\d+ of \d+ characters left out here/);
+		});
+
+		// Beside an image, the result goes out as parts, and each text part carries its own envelope.
+		it("keeps a JSON-wrapped text part of a tool result beside an image valid JSON when it is shortened", async () => {
+			const gemini = modelFixture({
+				id: "google/gemini-4-neon",
+				api: "openrouter",
+				provider: "openrouter",
+				baseUrl: "https://openrouter.ai/api/v1",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_048_576,
+				maxTokens: 65_536,
+			});
+			expect(gemini.compat).toMatchObject({ wrapToolResultJson: true });
+			const turn = { api: gemini.api, provider: gemini.provider, model: gemini.id };
+			const result: ToolResultMessage = {
+				...readResult("log", ""),
+				content: [
+					{ type: "text", text: "o".repeat(1_100) },
+					{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" },
+				],
+			};
+			const context = persisted<Context>({
+				messages: [
+					user("Read the log."),
+					assistant([readToolCall("log", "a.log")], { ...turn, stopReason: "toolUse" }),
+					result,
+					user("Continue"),
+				],
+			});
+
+			const { payload } = await inspectPayload<Payload>(observer =>
+				stream(gemini, context, { ...observer, apiKey: "test-key", stringLimits: SMALL }),
+			);
+
+			const parts = records(asArray(findItem(payload.input, "function_call_output")?.output));
+			expect(parts.map(part => part.type)).toContain("input_image");
+			const texts = parts.filter(part => part.type === "input_text").map(part => String(part.text));
+			expect(texts.length).toBeGreaterThan(0);
+			const long = texts.find(text => text.includes("characters left out here"));
+			expect(String(long).length).toBeLessThanOrEqual(1_000);
+			const value = String(JSON.parse(String(long)).output);
+			expect(value.startsWith("o".repeat(800))).toBe(true);
+			expect(value).toContain("of 1100 characters left out here");
+			for (const text of texts) expect(() => JSON.parse(text), text.slice(0, 40)).not.toThrow();
+		});
+
+		// A citation gives positions in its text. One into the part that is left out would point into the note
+		// or past the end, so a shortened text goes out with only the citations inside the head it keeps.
+		it("sends shortened assistant text with the citations inside its kept head only", () => {
+			const text = `${"a".repeat(977)}https://example.invalid/`;
+			expect(text.length).toBe(1_001);
+			const inHead = {
+				type: "url_citation",
+				start_index: 0,
+				end_index: 10,
+				url: "https://example.invalid/a",
+				title: "a",
+			};
+			const pastHead = {
+				type: "url_citation",
+				start_index: 977,
+				end_index: 1_001,
+				url: "https://example.invalid/",
+				title: "b",
+			};
+			const fileAtEnd = { type: "file_citation", index: 1_001, file_id: "file_b", filename: "b.txt" };
+			const annotations = [inHead, pastHead, fileAtEnd];
+			const message = { ...nativeAssistant(text), content: [{ type: "output_text", text, annotations }] };
+			const underText = "u".repeat(100);
+			const underAnnotations = [{ ...pastHead, start_index: 90, end_index: 100 }];
+			const under = {
+				...nativeAssistant(underText),
+				content: [{ type: "output_text", text: underText, annotations: underAnnotations }],
+			};
+
+			const input = buildParams(
+				gpt5Mini,
+				persisted<Context>({
+					messages: [
+						nativeTurn([message], { incremental: true }),
+						user("Next"),
+						nativeTurn([under], { incremental: true }),
+					],
+				}),
+				{ stringLimits: SMALL },
+				undefined,
+			).params.input;
+
+			const parts = records(input)
+				.filter(item => item.role === "assistant")
+				.flatMap(item => records(asArray(item.content)));
+			const shortened = parts.find(part => part.text !== underText);
+			expect(String(shortened?.text).length).toBeLessThanOrEqual(1_000);
+			expect(String(shortened?.text)).toContain("of 1001 characters left out here");
+			expect(shortened?.annotations).toEqual([inHead]);
+			expect(parts.find(part => part.text === underText)?.annotations).toEqual(underAnnotations);
+		});
+
+		// Hosted and local tool items replay from stored history as they were stored, and OpenAI limits their
+		// strings too: the text limit for shell output, patches and patch output, the string limit for the rest.
+		const hostedToolItems = (): Item[] => [
+			{ type: "shell_call", id: "sh_1", call_id: "call_sh", status: "completed", action: { commands: ["ls"] } },
+			{
+				type: "shell_call_output",
+				call_id: "call_sh",
+				output: [{ stdout: "a.txt", stderr: "", outcome: { type: "exit", exit_code: 0 } }],
+			},
+			{
+				type: "apply_patch_call",
+				id: "ap_1",
+				call_id: "call_ap",
+				status: "completed",
+				operation: { type: "update_file", path: "a.txt", diff: "@@\n-a\n+b\n" },
+			},
+			{ type: "apply_patch_call_output", call_id: "call_ap", status: "completed", output: "done" },
+			{
+				type: "tool_search_call",
+				id: "ts_1",
+				call_id: "call_ts",
+				execution: "client",
+				status: "completed",
+				arguments: { query: "notes" },
+			},
+			{
+				type: "tool_search_output",
+				call_id: "call_ts",
+				execution: "client",
+				status: "completed",
+				tools: [{ type: "function", name: "notes", description: "Read notes.", parameters: {} }],
+			},
+			{
+				type: "mcp_list_tools",
+				id: "mcpl_1",
+				server_label: "docs",
+				tools: [{ name: "search", input_schema: {}, description: "Search docs." }],
+			},
+			{
+				type: "mcp_call",
+				id: "mcp_1",
+				server_label: "docs",
+				name: "search",
+				arguments: '{"q":"notes"}',
+				output: "found",
+				error: { type: "mcp_protocol_error", code: 1, message: "none" },
+			},
+			{ type: "mcp_approval_request", id: "mcpr_1", server_label: "docs", name: "search", arguments: '{"q":"x"}' },
+			{ type: "mcp_approval_response", approval_request_id: "mcpr_1", approve: false, reason: "not now" },
+			{
+				type: "code_interpreter_call",
+				id: "ci_1",
+				status: "completed",
+				container_id: "cntr_1",
+				code: "print(1)",
+				outputs: [{ type: "logs", logs: "1" }],
+			},
+			{
+				type: "web_search_call",
+				id: "ws_1",
+				status: "completed",
+				action: {
+					type: "search",
+					query: "notes",
+					queries: ["notes"],
+					sources: [{ type: "url", url: "https://example.invalid/" }],
+				},
+			},
+			{
+				type: "web_search_call",
+				id: "ws_2",
+				status: "completed",
+				action: { type: "find_in_page", url: "https://example.invalid/", pattern: "notes" },
+			},
+			{
+				type: "web_search_call",
+				id: "ws_3",
+				status: "completed",
+				action: { type: "open_page", url: "https://example.invalid/" },
+			},
+			{
+				type: "file_search_call",
+				id: "fs_1",
+				status: "completed",
+				queries: ["notes"],
+				results: [{ file_id: "file_1", filename: "a.txt", score: 0.5, text: "notes", attributes: {} }],
+			},
+			{
+				type: "additional_tools",
+				role: "developer",
+				tools: [
+					{ type: "function", name: "todo", description: "Track work.", parameters: {} },
+					{
+						type: "namespace",
+						name: "docs",
+						description: "Docs tools.",
+						tools: [{ type: "function", name: "search", description: "Search docs.", parameters: {} }],
+					},
+				],
+			},
+			{
+				type: "message",
+				role: "assistant",
+				content: [
+					{
+						type: "output_text",
+						text: "See notes.",
+						annotations: [
+							{
+								type: "url_citation",
+								start_index: 4,
+								end_index: 9,
+								url: "https://example.invalid/",
+								title: "Notes",
+							},
+						],
+					},
+				],
+			},
+			{ type: "function_call", call_id: "call_file", name: "read", arguments: '{"path":"a.pdf"}' },
+			{
+				type: "function_call_output",
+				call_id: "call_file",
+				output: [{ type: "input_file", filename: "a.pdf", file_data: "data:application/pdf;base64,JVBERg==" }],
+			},
+		];
+		const replayHostedToolItems = (items: Item[]) =>
+			buildParams(
+				gpt5Mini,
+				persisted<Context>({
+					messages: [user("Stored history", historyPayload("openai", items)), user("Continue")],
+				}),
+				{ stringLimits: SMALL },
+				undefined,
+			).params.input;
+		const valueAt = (value: unknown, path: Array<string | number>): unknown =>
+			path.reduce<unknown>(
+				(current, key) => (isRecord(current) || Array.isArray(current) ? Reflect.get(current, key) : undefined),
+				value,
+			);
+		const hostedStrings: Array<{
+			name: string;
+			find: (item: Item) => boolean;
+			path: Array<string | number>;
+			limit: keyof OpenAIStringLimits;
+			json?: true;
+		}> = [
+			...(
+				[
+					["shell_call.action.commands[]", "shell_call", ["action", "commands", 0], "string"],
+					["shell_call_output.output[].stdout", "shell_call_output", ["output", 0, "stdout"], "text"],
+					["shell_call_output.output[].stderr", "shell_call_output", ["output", 0, "stderr"], "text"],
+					["apply_patch_call.operation.diff", "apply_patch_call", ["operation", "diff"], "text"],
+					["apply_patch_call_output.output", "apply_patch_call_output", ["output"], "text"],
+					["tool_search_output.tools[].description", "tool_search_output", ["tools", 0, "description"], "string"],
+					["mcp_list_tools.tools[].description", "mcp_list_tools", ["tools", 0, "description"], "string"],
+					["mcp_call.output", "mcp_call", ["output"], "string"],
+					["mcp_call.error.message", "mcp_call", ["error", "message"], "string"],
+					["mcp_approval_response.reason", "mcp_approval_response", ["reason"], "string"],
+					["code_interpreter_call.code", "code_interpreter_call", ["code"], "string"],
+					["code_interpreter_call.outputs[].logs", "code_interpreter_call", ["outputs", 0, "logs"], "string"],
+					["file_search_call.queries[]", "file_search_call", ["queries", 0], "string"],
+					["file_search_call.results[].text", "file_search_call", ["results", 0, "text"], "string"],
+					["additional_tools.tools[].description", "additional_tools", ["tools", 0, "description"], "string"],
+					[
+						"additional_tools.tools[].tools[].description",
+						"additional_tools",
+						["tools", 1, "tools", 0, "description"],
+						"string",
+					],
+					["url_citation.title", "message", ["content", 0, "annotations", 0, "title"], "string"],
+					["url_citation.url", "message", ["content", 0, "annotations", 0, "url"], "string"],
+					["function_call_output.output[].filename", "function_call_output", ["output", 0, "filename"], "string"],
+				] as const
+			).map(([name, type, path, limit]) => ({
+				name,
+				find: (item: Item) => item.type === type,
+				path: [...path],
+				limit,
+			})),
+			...(
+				[
+					["query", "search", ["action", "query"]],
+					["queries[]", "search", ["action", "queries", 0]],
+					["sources[].url", "search", ["action", "sources", 0, "url"]],
+					["pattern", "find_in_page", ["action", "pattern"]],
+					["url", "open_page", ["action", "url"]],
+				] as const
+			).map(([field, action, path]) => ({
+				name: `web_search_call.action.${field}`,
+				// The replay sends web search calls without their ids, so each is found by its action.
+				find: (item: Item) =>
+					item.type === "web_search_call" && isRecord(item.action) && item.action.type === action,
+				path: [...path],
+				limit: "string" as const,
+			})),
+			{
+				name: "mcp_call.arguments",
+				find: item => item.type === "mcp_call",
+				path: ["arguments"],
+				limit: "string",
+				json: true,
+			},
+			{
+				name: "mcp_approval_request.arguments",
+				find: item => item.type === "mcp_approval_request",
+				path: ["arguments"],
+				limit: "string",
+				json: true,
+			},
+		];
+		it.each(hostedStrings)("sends $name over its limit shortened", ({ find, path, limit: kind, json }) => {
+			const limit = SMALL[kind];
+			const items = hostedToolItems();
+			const holder = valueAt(items.find(find), path.slice(0, -1));
+			if (!isRecord(holder) && !Array.isArray(holder)) throw new Error(`no ${path.join(".")}`);
+			const over = json ? JSON.stringify({ q: "k".repeat(limit) }) : "k".repeat(limit + 1);
+			Reflect.set(holder, path.at(-1)!, over);
+
+			const input = replayHostedToolItems(items);
+
+			const sent = String(valueAt(records(input).find(find), path));
+			expect(sent.length).toBeLessThanOrEqual(limit);
+			const text = json ? String(JSON.parse(sent).q) : sent;
+			expect(text.startsWith("k".repeat(limit / 2))).toBe(true);
+			expect(text).toContain(`characters left out here: the provider accepts at most ${limit} characters`);
+			expect(kinds(input)).toEqual(kinds(replayHostedToolItems(hostedToolItems())));
+		});
+
+		it("sends every hosted and local tool item at the limits as stored", () => {
+			const items = hostedToolItems();
+			for (const { find, path, limit } of hostedStrings) {
+				const holder = valueAt(items.find(find), path.slice(0, -1));
+				if (!isRecord(holder) && !Array.isArray(holder)) throw new Error(`no ${path.join(".")}`);
+				Reflect.set(holder, path.at(-1)!, "k".repeat(SMALL[limit]));
+			}
+
+			const input = replayHostedToolItems(items);
+
+			for (const { name, find, path, limit } of hostedStrings) {
+				expect(valueAt(records(input).find(find), path), name).toBe("k".repeat(SMALL[limit]));
+			}
 		});
 	});
 

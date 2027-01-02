@@ -246,6 +246,54 @@ describe("codex live steering", () => {
 		expect(sockets).toHaveLength(1);
 	});
 
+	// OpenAI refuses a steer holding a string over its limits, as it refuses such a request. Steering goes out, and
+	// is recorded once accepted, as the request builder sends the same message, so the next request still reads
+	// the server's continuation.
+	it("sends steering over the string limits shortened, as the request builder sends the same message", async () => {
+		const stringLimits = { string: 256, text: 256 };
+		const steerText = "s".repeat(257);
+		installScript([created("resp_1"), ...messageFrames("msg_1", "Plan")], socket =>
+			emit(
+				socket,
+				ACCEPTED,
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_1",
+						status: "incomplete",
+						incomplete_details: { reason: "steered" },
+						usage: DEFAULT_USAGE,
+					},
+				},
+				...answer("resp_2", "Noted"),
+			),
+		);
+		const state: State = new Map();
+		const steering = oneShotSteering(steerText);
+		const hello = user("p".repeat(257));
+
+		const first = await turn(state, [hello], { liveSteering: steering.source, stringLimits });
+
+		expect(steering.settled()).toBe("accepted");
+		expect(first.stopReason).toBe("stop");
+		type SentMessage = { role?: string; content: Array<{ text: string }> };
+		const inputOf = (frame: Frame | undefined) => (Array.isArray(frame?.input) ? (frame.input as SentMessage[]) : []);
+		const createdText = inputOf(creates()[0]).find(item => item.role === "user")?.content[0]?.text;
+		const steeredText = inputOf(steers()[0])[0]?.content[0]?.text;
+		for (const [text, letter] of [
+			[createdText, "p"],
+			[steeredText, "s"],
+		] as const) {
+			expect(String(text).length, letter).toBeLessThanOrEqual(256);
+			expect(String(text).startsWith(letter.repeat(100)), letter).toBe(true);
+			expect(text, letter).toContain("of 257 characters left out here");
+		}
+
+		const second = await turn(state, [hello, first, user(steerText)], { stringLimits });
+		expect(second.responseId).toBe("resp_2");
+		expect(creates()).toHaveLength(1);
+	});
+
 	it("returns pending tool output to the request that wins the socket; an overlapping one falls back to SSE", async () => {
 		const winnerSent = Promise.withResolvers<void>();
 		let finishWinner = () => {};

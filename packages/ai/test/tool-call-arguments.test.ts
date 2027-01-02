@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "@oh-my-pi/pi-ai/utils";
 import {
 	compactJsonWhitespaceOutsideStrings,
-	compactOversizedFunctionCallArguments,
 	REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH,
 	replayableToolCallArguments,
 } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
@@ -92,48 +91,27 @@ describe("replayableToolCallArguments", () => {
 	});
 });
 
-describe("compactOversizedFunctionCallArguments", () => {
-	const call = (args: string) => ({ type: "function_call", arguments: args });
-
-	it("treats quotes after odd and even backslash runs differently", () => {
-		const raw = `{${" ".repeat(CAP)}${String.raw`"odd" : "a\\\"  b", "even" : "c\\", "next" : 1`}}`;
-		const [result] = compactOversizedFunctionCallArguments([call(raw)]);
-
-		expect(result?.arguments).toBe(String.raw`{"odd":"a\\\"  b","even":"c\\","next":1}`);
-	});
-
-	it("keeps non-ASCII string text and leaves non-ASCII whitespace outside strings untouched", () => {
-		const padding = " ".repeat(CAP);
-		const valid = call(`{${padding}"é": "雪\u00a0☃"}`);
-		const invalid = call(`{${padding}\u00a0"é": "雪\u00a0☃"}`);
-		const invalidItems = [invalid];
-		expect(compactOversizedFunctionCallArguments(invalidItems)).toBe(invalidItems);
-
-		const [compacted, unchanged] = compactOversizedFunctionCallArguments([valid, invalid]);
-		expect(compacted?.arguments).toBe('{"é":"雪\u00a0☃"}');
-		expect(unchanged).toBe(invalid);
-	});
-
-	it("leaves arguments at the exact limit byte for byte and compacts one character over", () => {
-		const atLimit = `{${" ".repeat(1_048_574)}}`;
-		const overLimit = `{${" ".repeat(1_048_575)}}`;
-		expect(atLimit.length).toBe(1_048_576);
-		expect(overLimit.length).toBe(1_048_577);
-		const atLimitItems = [call(atLimit)];
-		expect(compactOversizedFunctionCallArguments(atLimitItems)).toBe(atLimitItems);
-		expect(atLimitItems[0]?.arguments).toBe(atLimit);
-
-		const oversized = Object.freeze(call(overLimit));
-		const input = [atLimitItems[0]!, oversized];
-		const compacted = compactOversizedFunctionCallArguments(input);
-		expect(compacted).not.toBe(input);
-		expect(compacted[0]).toBe(atLimitItems[0]);
-		expect(compacted[1]?.arguments).toBe("{}");
-		expect(input[1]).toBe(oversized);
-	});
-});
-
 describe("persisted-history replay", () => {
+	// The provider counts code points: text of exactly the cap in code points is at the cap, also when an astral
+	// character makes it one unit longer in UTF-16.
+	it("replays arguments of exactly the cap in code points as stored, and compacts one code point more", () => {
+		const shell = '{ "path" : "a.txt" , "content" : "\u{1F600}" }';
+		const atCap = shell.replace("\u{1F600}", `\u{1F600}${"a".repeat(CAP - [...shell].length)}`);
+		const over = atCap.replace("\u{1F600}", "\u{1F600}a");
+		expect([...atCap].length).toBe(CAP);
+		expect(atCap.length).toBe(CAP + 1);
+
+		expect(replayableToolCallArguments(atCap, JSON.parse(atCap))).toBe(atCap);
+		const replay = (raw: string) =>
+			sanitizeOpenAIResponsesHistoryItemsForReplay([
+				{ type: "function_call", call_id: "call_1", name: "write", arguments: raw },
+				{ type: "function_call_output", call_id: "call_1", output: "done" },
+			]).find(item => item.type === "function_call")?.arguments as string | undefined;
+		expect(replay(atCap)).toBe(atCap);
+		expect(replay(over)).toBe(over.replaceAll(" ", ""));
+		expect(replayableToolCallArguments(over, JSON.parse(over))).toBe(over.replaceAll(" ", ""));
+	});
+
 	it("compacts a stored oversized-whitespace call under the cap and keeps its paired result intact", () => {
 		const raw = `{\n\t"path" : "/tmp/file" ,\n"limit" : 1.50${" ".repeat(CAP)}}`;
 		const items: Array<Record<string, unknown>> = [
