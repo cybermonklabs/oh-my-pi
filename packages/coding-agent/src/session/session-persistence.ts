@@ -23,6 +23,7 @@ import {
 } from "./blob-store";
 import type { FileEntry } from "./session-entries";
 import { SHAKE_DELTA_TYPE } from "./compaction/types";
+import { withoutBashWidgets } from "../tools/details/wait";
 
 export const MAX_PERSIST_CHARS = 500_000;
 export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
@@ -878,25 +879,6 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 	return { ...entry, message: { ...entry.message, details: persistedDetails } };
 }
 
-/** Bash widgets can include text from tapped pipes and redirected files, not just tool output. */
-function stripWaitBashWidgets(entry: FileEntry): FileEntry {
-	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "wait") {
-		return entry;
-	}
-	const details = entry.message.details;
-	if (!isRecord(details) || !Array.isArray(details.jobs)) return entry;
-	const jobs: readonly unknown[] = details.jobs;
-	let persistedJobs: unknown[] | undefined;
-	for (let i = 0; i < jobs.length; i++) {
-		const job = jobs[i];
-		if (!isRecord(job) || job.type !== "bash" || !Object.hasOwn(job, "widget")) continue;
-		const { widget: _widget, ...persistedJob } = job;
-		(persistedJobs ??= jobs.slice())[i] = persistedJob;
-	}
-	if (!persistedJobs) return entry;
-	return { ...entry, message: { ...entry.message, details: { ...details, jobs: persistedJobs } } };
-}
-
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	return preparedEntry(entry, blobStore, undefined);
 }
@@ -929,7 +911,7 @@ function persistedJson(value: unknown, shape: PersistedShape): string {
 function preparedEntry(entry: FileEntry, blobStore: BlobStore, shape: PersistedShape | undefined): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
-		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
+		withoutBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
 		blobStore,
 	);
 	try {

@@ -67,44 +67,30 @@ describe("bash job widgets", () => {
 		throw new Error("Timed out waiting for the child job output");
 	}
 
-	it("draws a live widget from a pipe while `tail` still holds the command's output back", async () => {
+	it("draws a pipe's newest line at this terminal while `tail` holds the output back, and asks no author", async () => {
 		const requests: JobWidgetAuthorRequest[] = [];
 		manager.widgets = new JobWidgets({
 			authorAfterMs: 0,
 			minIngestMs: 0,
 			author: async request => {
 				requests.push(request);
-				return {
-					title: "load test",
-					rules: [{ from: "pipe:*", match: String.raw`^req \d+ rps=(?P<rps>\d+)` }],
-					blocks: [{ kind: "spark", field: "rps", label: "req/s", unit: "req/s", better: "higher", target: 60 }],
-					headline: { field: "rps", agg: "last", unit: "req/s", better: "higher" },
-				};
+				return undefined;
 			},
 		});
 		const command = "{ printf 'req 1 rps=40\\nreq 2 rps=48\\nreq 3 rps=56\\n'; sleep 30; } | tail -n 1";
 		const job = await start(command);
 		const view = await until(
 			() => snapshotJobs(session, [job])[0]?.widget,
-			widget => widget?.headline?.text === "56 req/s",
+			widget => widget?.stage === "req 3 rps=56",
 		);
 		expect(job.status).toBe("running");
-		expect(view).toMatchObject({
-			title: "load test",
-			state: "live",
-			headline: { text: "56 req/s", trend: { text: "▲ 40%", tone: "success" } },
-			blocks: [{ kind: "spark", values: [40, 48, 56], marks: [{ value: 60 }], last: "56 req/s" }],
-		});
-		// Every pipe line is data the spark already shows, so there is no stage line to repeat it.
-		expect(view?.stage).toBeUndefined();
-		// The author saw the command, its timeout, the call's intent, and the pipe's lines; `out` is still empty.
-		expect(requests[0]?.brief).toMatchObject({
-			kind: "bash",
-			command,
-			intent: "measure req/s under load, goal 60 req/s",
-		});
-		expect(requests[0]?.sources.map(source => source.id)).toEqual(["pipe:1"]);
-		expect(requests[0]?.sources[0]?.label).toMatch(/printf.* → tail -n 1$/);
+		expect(view?.state).toBe("fallback");
+		// More refreshes, each of which could have asked: the pipe's lines are no sample, and `out` is empty.
+		for (let refresh = 0; refresh < 3; refresh++) {
+			await Bun.sleep(20);
+			snapshotJobs(session, [job]);
+		}
+		expect(requests).toEqual([]);
 	}, 20_000);
 
 	it("keeps pipe-only text in the live widget but out of the saved wait result", async () => {

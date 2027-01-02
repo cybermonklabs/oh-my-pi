@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { type OutputMeta } from "../output-meta-format";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
@@ -21,6 +22,52 @@ export function isOpenWaitDetails(details: unknown): boolean {
 	if (isWaitingPollDetails(details)) return true;
 	const d = details as CoordinationDetails | undefined;
 	return d?.interrupted === true || d?.expired === true;
+}
+
+/** `job` without its widget when it is a bash job's: the widget reads the job's pipes and redirected files. */
+function withoutBashWidget(job: unknown): unknown {
+	if (!isRecord(job) || job.type !== "bash" || !Object.hasOwn(job, "widget")) return job;
+	const { widget: _widget, ...rest } = job;
+	return rest;
+}
+
+/** The job rows of tool result details (`jobs`, `job`, and the same under `proc`) without bash widgets. */
+function detailsWithoutBashWidgets(details: Record<string, unknown>): Record<string, unknown> {
+	let out = details;
+	if (Array.isArray(details.jobs)) {
+		const jobs: readonly unknown[] = details.jobs;
+		let kept: unknown[] | undefined;
+		for (let i = 0; i < jobs.length; i++) {
+			const job = withoutBashWidget(jobs[i]);
+			if (job !== jobs[i]) (kept ??= jobs.slice())[i] = job;
+		}
+		if (kept) out = { ...out, jobs: kept };
+	}
+	const job = withoutBashWidget(details.job);
+	if (job !== details.job) out = { ...out, job };
+	if (isRecord(details.proc)) {
+		const proc = detailsWithoutBashWidgets(details.proc);
+		if (proc !== details.proc) out = { ...out, proc };
+	}
+	return out;
+}
+
+/**
+ * A tool result, a message that carries one, or a session entry that holds such a message, as it
+ * may leave the process for a store, a model or another viewer: without the widget of any bash job
+ * its details list (a `wait` result, a `proc://` read or kill). A bash widget draws lines of the
+ * job's pipes and redirected files, which only the person at this terminal sees. `value` itself
+ * when it holds no such widget.
+ */
+export function withoutBashWidgets<T>(value: T): T {
+	if (!isRecord(value)) return value;
+	if (value.type === "message" && isRecord(value.message)) {
+		const message = withoutBashWidgets(value.message);
+		return message === value.message ? value : ({ ...value, message } as T);
+	}
+	if (!isRecord(value.details)) return value;
+	const details = detailsWithoutBashWidgets(value.details);
+	return details === value.details ? value : ({ ...value, details } as T);
 }
 
 /** Coordination details retained by wait and background job operations. */

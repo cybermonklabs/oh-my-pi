@@ -9,7 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async/job-manager";
 import type { JobWidgetAuthor, JobWidgetAuthorRequest } from "./author";
 import { type JobCaptionWriter, needsJobCaption, normalizeJobCaption } from "./caption";
-import { JobWidgetRuntime, sampleLines } from "./runtime";
+import { isStreamSource, JobWidgetRuntime, sampleLines } from "./runtime";
 import { jobDisplayLabel } from "../async/job-label";
 import { type JobWidgetSpec, jobWidgetSkip, validateJobWidgetSpec } from "./spec";
 import type { JobWidgetBrief, JobWidgetRegistry } from "./types";
@@ -51,6 +51,11 @@ const DEFAULTS = {
 
 /** Lines a source needs before its output is worth a spec. */
 const MIN_AUTHOR_LINES = 3;
+
+/** What the author sees of a job's output: its own output only, never a pipe or a redirected file. */
+function authorSamples(runtime: JobWidgetRuntime) {
+	return runtime.samples().filter(sample => !isStreamSource(sample.id));
+}
 
 interface WidgetEntry {
 	job: AsyncJob;
@@ -256,7 +261,7 @@ export class JobWidgets implements JobWidgetRegistry {
 			const reason = this.#reauthorReason(entry, brief, now);
 			if (!reason) return;
 			previous = { spec: runtime.spec, reason };
-		} else if (brief.kind === "bash" && !runtime.samples().some(sample => sample.lines >= MIN_AUTHOR_LINES)) {
+		} else if (brief.kind === "bash" && !authorSamples(runtime).some(sample => sample.lines >= MIN_AUTHOR_LINES)) {
 			return;
 		}
 		void this.#writeSpec(entry, brief, previous);
@@ -307,7 +312,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		entry.attempts += 1;
 		this.#inFlight += 1;
 		if (this.#recompute(entry, brief)) this.#notify();
-		const samples = entry.runtime.samples();
+		const samples = authorSamples(entry.runtime);
 		const request: JobWidgetAuthorRequest = {
 			jobId: entry.job.id,
 			brief,

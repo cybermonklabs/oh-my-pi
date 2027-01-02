@@ -8,6 +8,7 @@ import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } fro
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
+import { withoutBashWidgets } from "../../tools/details/wait";
 import type { ExportThemeNames } from "./args";
 import { type PayloadPreparation, writeBase64Json } from "./payload";
 import templateHtml from "./template.html.txt" with { type: "text" };
@@ -196,15 +197,20 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 /**
  * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
  * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
- * itself stays, data cleared, so the tree keeps its parent links.
+ * itself stays, data cleared, so the tree keeps its parent links. Nor bash job widgets
+ * ({@link withoutBashWidgets}).
  */
 function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
 	let exported: SessionEntry[] | undefined;
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index]!;
-		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+		const viewed =
+			entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE
+				? { ...entry, data: undefined }
+				: withoutBashWidgets(entry);
+		if (viewed === entry) continue;
 		exported ??= entries.slice();
-		exported[index] = { ...entry, data: undefined };
+		exported[index] = viewed;
 	}
 	return exported ?? entries;
 }

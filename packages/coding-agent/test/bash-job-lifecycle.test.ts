@@ -633,19 +633,18 @@ it.skipIf(forkless)(
 );
 
 it.skipIf(forkless)(
-	"says more output may still come when the result shows a file while the job's own output is open",
+	"names the file a settled job wrote, and says more output may still come while the job's own output is open",
 	async () => {
 		const tool = new BashTool({
 			...session(),
 			allocateOutputArtifact: async () => ({ id: "12", path: dir.join("artifacts", "12.log") }),
 		});
-		// No line of its own yet, so the result shows the file the job wrote.
+		// No line of its own yet: the result names the file the job wrote and shows none of it.
 		const job = await settleShellChild(tool, `echo file > out.txt; ${forkedWriter(1, "late")}`);
 		const live = `proc://${job.id}/streams/0`;
-		expect(job.resultTail).toMatchObject({ uri: "local://12.log", lines: ["file"], live });
-		expect(unseenTerminalOutput(job, "")).toContain(
-			`file\nOutput so far: local://12.log\nMore output may still come; read the job again: ${live}`,
-		);
+		expect(job.resultTail).toMatchObject({ uri: live, lines: [], live });
+		expect(job.resultText).toContain(`Files written: proc://${job.id}/streams/1 (1 line, 5B)`);
+		expect(unseenTerminalOutput(job, "")).toBe(`More output may still come; read the job again: ${live}`);
 		expect(await readUntil(job, "late")).toEqual(["late"]);
 	},
 	30_000,

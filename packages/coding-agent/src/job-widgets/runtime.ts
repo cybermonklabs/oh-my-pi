@@ -128,6 +128,8 @@ export interface WidgetSeries {
 	ring: { t: number; v: number }[];
 	/** Latest captured text (untrimmed length; cut when drawn). */
 	text?: string;
+	/** A pipe or redirected file fed it: the author is never sent its text. */
+	fromStream?: boolean;
 	/** Latest matching line (cut when drawn). */
 	line?: string;
 	updatedAt: number;
@@ -160,6 +162,14 @@ function detached(text: string): string {
 
 /** A pipe's or redirected file's source id (`pipe:3` or `file:…`, or a child job's `bg_2:pipe:3`). */
 const STREAM_SOURCE = /(?:^|:)(?:pipe|file):/;
+
+/**
+ * Whether `id` names a pipe or a redirected file: data one command hands to the next, which the
+ * terminal may draw but no text sent out of the process holds (the widget author's samples included).
+ */
+export function isStreamSource(id: string): boolean {
+	return STREAM_SOURCE.test(id);
+}
 
 /**
  * Whether `candidate`'s last line wins over `best`'s as the fallback stage: a pipe or redirected file over
@@ -457,15 +467,19 @@ export class JobWidgetRuntime {
 			if (block.kind !== "grid") return;
 			const keys = this.#fields.get(block.field)?.keys;
 			if (!keys) return;
-			const unnamed: string[] = [];
+			let unnamed = 0;
+			/** Cells the author may be shown: none a pipe or redirected file fed. */
+			const quotable: string[] = [];
 			for (const series of keys.values()) {
 				const text = cellText(series);
-				if (gridTone(block.tones, text) === undefined) unnamed.push(text);
+				if (gridTone(block.tones, text) !== undefined) continue;
+				unnamed += 1;
+				if (!series.fromStream) quotable.push(text);
 			}
-			if (unnamed.length * 2 <= keys.size) return;
-			const examples = unnamed.slice(0, 3).map(text => `"${truncate(text, 24)}"`);
+			if (unnamed * 2 <= keys.size) return;
+			const examples = quotable.slice(0, 3).map(text => `"${truncate(text, 24)}"`);
 			problems.push(
-				`blocks[${index}] (grid): ${unnamed.length} of ${keys.size} cells carry no status its tones name (${examples.join(", ")}); capture the status word of status lines and name each status in \`tones\``,
+				`blocks[${index}] (grid): ${unnamed} of ${keys.size} cells carry no status its tones name${examples.length ? ` (${examples.join(", ")})` : ""}; capture the status word of status lines and name each status in \`tones\``,
 			);
 		});
 		return problems;
@@ -615,6 +629,7 @@ export class JobWidgetRuntime {
 		const entry = this.#sourceMatcher(sourceId);
 		if (!entry) return;
 		const tools = sourceId === TOOLS_SOURCE_ID;
+		const fromStream = isStreamSource(sourceId);
 		const hits = entry.matcher.matchLines(lines.join("\n"));
 		const { spans } = hits;
 		/** Lines some rule fed, ascending (hits come ordered by line). */
@@ -655,10 +670,10 @@ export class JobWidgetRuntime {
 					const captured = line.slice(spans[at], spans[at + 1]);
 					const value = capture.text ? Number.NaN : parseWidgetValue(captured) * rule.scale;
 					// A capture holding no number is kept as text, so a status word still reaches grids.
-					if (Number.isFinite(value)) this.#push(capture.field, key, value, undefined, keptLine, t);
-					else this.#push(capture.field, key, undefined, detached(captured.trim()), keptLine, t);
+					if (Number.isFinite(value)) this.#push(capture.field, key, value, undefined, keptLine, t, fromStream);
+					else this.#push(capture.field, key, undefined, detached(captured.trim()), keptLine, t, fromStream);
 				}
-				if (rule.count !== undefined) this.#push(rule.count, key, undefined, undefined, keptLine, t);
+				if (rule.count !== undefined) this.#push(rule.count, key, undefined, undefined, keptLine, t, fromStream);
 			}
 		}
 		if (tools) for (; scanned < lines.length; scanned++) this.#scanToolCall(lines[scanned]);
@@ -696,6 +711,7 @@ export class JobWidgetRuntime {
 		text: string | undefined,
 		line: string,
 		t: number,
+		fromStream: boolean,
 	): void {
 		let field = this.#fields.get(name);
 		if (!field) {
@@ -710,6 +726,7 @@ export class JobWidgetRuntime {
 			field.keys.set(detached(key), series);
 		}
 		pushMatch(series, value, text, line, t);
+		if (fromStream) series.fromStream = true;
 		if (series !== field.all) pushMatch(field.all, value, text, line, t);
 	}
 

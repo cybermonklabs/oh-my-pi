@@ -256,6 +256,84 @@ describe("job widget registry", () => {
 		});
 	});
 
+	describe("the author never sees a pipe's lines", () => {
+		// A made-up value a job hands from one command to the next through a pipe.
+		const VALUE = "DUMMY-not-a-secret-0001";
+		const GRID_SPEC = {
+			title: "PR checks",
+			rules: [{ from: "*", match: String.raw`^(?P<name>\S+)\s+(?P<status>\S+)`, key: "name", text: "status" }],
+			blocks: [{ kind: "grid", field: "status", label: "checks", tones: { pass: "success", pending: "pending" } }],
+		};
+		const checks = (count: number) =>
+			Array.from({ length: count }, (_, index) => `job${index % 4} ${index % 2 ? "pass" : "pending"}\n`).join("");
+		const handed = (count: number) => Array.from({ length: count }, (_, index) => `k${index} ${VALUE}\n`).join("");
+
+		function startPipedJob(manager: AsyncJobManager) {
+			const out = new TextTap("out", "stdout+stderr");
+			const pipe = new TextTap("pipe:1", "printf → tool");
+			const id = manager.register("bash", "checks", () => new Promise<string>(() => {}), {
+				widgetInputs: { sources: () => [out, pipe], brief: () => ({ kind: "bash", command: "checks" }) },
+			});
+			return { job: manager.getJob(id) as AsyncJob, out, pipe };
+		}
+
+		it("asks nothing for a job that writes only to a pipe", async () => {
+			const { manager, widgets, calls, advance } = setup();
+			const { job, pipe } = startPipedJob(manager);
+			pipe.append(handed(8));
+			advance(15_000);
+			widgets.view(job);
+			await settle();
+			expect(calls).toHaveLength(0);
+		});
+
+		it("sends the job's own output and no pipe", async () => {
+			const { manager, widgets, calls, advance } = setup();
+			const { job, out, pipe } = startPipedJob(manager);
+			out.append(checks(8));
+			pipe.append(handed(8));
+			advance(15_000);
+			widgets.view(job);
+			expect(calls[0]?.request.sources.map(source => source.id)).toEqual(["out"]);
+			expect(JSON.stringify(calls[0]?.request)).not.toContain(VALUE);
+		});
+
+		it("quotes no cell a pipe fed when it sends a spec back on the second try", async () => {
+			const { manager, widgets, calls, advance } = setup();
+			const { job, out, pipe } = startPipedJob(manager);
+			out.append(checks(8));
+			pipe.append(handed(5));
+			advance(15_000);
+			widgets.view(job);
+			calls[0]?.answer.resolve(GRID_SPEC);
+			await settle();
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.request.rejected?.errors).toEqual([
+				"blocks[0] (grid): 5 of 9 cells carry no status its tones name; capture the status word of status lines and name each status in `tones`",
+			]);
+			expect(JSON.stringify(calls.map(call => call.request))).not.toContain(VALUE.slice(0, 5));
+		});
+
+		it("quotes no cell a pipe fed when it drops a live spec and asks again", async () => {
+			const { manager, widgets, calls, advance } = setup();
+			const { job, out, pipe } = startPipedJob(manager);
+			out.append(checks(8));
+			advance(15_000);
+			widgets.view(job);
+			calls[0]?.answer.resolve(GRID_SPEC);
+			await settle();
+			expect(widgets.view(job)?.state).toBe("live");
+
+			pipe.append(handed(5));
+			widgets.view(job);
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.request.rejected?.errors).toEqual([
+				"blocks[0] (grid): 5 of 9 cells carry no status its tones name; capture the status word of status lines and name each status in `tones`",
+			]);
+			expect(JSON.stringify(calls.map(call => call.request))).not.toContain(VALUE.slice(0, 5));
+		});
+	});
+
 	it("freezes a settled job's view after a final read and pushes changes to subscribers", async () => {
 		const manager = new AsyncJobManager({});
 		managers.push(manager);
