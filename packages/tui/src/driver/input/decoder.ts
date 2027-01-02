@@ -84,6 +84,18 @@ export class InputDecoder {
 		this.#relay.isStalled = probe;
 	}
 
+	/**
+	 * The terminal confirmed that it sends Alt chords as CSI sequences: ESC plus a printable character
+	 * on the main stream is the Escape key and then that character. Key records keep their own Alt.
+	 */
+	get altKeysEncoded(): boolean {
+		return this.#main.altKeysEncoded;
+	}
+
+	set altKeysEncoded(confirmed: boolean) {
+		this.#main.altKeysEncoded = confirmed;
+	}
+
 	/** The partial sequence held for the next read (main stream). */
 	get pending(): string {
 		return this.#main.pending;

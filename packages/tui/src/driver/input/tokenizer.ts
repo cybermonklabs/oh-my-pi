@@ -168,6 +168,11 @@ function endsWithTypedEnter(text: string): boolean {
 	return text.charCodeAt(last) === 0x0d && text.lastIndexOf("\r", last - 1) === -1;
 }
 
+/** A UTF-16 unit that starts a printable character: not a C0 or C1 control byte, not DEL. */
+function isPrintableUnit(code: number): boolean {
+	return code >= 0x20 && code !== 0x7f && (code < 0x80 || code >= 0xa0);
+}
+
 interface StringTracking {
 	lastRead: number;
 	/** Single characters that arrived after a stall: typed keys, replayed if the string is abandoned. */
@@ -189,6 +194,12 @@ export class InputTokenizer {
 	win32 = false;
 	/** Whether the event loop was stalled (a multi-line burst is then batched typing, not a paste). */
 	isStalled: (() => boolean) | undefined;
+	/**
+	 * The terminal confirmed that it sends Alt chords as CSI sequences (modifyOtherKeys level 2):
+	 * ESC and then a printable character can only be the Escape key and then that character (a
+	 * stalled loop reads both in one read), so they are delivered as two keys.
+	 */
+	altKeysEncoded = false;
 
 	readonly #sink: TokenSink;
 	readonly #clock: Clock;
@@ -379,6 +390,8 @@ export class InputTokenizer {
 			}
 			default: {
 				const code = buf.charCodeAt(i + 1);
+				// Alt chords arrive as CSI sequences: this ESC is the Escape key, the character is typed after it.
+				if (this.altKeysEncoded && isPrintableUnit(code)) return LONE;
 				if (code >= 0xd800 && code <= 0xdbff) return i + 2 < n ? { kind: "complete", end: i + 3 } : PARTIAL;
 				return { kind: "complete", end: i + 2 };
 			}
@@ -542,14 +555,13 @@ export class InputTokenizer {
 		}
 	}
 
-	/** A string introducer that ended without a terminator: an Alt chord plus typing, or a torn reply. */
+	/** A string introducer that ended without a terminator: an Alt chord (or Escape) plus typing, or a torn reply. */
 	#resolveStringHead(buf: string, i: number, end: number): number {
 		if (replyLike(buf.slice(i, end)) === "yes") {
 			this.#emitSequence(buf.slice(i, end));
 			return end;
 		}
-		this.#emitSequence(buf.slice(i, i + 2));
-		return i + 2;
+		return this.#emitTypedIntroducer(buf, i);
 	}
 
 	/** Flush a partial head on timeout; returns where scanning resumes. */
@@ -561,13 +573,26 @@ export class InputTokenizer {
 		}
 		const intro = head[1]!;
 		if ("]P_^X".includes(intro)) {
-			// Reply strings never become keys; anything else was an Alt chord plus typing.
+			// Reply strings never become keys; anything else was an Alt chord (or Escape) plus typing.
 			if (replyLike(head) === "yes") return buf.length;
-			this.#emitSequence(head.slice(0, 2));
-			return i + 2;
+			return this.#emitTypedIntroducer(buf, i);
 		}
 		this.#emitSequence(head);
 		return buf.length;
+	}
+
+	/**
+	 * A typed `ESC <introducer>` that starts no string: an Alt chord, or, where Alt chords arrive as
+	 * CSI sequences, the Escape key with the introducer as the first character typed after it.
+	 * Returns where scanning resumes.
+	 */
+	#emitTypedIntroducer(buf: string, i: number): number {
+		if (this.altKeysEncoded) {
+			this.#emitSequence(ESC);
+			return i + 1;
+		}
+		this.#emitSequence(buf.slice(i, i + 2));
+		return i + 2;
 	}
 
 	#consumed(): void {

@@ -36,6 +36,29 @@ export const spawnTmux: TmuxRunner = (args, env, timeoutMs) => {
 	}
 };
 
+/** Runs `tmux <args>` without blocking and resolves to stdout, or null on failure/timeout. */
+export type TmuxAsyncRunner = (args: readonly string[], env: Env, timeoutMs: number) => Promise<string | null>;
+
+/** {@link spawnTmux} without blocking the event loop while tmux answers. */
+export const spawnTmuxAsync: TmuxAsyncRunner = async (args, env, timeoutMs) => {
+	const tmux = Bun.which("tmux", { PATH: env.PATH ?? "" });
+	if (!tmux) return null;
+	try {
+		const child = Bun.spawn([tmux, ...args], {
+			env: { ...env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: timeoutMs,
+		});
+		const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		return code === 0 ? stdout : null;
+	} catch (error) {
+		logger.debug("tmux query failed", { args, error: String(error) });
+		return null;
+	}
+};
+
 /**
  * Emulator name candidates from a `#{client_termtype}<TAB>#{client_termname}`
  * report: the terminal-type reply's leading word first (`WezTerm 2026…`),
@@ -138,4 +161,24 @@ export function setTmuxPaneApcTitles(on: boolean, env: Env, run: TmuxRunner = sp
 		? ["set-option", "-pu", "-t", pane, "allow-set-title"]
 		: ["set-option", "-p", "-t", pane, "allow-set-title", "off"];
 	run(args, env, OPTION_LOOKUP_TIMEOUT_MS);
+}
+
+/**
+ * The key mode tmux keeps for this process's pane (`VT10x`, `Ext 1` or `Ext 2`; `Ext 2` sends every
+ * modified key, Alt chords included, as a CSI sequence) and the pane's tty, or null outside a tmux
+ * pane or when tmux does not answer (older tmux has no `pane_key_mode`).
+ */
+export async function tmuxPaneKeyMode(
+	env: Env,
+	run: TmuxAsyncRunner = spawnTmuxAsync,
+): Promise<{ readonly mode: string; readonly tty: string } | null> {
+	const pane = env.TMUX_PANE;
+	if (!env.TMUX || !pane) return null;
+	const report = await run(
+		["display-message", "-p", "-t", pane, "#{pane_key_mode}\t#{pane_tty}"],
+		env,
+		OPTION_LOOKUP_TIMEOUT_MS,
+	);
+	const [mode = "", tty = ""] = (report ?? "").trim().split("\t");
+	return mode && tty ? { mode, tty } : null;
 }
