@@ -5594,6 +5594,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				);
 				({ session: revived } = await createAgentSession({
 					...options,
+					// This process parked the subagent and holds the session tree it belongs to.
+					allowUnleasedResume: true,
 					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
 					...(sessionLocalModel
 						? {

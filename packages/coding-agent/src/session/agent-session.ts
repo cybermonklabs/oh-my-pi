@@ -24912,6 +24912,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * `notice` event; for hosts that re-render the transcript after switching.
 			 */
 			onModelFallback?: (warning: string) => void;
+			/**
+			 * The caller keeps every other process off the target session: resume it even on a store that takes no
+			 * ownership lease (Redis). Without it the switch is refused (`SessionStoreUnleasedError`) and stays.
+			 */
+			allowUnleasedResume?: boolean;
 		},
 	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
@@ -25094,6 +25099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the session it had, and one another live omp process still holds
 			// moves to a minted id in the same step, before any hook hears of it.
 			await this.sessionManager.setSessionFile(sessionPath, {
+				allowUnleasedResume: options?.allowUnleasedResume,
 				claim: {
 					waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
 					onWait: holder =>
