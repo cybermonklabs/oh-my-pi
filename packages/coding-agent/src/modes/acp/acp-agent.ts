@@ -2393,6 +2393,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		await this.#endRetainedRecord(sessionId);
 		const existing = this.#openRecord(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
@@ -2405,6 +2406,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		await this.#endRetainedRecord(sessionId);
 		const existing = this.#openRecord(sessionId);
 		if (existing) {
 			this.#assertMatchingCwd(existing.session, cwd);
@@ -2419,11 +2421,29 @@ export class AcpAgent implements Agent {
 	/**
 	 * The entry of `sessionId` that serves requests. A session keeps its entry while it closes, and after a close that a
 	 * project move refused once the close had taken the record's own updates and MCP servers down; such an entry
-	 * serves only its close ({@link #closeManagedSession}), so a load opens the session from its store, as with no entry.
+	 * serves only its close ({@link #closeManagedSession}) and {@link #endRetainedRecord}.
 	 */
 	#openRecord(sessionId: string): ManagedSessionRecord | undefined {
 		const record = this.#sessions.get(sessionId);
 		return record?.closedError ? undefined : record;
+	}
+
+	/**
+	 * Ends the session whose entry `sessionId` keeps after a close (one still running, or one the project-move write
+	 * fence refused past the close's check) before a load, resume or fork reads that session from its store: a load's
+	 * new entry would take the old one's place and leave its session open, with its transcript never closed, and a fork
+	 * would miss what that session had not yet written. A close refused again rejects the request: the client closes
+	 * or loads the session once the move is over.
+	 */
+	async #endRetainedRecord(sessionId: string): Promise<void> {
+		const record = this.#sessions.get(sessionId);
+		if (!record?.closedError) return;
+		const failure = await this.#closeManagedSession(sessionId, record);
+		if (record.session.isDisposed) return;
+		throw RequestError.internalError(
+			{ sessionId },
+			`The session's close was refused, and it stays open until a close ends it: ${safeErrorMessage(failure?.error)}`,
+		);
 	}
 
 	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
@@ -2783,6 +2803,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #resolveForkSourceSessionPath(sessionId: string, cwd: string): Promise<string> {
+		await this.#endRetainedRecord(sessionId);
 		const loaded = this.#openRecord(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {

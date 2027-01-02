@@ -914,6 +914,90 @@ describe("ACP session/close when the session's end fails", () => {
 			}
 		});
 	}
+
+	// A load of a session whose close a project move refused past the close's check ends that session first: the new
+	// entry would take the old one's place and leave it open, its transcript never closed. A move that still holds the
+	// writers refuses that end again, and the load with it. A load after a close that ended the session is the control.
+	const loads = {
+		closed: "loads a session whose close ended it",
+		late: "ends a session whose close a project move refused past the close's check before it loads it again",
+		held: "refuses to load a session whose close a project move refused while the move still holds it",
+	} as const;
+	for (const state of ["closed", "late", "held"] as const) {
+		it(loads[state], async () => {
+			const cwd = kit.dir.path();
+			const sessionDir = kit.dir.join(`acp-load-${state}`);
+			const opened: AgentSession[] = [];
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(
+				connection,
+				async () => {
+					const session = await kit.start({ cwd, sessionManager: SessionManager.create(cwd, sessionDir) });
+					opened.push(session);
+					return session;
+				},
+				undefined,
+				{ sessionDir },
+			);
+			try {
+				await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+				const original = opened[0]!;
+				original.sessionManager.appendMessage({ role: "user", content: "a request", timestamp: Date.now() });
+				original.sessionManager.appendMessage(createAssistantMessage("a reply"));
+				await original.sessionManager.ensureOnDisk();
+				await original.sessionManager.flush();
+				const close = vi.spyOn(original.sessionManager, "close");
+
+				const closing = rejectionOf(agent.closeSession({ sessionId }));
+				if (state !== "closed") {
+					// The close's check has passed: the session's own end refuses the close.
+					original.holdProjectMoveInput();
+					try {
+						expect(await closing).toMatchObject({ code: -32603 });
+					} finally {
+						original.releaseProjectMoveInput();
+					}
+				} else expect(await closing).toBeUndefined();
+
+				if (state === "held") original.holdProjectMoveInput();
+				let loading: unknown;
+				try {
+					loading = await agent.loadSession({ sessionId, cwd, mcpServers: [] }).catch((error: unknown) => error);
+				} finally {
+					if (state === "held") original.releaseProjectMoveInput();
+				}
+
+				if (state === "held") {
+					expect(loading).toMatchObject({ code: -32603 });
+					expect((loading as Error).message).toContain("Writer is frozen for a project move");
+					expect({ closes: close.mock.calls.length, disposed: original.isDisposed }).toEqual({
+						closes: 0,
+						disposed: false,
+					});
+				} else {
+					expect(loading).toHaveProperty("modes");
+					expect({ closes: close.mock.calls.length, disposed: original.isDisposed }).toEqual({
+						closes: 1,
+						disposed: true,
+					});
+				}
+
+				await agent.dispose();
+				expect({ closes: close.mock.calls.length, disposed: original.isDisposed }).toEqual({
+					closes: 1,
+					disposed: true,
+				});
+			} finally {
+				await agent.dispose();
+			}
+		});
+	}
 });
 
 // Print, RPC, interactive mode and the startup's tools check all classify a session end's failures with these.
