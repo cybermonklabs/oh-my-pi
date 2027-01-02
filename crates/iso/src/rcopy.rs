@@ -449,7 +449,7 @@ impl Drop for EndProbe<'_> {
 			.answer
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner) = ProbeAnswer::Ended(self.answer.clone());
-		self.probe.ended.notify_all();
+		// CONTROL Pc4: the ended probe wakes none of its waiters.
 	}
 }
 
