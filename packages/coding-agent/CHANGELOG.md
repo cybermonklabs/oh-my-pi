@@ -58,7 +58,7 @@
 
 ### Changed
 
-- Resuming long sessions allocates less memory while building the active branch and reading saved message metadata.
+- Resuming or forking long sessions uses less memory when loading older messages and building the active branch.
 - An idle session announces a displayed message that an extension sends with `deliverAs: "nextTurn"` and no `triggerTurn` with `message_start` and `message_end`, as it does every other message sent without a turn. RPC clients, extensions and guests of a shared session get these events.
 - `tab.saveState()` writes default state files under the config root, so they follow `PI_CONFIG_DIR` and `OMP_CONFIG_ROOT` instead of always `~/.omp/browser-state`
 - The browser relay's native-host launcher and a session forked into another terminal pane carry `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT`, so the host and the fork use the roots of the omp that started them
@@ -302,7 +302,6 @@
 - `history://` lists SQL and Redis transcripts whose stored keys are relative or contain `..`, including after the working directory changes, without changing their stored spelling.
 - `--resume <id>` and `--session-id <id>` with a whole session id open, among the sessions `omp gc --archive` moved out, the newest archive named for the id whose header holds it, so a newer archive under that name holding another session no longer opens in its place and a start never makes a new session under an id an archive holds.
 - Resuming or switching to a large restored session, or its readable live file when archive checks fail, no longer parses the whole transcript into memory before moving older bodies to the cold store.
-- Resuming or forking a long session uses less memory when many entries precede a compaction.
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits. Automatic rewrite recovery applies while the PostgreSQL fence timeout remains the latest persistence failure. If another failure replaces it, edits to already stored entries remain pending until a later full rewrite succeeds. Later turns can save without those edits, and `flush()` or `close()` can succeed while they remain pending. A restart before that rewrite restores the earlier content. The retry runs only while the session stays open. `flush()`, `close()`, starting a new session and switching sessions do not start it, and they report nothing when every entry is already stored, so closing or leaving the session first drops the edit. Nothing retries on a timer: until the next append, flush, close or another session's write on the store, refused entries and the edit exist only in memory. Any later latched failure ends the retry; the edit, or a header or title change, then waits for the next full rewrite. Under `OMP_SESSION_EXCLUSIVE=1` a lease-check timeout no longer stops the process.
 - Recovery and checkpoint-rewind copies retain usage and cache-refresh state without counting the same call twice in journal-wide totals, including repeated copies and forks without the original.
 - Discard markers retain a failed assistant turn's final `errorMessage` without rewriting its original journal line.
