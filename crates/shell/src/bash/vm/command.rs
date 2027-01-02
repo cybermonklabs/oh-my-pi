@@ -4227,7 +4227,7 @@ fn load_body(
 	// are the canonical text's, not the definition's: `LINENO` counts from
 	// the text's first line.
 	let mut body = Arc::unwrap_or_clone(f.body);
-	body.id = id;
+	body.id = unit_id;
 	let unit = k.engine.intern(body);
 	k.written.remove(&unit.id);
 	write_unit(k, cx, &unit);
