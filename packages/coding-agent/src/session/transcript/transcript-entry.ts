@@ -2,6 +2,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { ImageContent, Message, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { customMessageOpensUserTurn } from "../cold-message";
+import type { SessionEntry } from "../session-entries";
 import {
 	type CustomMessage,
 	type CustomMessageContent,
@@ -100,6 +102,9 @@ export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }
 		return entry.message.role === "custom" && isUserTurnInitiator(entry.message);
 	}
 	if (entry.type === "custom_message" && "content" in entry) {
+		// A cold entry says no from the mark it took as it went cold, reading no record back: the walk back to the
+		// previous request at each new prompt passes over every custom message since.
+		if (customMessageOpensUserTurn(entry as SessionEntry) === false) return false;
 		const message = customMessageEntryMessage(entry);
 		return message !== undefined && isUserTurnInitiator(message);
 	}
