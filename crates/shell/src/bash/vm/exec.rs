@@ -961,7 +961,9 @@ fn zsh_return_flow(
 			error:     std::mem::take(&mut z.return_error) || bits.error,
 			interrupt: bits.interrupt,
 		};
-		zsh_abandon(k, vp, cx, status, flags, Some(Carry::Return(target)));
+		// MUTANT: the bad return carries no retflag.
+		let _ = target;
+		zsh_abandon(k, vp, cx, status, flags, None);
 		return;
 	}
 	if target.is_some_and(|i| is_trap_frame(&vp.frames[i])) {
