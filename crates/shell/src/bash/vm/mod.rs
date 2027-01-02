@@ -3177,7 +3177,7 @@ impl Shell {
 					.iter()
 					.position(|q| Some(q.vpid) == p.parent && exec::waits_for_job_body(q))
 				{
-					self.rr = j;
+					let _ = j;
 				}
 			} else {
 				i += 1;
