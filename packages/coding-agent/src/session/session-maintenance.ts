@@ -1159,6 +1159,23 @@ export class SessionMaintenance {
 		return { ...settings, methodOrder: [...order, "soft"] };
 	}
 
+	/**
+	 * The window compaction is sized for: the smallest known window among the active model and every model a run of
+	 * the session may go to ({@link SessionMaintenanceHost.routeReaders}), so the threshold, the recovery band and the
+	 * archive budgets leave a context each of them fits. Overflow detection keeps the active model's own window: it
+	 * judges the request that went out. 0 or less when the active model's window is unknown.
+	 */
+	get #compactionWindow(): number {
+		const window = this.#model?.contextWindow ?? 0;
+		if (window <= 0) return window;
+		let smallest = window;
+		for (const reader of this.#host.routeReaders?.() ?? []) {
+			const readerWindow = reader.contextWindow ?? 0;
+			if (readerWindow > 0 && readerWindow < smallest) smallest = readerWindow;
+		}
+		return smallest;
+	}
+
 	get #tokenizer() {
 		return this.#host.agent.tokenizer;
 	}
@@ -3314,7 +3331,10 @@ export class SessionMaintenance {
 		const settings = this.#compactionSettings;
 		this.#expireCompactionFailures(contextTokens, contextWindow);
 		if (this.#compactionFailed()) {
-			if (contextTokens > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(contextWindow, settings)) return;
+			// The recovery band is the chain's (`#compactionWindow`), as the failed pass measured it, whatever window the
+			// caller sizes with: with auto-compaction off the pre-prompt pass gives the active model's.
+			const recoveryBand = COMPACTION_RECOVERY_BAND * resolveThresholdTokens(this.#compactionWindow, settings);
+			if (contextTokens > recoveryBand) return;
 			this.clearCompactionFailure();
 		}
 		if (this.#usesExperimentalContextManagement()) {
@@ -3768,7 +3788,7 @@ export class SessionMaintenance {
 		if (leafIdx < branch.length - 1 && !nativeAnthropic) {
 			const pendingTokens = Math.max(0, pendingContextTokens ?? 0);
 			const projectedWithPending = projected + pendingTokens;
-			const contextWindow = model.contextWindow ?? 0;
+			const contextWindow = this.#compactionWindow;
 			if (contextWindow > 0) {
 				const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 				const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
@@ -3863,8 +3883,10 @@ export class SessionMaintenance {
 			if (branchCurrentTokens - nonMessageTokens > emptyWrapperTokens && minProjected >= branchCurrentTokens) {
 				return false;
 			}
-			if (contextWindow > 0) {
-				const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+			// The band is the chain's, as #armedSpeculationValid applies it; the native fit above is the active model's.
+			const thresholdWindow = this.#compactionWindow;
+			if (thresholdWindow > 0) {
+				const thresholdTokens = resolveThresholdTokens(thresholdWindow, settings);
 				const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 				if (minProjectedWithPending > recoveryBand) return false;
 			}
@@ -4232,7 +4254,7 @@ export class SessionMaintenance {
 		if (!result.automaticContinuationBlocked) return result;
 		// A model, session or branch that replaced the one this pass measured gets a pass of its own.
 		if (this.#compactionKey() !== key) return { ...result, automaticContinuationBlocked: false };
-		const contextWindow = this.#model?.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		const committed = this.#host.sessionManager.getLatestCompaction()?.id !== compactionBefore;
 		const tokens = committed
 			? (this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) + (options.pendingContextTokens ?? 0)
@@ -4269,7 +4291,7 @@ export class SessionMaintenance {
 			this.#host.sessionId(),
 			model?.provider,
 			model?.id,
-			resolveThresholdTokens(model?.contextWindow ?? 0, settings),
+			resolveThresholdTokens(this.#compactionWindow, settings),
 			settings.methodOrder,
 		]);
 	}
@@ -4360,7 +4382,7 @@ export class SessionMaintenance {
 		if (this.#isColdCompactionSuppressed() || this.#compactionFailed()) return undefined;
 		const decision = this.#evaluateColdResume(
 			model,
-			contextWindow,
+			this.#compactionWindow,
 			compactionSettings,
 			this.#hasOutstandingModelSwitch(model),
 		);
@@ -4402,12 +4424,15 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
 		if (!model) return;
-		const contextWindow = model.contextWindow ?? 0;
-		if (contextWindow <= 0) return;
+		const activeWindow = model.contextWindow ?? 0;
+		if (activeWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
 
-		if (cold) await this.#runColdResumePass(model, contextWindow, cold, options?.followupQuery);
+		if (cold) await this.#runColdResumePass(model, cold, options?.followupQuery);
 
+		// The threshold is the chain's (`#compactionWindow`). With auto-compaction off nothing below sizes a pass, so
+		// the route list is not read (a prior failure's recovery check reads it itself).
+		const contextWindow = compactionSettings.enabled ? this.#compactionWindow : activeWindow;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
@@ -4471,7 +4496,6 @@ export class SessionMaintenance {
 	 */
 	async #runColdResumePass(
 		model: Model,
-		contextWindow: number,
 		{ modelSwitched, suppressed }: { modelSwitched: boolean; suppressed: boolean },
 		followupQuery: string | undefined,
 		midRun?: {
@@ -4493,6 +4517,8 @@ export class SessionMaintenance {
 		if (suppressed) return skip("dismissed");
 		if (!settings.idleEnabled) return skip("disabled");
 		if (this.#compactionFailed()) return skip("compaction-failed");
+		// The chain's window (`#compactionWindow`), read only once the pass may run.
+		const contextWindow = this.#compactionWindow;
 		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
 		// verdict.
@@ -4585,7 +4611,7 @@ export class SessionMaintenance {
 		let coldPassRan = false;
 		if (submission !== undefined && model) {
 			const cold = this.#takeColdCompactionState(model);
-			coldPassRan = await this.#runColdResumePass(model, contextWindow, cold, submission, {
+			coldPassRan = await this.#runColdResumePass(model, cold, submission, {
 				activeMessages,
 				context,
 				signal,
@@ -4682,8 +4708,10 @@ export class SessionMaintenance {
 				return;
 			}
 		}
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+		// The threshold is the chain's (`#compactionWindow`), read once the check needs it.
+		const thresholdWindow = this.#compactionWindow;
+		if (!shouldCompact(contextTokens, thresholdWindow, compactionSettings)) {
+			this.maybeStartSpeculativeCompaction(contextTokens, thresholdWindow);
 			return;
 		}
 		// After a pass that could not get under the ceiling, a pass before every request only repeats it: the same
@@ -4692,10 +4720,10 @@ export class SessionMaintenance {
 		if (this.#compactionFailed()) return;
 		// Grace band: keep the tool loop moving while a background speculation
 		// (live or started here) produces the summary. Deferred boundaries never await the journal.
-		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		if (this.deferThresholdCompactionToSpeculation(contextTokens, thresholdWindow)) {
 			logger.debug("Mid-run threshold deferred to speculative compaction", {
 				contextTokens,
-				contextWindow,
+				contextWindow: thresholdWindow,
 			});
 			return;
 		}
@@ -4711,7 +4739,7 @@ export class SessionMaintenance {
 		if (await this.#promoteContextModel()) {
 			logger.debug("Mid-run context promotion avoided compaction", {
 				contextTokens,
-				contextWindow,
+				contextWindow: thresholdWindow,
 				from: `${model?.provider}/${model?.id}`,
 			});
 			return;
@@ -4737,7 +4765,7 @@ export class SessionMaintenance {
 		logger.debug("Mid-run compaction attempted between provider calls", {
 			outcome,
 			contextTokens,
-			contextWindow,
+			contextWindow: thresholdWindow,
 			methods: resolveCompactionMethodOrder(compactionSettings.methodOrder),
 			goalActive: this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active",
 			messagesBefore,
@@ -4814,6 +4842,7 @@ export class SessionMaintenance {
 		if (!providerRequiresCompaction && AIError.isSignedContentRejection(this.#model?.api, assistantMessage)) {
 			return COMPACTION_CHECK_NONE;
 		}
+		// The overflow checks judge the request that went out: the active model's own window, not the chain's.
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		const generation = this.#host.promptGeneration();
 		// Skip overflow check if the message came from a different model.
@@ -5370,15 +5399,17 @@ export class SessionMaintenance {
 						Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
 						storedContextTokens ?? 0,
 					);
-		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
-		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
+		// The threshold is the chain's (`#compactionWindow`); the overflow checks above judged the active model's.
+		const thresholdWindow = this.#compactionWindow;
+		const thresholdTokens = resolveThresholdTokens(thresholdWindow, compactionSettings);
+		const shouldThresholdCompact = shouldCompact(contextTokens, thresholdWindow, compactionSettings);
 		logger.debug("Auto-compaction threshold decision", {
 			phase: "post-agent-end",
 			goalModeEnabled: this.#goalModeState?.enabled === true,
 			goalStatus: this.#goalModeState?.goal.status,
 			stopReason: assistantMessage.stopReason,
 			sameModel: sameModel === true,
-			contextWindow,
+			contextWindow: thresholdWindow,
 			methods: resolveCompactionMethodOrder(compactionSettings.methodOrder),
 			thresholdTokens,
 			assistantUsageContextTokens,
@@ -5394,10 +5425,10 @@ export class SessionMaintenance {
 			// the blocking summarization; the session stays responsive and the
 			// armed result lands at the next boundary. Deferral delays promotion
 			// by at most the band — the eventual real pass still promotes first.
-			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow)) {
+			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, thresholdWindow)) {
 				logger.debug("Post-turn threshold deferred to speculative compaction", {
 					postMaintenanceContextTokens,
-					contextWindow,
+					contextWindow: thresholdWindow,
 				});
 				return COMPACTION_CHECK_NONE;
 			}
@@ -5413,11 +5444,11 @@ export class SessionMaintenance {
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
 				contextTokens,
-				contextWindow,
+				contextWindow: thresholdWindow,
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
 		} else {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+			this.maybeStartSpeculativeCompaction(contextTokens, thresholdWindow);
 		}
 		return COMPACTION_CHECK_NONE;
 	}
@@ -5893,7 +5924,7 @@ export class SessionMaintenance {
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
 	): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
 		const reserve = effectiveReserveTokens(ctxWindow, settings);
@@ -5997,9 +6028,11 @@ export class SessionMaintenance {
 		);
 	}
 
-	/** Tokens the live model's window leaves after the compaction reserve; unbounded when the window is unknown. */
-	#contextTokenBudget(settings: EngineCompactionSettings): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+	/**
+	 * Tokens `ctxWindow` leaves after the compaction reserve; unbounded when the window is unknown. The window is the
+	 * chain's ({@link #compactionWindow}) unless the caller gives one.
+	 */
+	#contextTokenBudget(settings: EngineCompactionSettings, ctxWindow = this.#compactionWindow): number {
 		return ctxWindow > 0 ? ctxWindow - effectiveReserveTokens(ctxWindow, settings) : Number.POSITIVE_INFINITY;
 	}
 
@@ -6030,7 +6063,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.CompactionResult | undefined> {
 		let result = await snapcompact.compact(preparation, options);
 		let framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 		const targetTokens =
 			ctxWindow > 0
@@ -6132,7 +6165,7 @@ export class SessionMaintenance {
 	 * `/compact` keeps its window-fit check: the user asked for it.
 	 */
 	#snapcompactLeavesNoHeadroom(projectedTokens: number, settings: EngineCompactionSettings): boolean {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		if (ctxWindow <= 0) return false;
 		return projectedTokens > Math.floor(resolveThresholdTokens(ctxWindow, settings) * COMPACTION_RECOVERY_BAND);
 	}
@@ -6396,8 +6429,7 @@ export class SessionMaintenance {
 		});
 	}
 
-	#fixedContextExceedsRecoveryBand(): boolean {
-		const contextWindow = this.#model?.contextWindow ?? 0;
+	#fixedContextExceedsRecoveryBand(contextWindow = this.#compactionWindow): boolean {
 		if (contextWindow <= 0) return false;
 		const recoveryBand = Math.floor(
 			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
@@ -6454,7 +6486,7 @@ export class SessionMaintenance {
 	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
 	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
-		const contextWindow = this.#model?.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
 		const usedTokens = compactionContextTokens(
@@ -6825,7 +6857,7 @@ export class SessionMaintenance {
 		keptTailTokens: number,
 		readsText: boolean,
 	): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
 		const thresholdTokens = resolveThresholdTokens(ctxWindow, settings);
@@ -6916,7 +6948,7 @@ export class SessionMaintenance {
 		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens + pendingTokens, readsText);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
 		const includeThinking = snapcompact.readerIncludesThinking(model);
-		const ctxWindow = model.contextWindow;
+		const ctxWindow = this.#compactionWindow;
 		const band = ctxWindow
 			? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) - pendingTokens
 			: undefined;
@@ -9357,8 +9389,10 @@ export class SessionMaintenance {
 					preserveData: undefined,
 					method: "smolscan",
 				});
+				// A retry goes to the active model: it must fit that model's own window, as #compactionCreatedRetryFit
+				// checks, not the chain's.
 				const tooLarge = willRetry
-					? projected > this.#contextTokenBudget(settings)
+					? projected > this.#contextTokenBudget(settings, this.#model?.contextWindow ?? 0)
 					: this.#snapcompactLeavesNoHeadroom(
 							projected + this.#archiveTextPendingTokens(pendingContextTokens),
 							settings,
@@ -9513,7 +9547,7 @@ export class SessionMaintenance {
 			// any supersede/drop-useless pruning that already rewrote the next prompt;
 			// without that pre-shake savings, shake can advance to the next preference
 			// even though the post-prune history is already inside the recovery band.
-			const contextWindow = this.#model?.contextWindow ?? 0;
+			const contextWindow = this.#compactionWindow;
 			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
@@ -9672,28 +9706,40 @@ export class SessionMaintenance {
 
 	/**
 	 * Where a threshold pass runs on the live model and where its summary is prepared, by the checks those passes
-	 * apply themselves. `null` when no threshold pass would compact or the window is unknown.
+	 * apply themselves: the threshold of the chain's window ({@link #compactionWindow}), in percent of the live
+	 * model's window. `null` when no threshold pass would compact or the window is unknown.
 	 */
 	get compactionBoundaries(): CompactionBoundaries | null {
 		const model = this.#model;
 		const contextWindow = model?.contextWindow;
 		if (!contextWindow) return null;
 		const settings = this.#compactionSettings;
+		// Compaction off has no boundaries (computeCompactionBoundaries returns none), so the route list stays unread.
+		if (!settings.enabled) return null;
 		const compacts =
 			this.#usesExperimentalContextManagement() ||
 			hasUsableCompactionMethod("threshold", model, settings, false, this.#availability());
-		if (!compacts || this.#fixedContextExceedsRecoveryBand()) return null;
+		if (!compacts) return null;
+		const thresholdWindow = this.#compactionWindow;
+		if (this.#fixedContextExceedsRecoveryBand(thresholdWindow)) return null;
 		const speculates =
 			this.#allowsSpeculation(settings) &&
 			resolveSpeculationMethod(model, settings, {
 				failed: this.#failedSpeculationMethods(model),
 				spotlightAvailable: this.#isSpotlightAvailable(),
 			}) !== undefined;
-		return computeCompactionBoundaries(
+		const boundaries = computeCompactionBoundaries(
 			settings,
-			contextWindow,
-			speculates ? resolveSpeculationLeadTokens(resolveThresholdTokens(contextWindow, settings)) : undefined,
+			thresholdWindow,
+			speculates ? resolveSpeculationLeadTokens(resolveThresholdTokens(thresholdWindow, settings)) : undefined,
 		);
+		if (!boundaries || thresholdWindow === contextWindow) return boundaries;
+		// Token positions on the chain's window, drawn on the live model's.
+		const scale = thresholdWindow / contextWindow;
+		return {
+			thresholdPercent: boundaries.thresholdPercent * scale,
+			speculationPercent: boundaries.speculationPercent === null ? null : boundaries.speculationPercent * scale,
+		};
 	}
 
 	/** Whether automatic maintenance has an enabled method to run. */
