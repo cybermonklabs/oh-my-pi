@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -22,6 +23,7 @@ import {
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { storageThreadHost } from "@oh-my-pi/pi-coding-agent/session/storage-thread-host";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { openTestSqlClient } from "../helpers/sql-session-storage";
 
@@ -409,21 +411,68 @@ describe("resolveSessionStorage", () => {
 // `openOnFirstUse` (a `--no-session` run): the configuration is checked at once,
 // the database is not touched until something first uses the store.
 describe("resolveSessionStorage with openOnFirstUse", () => {
-	it("resolves an unreachable database without touching it, and the first use refuses as a start-up would", async () => {
+	// Both legs: the store is a `SqlSessionStorage` on the thread that opens it and a `RemoteSessionStorage` on the
+	// session storage thread, and the first use refuses with the same words either way.
+	it.each([false, true])(
+		"resolves an unreachable database without touching it, and the first use refuses as a start-up would (storage thread: %s)",
+		async thread => {
+			const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
+			const storage = await resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: {
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: dsnFile,
+					OMP_SESSION_STORAGE_THREAD: thread ? "1" : "0",
+				},
+				openOnFirstUse: true,
+			});
+			try {
+				expect(storage).toBeInstanceOf(thread ? RemoteSessionStorage : SqlSessionStorage);
+
+				const error = await rejection(storage.refresh?.() ?? Promise.resolve());
+				expect(error.message).toStartWith(
+					`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+				);
+				expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
+				expect(error.message).not.toContain("hunter2");
+			} finally {
+				// The storage thread's exit is not this row's subject: the next row must not meet a host left running.
+				await storageThreadHost()
+					?.shutdown()
+					.catch(() => undefined);
+			}
+		},
+	);
+
+	it.each(["0", "false", "FALSE"])(
+		"OMP_SESSION_STORAGE_THREAD=%s keeps the store on the thread that opens it",
+		async value => {
+			const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
+			const storage = await resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: {
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: dsnFile,
+					OMP_SESSION_STORAGE_THREAD: value,
+				},
+				openOnFirstUse: true,
+			});
+			expect(storage).toBeInstanceOf(SqlSessionStorage);
+		},
+	);
+
+	it("session.sql.storageThread: false keeps the store on the thread that opens it", async () => {
 		const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
 		const storage = await resolveSessionStorage({
-			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			settings: Settings.isolated({
+				"session.storage": "sql",
+				"session.sql.dsnFile": dsnFile,
+				"session.sql.storageThread": false,
+			}),
+			env: {},
 			openOnFirstUse: true,
 		});
 		expect(storage).toBeInstanceOf(SqlSessionStorage);
-
-		const error = await rejection(storage.refresh?.() ?? Promise.resolve());
-		expect(error.message).toStartWith(
-			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
-		);
-		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
-		expect(error.message).not.toContain("hunter2");
 	});
 
 	it("tries the database again at the next use after a failed open: the first use fails behind another connection's write lock, the next opens it", async () => {
