@@ -357,6 +357,54 @@ describe("ModelRegistry scoped storage", () => {
 			expect({ first, restarted, asked }).toEqual({ first: { offered: true, asked: 1 }, restarted: true, asked: 1 });
 		}, 120_000);
 
+		// An entry whose key is a `!command` names its roster by the plan's list, which does not move while the command
+		// runs again: after an invalidation its listed rows are hidden while the command reruns, and when it prints the
+		// same value they come back with no list request. If this regresses (the plan names the list by the value the
+		// command last printed), each invalidation moves the roster, and its rows are gone until the next pass.
+		test("a `!command` key that prints the same value again keeps its entry's roster", async () => {
+			const listed = "acme/same-value-listed";
+			let asked = 0;
+			const fx = await fixture("same-value-command", async (input, init) => {
+				if (!toRequest(input, init).url.startsWith("https://openrouter.ai/api/v1/models")) {
+					return new Response("", { status: 404 });
+				}
+				asked++;
+				return Response.json({
+					data: [
+						{
+							id: listed,
+							name: "Same Value Listed",
+							context_length: 8192,
+							supported_parameters: ["tools", "tool_choice"],
+							pricing: { prompt: "0", completion: "0" },
+							architecture: { modality: "text->text", input_modalities: ["text"] },
+						},
+					],
+				});
+			});
+			const keyFile = path.join(fx.tempDir.path(), "key.txt");
+			fs.writeFileSync(keyFile, "same-value-key");
+			fx.configure({
+				openrouter: {
+					baseUrl: "https://openrouter.ai/api/v1",
+					api: "openai-completions",
+					apiKey: commandReading(keyFile),
+					discovery: { type: "openrouter" },
+				},
+			});
+			const listing = fx.make();
+			await listing.refreshDiscoverableProviders(["openrouter"], "online");
+			const seen = () => ({ offered: offered(listing, "openrouter").includes(listed), asked });
+			// Control: the first pass listed and offers the row.
+			expect(seen()).toEqual({ offered: true, asked: 1 });
+			listing.invalidateCommandConfigs("openrouter");
+			// The key re-check runs the command again; a registry without that seam keeps the roster as it was.
+			const settled = (listing as { authSettled?: () => Promise<void> }).authSettled;
+			if (settled) await settled.call(listing);
+			await turns(2);
+			expect(seen()).toEqual({ offered: true, asked: 1 });
+		}, 120_000);
+
 		// Two LiteLLM virtual keys can name the same account subject and still list different models. Each full key
 		// has its own stored list, for an extension's fetcher of LiteLLM and for LiteLLM's own manager: key B is offered
 		// none of key A's rows before its pass, its pass lists its own, and key A then reads its own list again with no

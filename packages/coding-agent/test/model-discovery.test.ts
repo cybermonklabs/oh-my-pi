@@ -269,6 +269,22 @@ describe("ModelRegistry runtime discovery", () => {
 		writeModelCache(cacheProviderId, updatedAt, models, true, "", cacheDbPath);
 	}
 
+	/**
+	 * Stores `models` as the list the registry's plan for `providerId` reads now (the first source of `rosterPlan`):
+	 * a configured or built-in list is named by its routes, so a bare or adapter-only name is a list this build
+	 * no longer reads. Throws when the plan keeps no stored list.
+	 */
+	function cacheRoster(providerId: string, models: Model[]) {
+		const planned = newRegistry();
+		try {
+			const list = planned.rosterPlan(providerId)[0]?.list;
+			if (list === undefined) throw new Error(`${providerId} keeps no stored list`);
+			cacheModels(list, models);
+		} finally {
+			planned.dispose();
+		}
+	}
+
 	function providerIds(registry: ModelRegistry, providerId: string) {
 		return registry
 			.getAll()
@@ -2491,25 +2507,28 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(state?.error).toContain("connection refused");
 	});
 
-	test("reports unauthenticated discoverable providers without discarding cached models", async () => {
+	test("an emptied required key reports unauthenticated and offers no roster listed under the old key", async () => {
 		writeRawModelsJson({
 			"custom-local": { baseUrl: `${OLLAMA}/v1`, api: "openai-completions", discovery: { type: "ollama" } },
 		});
 		authStorage.keys.setRuntime("custom-local", "test-key");
-		await newRegistry(routes(ollamaRoutes(["local-coder"]))).refreshProvider("custom-local");
+		const keyed = newRegistry(routes(ollamaRoutes(["local-coder"])));
+		await keyed.refreshProvider("custom-local");
+		expect(providerIds(keyed, "custom-local")).toEqual(["local-coder"]);
 
 		authStorage.keys.setRuntime("custom-local", "");
-		// Empty credentials must short-circuit to "unauthenticated" before any transport call.
+		// Empty credentials must short-circuit to "unauthenticated" before any transport call. An empty required key
+		// gives an absent slot, which offers no roster: the one listed under "test-key" belongs to another binding.
 		const cachedRegistry = newRegistry(offline);
 		await cachedRegistry.refreshProvider("custom-local");
 
-		expect(providerIds(cachedRegistry, "custom-local")).toEqual(["local-coder"]);
+		expect(providerIds(cachedRegistry, "custom-local")).toEqual([]);
 		const state = cachedRegistry.getProviderDiscoveryState("custom-local");
 		expect(state?.status).toBe("unauthenticated");
-		expect(state?.models).toContain("local-coder");
+		expect(state?.models ?? []).not.toContain("local-coder");
 	});
 
-	test("an expired roster without credentials stays cached instead of being fetched unauthenticated", async () => {
+	test("an expired roster whose key was emptied is neither fetched unauthenticated nor offered", async () => {
 		const endpoint = "http://127.0.0.1:11500";
 		writeRawModelsJson({
 			"custom-local": { baseUrl: `${endpoint}/v1`, api: "openai-completions", discovery: { type: "ollama" } },
@@ -2518,7 +2537,9 @@ describe("ModelRegistry runtime discovery", () => {
 		try {
 			setSystemTime(new Date(startedAt));
 			authStorage.keys.setRuntime("custom-local", "test-key");
-			await newRegistry(routes(ollamaRoutes(["local-coder"], endpoint))).refreshProvider("custom-local");
+			const keyed = newRegistry(routes(ollamaRoutes(["local-coder"], endpoint)));
+			await keyed.refreshProvider("custom-local");
+			expect(providerIds(keyed, "custom-local")).toEqual(["local-coder"]);
 
 			authStorage.keys.setRuntime("custom-local", "");
 			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
@@ -2528,7 +2549,8 @@ describe("ModelRegistry runtime discovery", () => {
 
 			expect(fetch.to(endpoint)).toHaveLength(0);
 			expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
-			expect(providerIds(registry, "custom-local")).toEqual(["local-coder"]);
+			// The slot is absent under the empty key, so the roster listed under "test-key" is not offered.
+			expect(providerIds(registry, "custom-local")).toEqual([]);
 		} finally {
 			setSystemTime();
 		}
@@ -2765,7 +2787,7 @@ describe("ModelRegistry runtime discovery", () => {
 	test("cached custom llama.cpp rows regain discovery policy without a successful probe", async () => {
 		writeRawModelsJson({ "custom-llama": provider("http://remote:8080", "llama.cpp", { api: "openai-responses" }) });
 		const id = "prismml/Bonsai-2-27B-Q4_K_M.gguf";
-		cacheModels("custom-llama", [
+		cacheRoster("custom-llama", [
 			localModel("custom-llama", id, { baseUrl: "http://remote:8080", contextWindow: 32_768, maxTokens: 4096 }),
 		]);
 		const registry = newRegistry(async () => Response.json({}, { status: 503 }));
@@ -2884,7 +2906,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("llama.cpp router preset refresh honors --ctx-size when the child hasn't been loaded yet", async () => {
 		// First `/model` switch to a preset: the child is not spawned (no meta.n_ctx), but its configured window applies.
-		cacheModels("llama.cpp", [localModel("llama.cpp", "cold-preset")]);
+		cacheRoster("llama.cpp", [localModel("llama.cpp", "cold-preset")]);
 		const status = { value: "unloaded", args: ["--model", "/models/c.gguf", "--ctx-size", "16384"] };
 		const registry = newRegistry(routes(llamaRoutes([{ id: "cold-preset", status }], { params: {}, n_ctx: 0 })));
 		const refreshed = await registry.refreshSelectedModelMetadata(registry.find("llama.cpp", "cold-preset")!);
@@ -2954,7 +2976,7 @@ describe("ModelRegistry runtime discovery", () => {
 			{ contextWindow: 128000, maxTokens: 32768, input: ["text"] },
 		],
 	])("llama.cpp selected model refresh %s", async (_label, row, props, expected) => {
-		cacheModels("llama.cpp", [localModel("llama.cpp", "cached")]);
+		cacheRoster("llama.cpp", [localModel("llama.cpp", "cached")]);
 		const registry = newRegistry(routes(llamaRoutes([{ id: "cached", ...row }], loadedSettings, props)));
 		const refreshed = await registry.refreshSelectedModelMetadata(registry.find("llama.cpp", "cached")!);
 
@@ -2969,7 +2991,7 @@ describe("ModelRegistry runtime discovery", () => {
 				modelOverrides: { bounded: { contextWindow: 128000 } },
 			}),
 		});
-		cacheModels("llama.cpp", [localModel("llama.cpp", "bounded", { contextWindow: 262144 })]);
+		cacheRoster("llama.cpp", [localModel("llama.cpp", "bounded", { contextWindow: 262144 })]);
 		const registry = newRegistry(
 			routes(llamaRoutes([{ id: "bounded", meta: { n_ctx: 262144 } }], { n_ctx: 262144, params: UNLIMITED })),
 		);
@@ -3023,9 +3045,13 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("llama.cpp refresh bypasses fresh cache so server restarts update n_ctx", async () => {
-		cacheModels("llama.cpp", [localModel("llama.cpp", "restarted-model")]);
+		cacheRoster("llama.cpp", [localModel("llama.cpp", "restarted-model")]);
 		const fetch = routes(llamaRoutes([{ id: "restarted-model", meta: { n_ctx: 88832 } }], { n_ctx: 0 }));
 		const registry = newRegistry(fetch);
+		// The fresh stored row is offered first, so the refresh below has a cache to bypass.
+		const cached = registry.find("llama.cpp", "restarted-model");
+		expect(cached).toBeDefined();
+		expect(cached?.contextWindow).not.toBe(88832);
 		await registry.refresh();
 
 		expect(fetch.to(`${LLAMA}/models`)).toHaveLength(1);
@@ -3104,10 +3130,15 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
+		// The entry's list is named by its routes within the adapter's namespace. The namespace alone names the list
+		// an older build kept, which a source that left it no longer reads.
 		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
-			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
+			{ ...bundled, provider: "cached-proxy", baseUrl, id: "legacy-only" },
 		]);
-		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
+		cacheRoster("cached-proxy", [{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" }]);
+		const registry = newRegistry();
+		expect(registry.find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
+		expect(registry.find("cached-proxy", "legacy-only")).toBeUndefined();
 	});
 
 	test("configured litellm fallback refetches rows cached before a flat context_window was read", async () => {
@@ -4605,78 +4636,86 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {
-		const key = encodeKiroCredential({ kind: "api_key", token: "ksk_initial", region: "us-east-1" });
-		authStorage.keys.setRuntime("kiro", key);
+		const kiroKey = encodeKiroCredential({ kind: "api_key", token: "ksk_initial", region: "us-east-1" });
+		authStorage.keys.setRuntime("kiro", kiroKey);
 		authStorage.keys.setRuntime("github-copilot", "gho_copilot");
 		authStorage.keys.setRuntime("openrouter", "sk-or-unrelated");
-		const model = localModel("kiro", "scoped-kiro-model", {
+		// Native Kiro storage is `none`: a row planted under its old login-scoped list is neither peeked for nor read,
+		// and the launch offers Kiro's bundled rows until its own pass.
+		const kiroModel = localModel("kiro", "scoped-kiro-model", {
 			name: "Initial Kiro catalog",
 			api: "kiro-api",
 			baseUrl: "https://q.us-east-1.amazonaws.com",
 			maxTokens: 4096,
 		});
-		const cacheProviderId = resolveModelCacheProviderId("kiro", { apiKey: key });
 		const fingerprint = fingerprintStaticModels([], { authoritative: true });
-		expect(writeModelCache(cacheProviderId, Date.now(), [model], true, fingerprint, cacheDbPath)).toBe("written");
+		const kiroCacheId = resolveModelCacheProviderId("kiro", { apiKey: kiroKey });
+		expect(writeModelCache(kiroCacheId, Date.now(), [kiroModel], true, fingerprint, cacheDbPath)).toBe("written");
 		const peek = vi.spyOn(authStorage.keys, "peek");
 		const fetchMock = vi.fn(async () => new Response(null, { status: 500 }));
 		const registry = newRegistry(fetchMock);
 		const hydrate = registry.createStartupModelCacheHydrator();
 		await Promise.all([hydrate(new Set(["GitHub-Copilot"])), hydrate(new Set(["github-copilot", "Kiro"]))]);
 
-		expect(peek.mock.calls.map(([providerId]) => providerId).sort()).toEqual(["github-copilot", "kiro"]);
-		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
-		expect(registry.getProviderDiscoveryState("kiro")?.status).toBe("cached");
+		expect(peek.mock.calls.map(([providerId]) => providerId).sort()).toEqual(["github-copilot"]);
+		expect(registry.find("kiro", kiroModel.id)).toBeUndefined();
+		expect(registry.getProviderDiscoveryState("kiro")?.status).not.toBe("cached");
 		const base = getBundledModel("github-copilot", "gpt-5.6-sol");
 		if (!base) throw new Error("Expected a bundled Copilot model");
+		const copilotCacheId = (apiKey: string) => resolveModelCacheProviderId("github-copilot", { apiKey });
+		const writeCopilot = (apiKey: string, id: string) =>
+			writeModelCache(
+				copilotCacheId(apiKey),
+				Date.now(),
+				[{ ...base, id, requestModelId: base.id }],
+				true,
+				"",
+				cacheDbPath,
+				[base],
+			);
 		const copilotId = "scoped-copilot-model";
 		expect(registry.find("github-copilot", copilotId)).toBeUndefined();
-		writeModelCache(
-			resolveModelCacheProviderId("github-copilot", { apiKey: "gho_copilot" }),
-			Date.now(),
-			[{ ...base, id: copilotId, requestModelId: base.id }],
-			true,
-			"",
-			cacheDbPath,
-			[base],
-		);
+		writeCopilot("gho_copilot", copilotId);
 		await hydrate(new Set(["github-copilot"]));
 		expect(registry.find("github-copilot", copilotId)?.name).toBe(base.name);
 
 		// An independent SQLite writer can replace the row without changing our auth/config
 		// or going through this process's model-cache invalidation.
+		const rewrittenId = "rewritten-copilot-model";
 		const db = new Database(cacheDbPath);
 		try {
 			db.run("UPDATE model_cache SET models = replace(models, ?, ?) WHERE provider_id = ?", [
-				model.name,
-				"Rewritten Kiro catalog",
-				cacheProviderId,
+				copilotId,
+				rewrittenId,
+				copilotCacheId("gho_copilot"),
 			]);
 		} finally {
 			db.close();
 		}
-		const kiroOnly = new Set(["kiro"]);
+		const copilotOnly = new Set(["github-copilot"]);
 		peek.mockClear();
-		await hydrate(kiroOnly);
+		await hydrate(copilotOnly);
 		expect(peek).toHaveBeenCalledTimes(1);
-		expect(registry.find("kiro", model.id)?.name).toBe(model.name);
+		expect(registry.find("github-copilot", copilotId)?.name).toBe(base.name);
+		expect(registry.find("github-copilot", rewrittenId)).toBeUndefined();
 
-		await registry.hydrateCredentialScopedModelCaches(kiroOnly);
-		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
+		await registry.hydrateCredentialScopedModelCaches(copilotOnly);
+		expect(registry.find("github-copilot", rewrittenId)?.name).toBe(base.name);
 		// A normal refresh superseded the launch's state; cache this hit for the launch again
 		// and check the next call actually validates the key.
-		await hydrate(kiroOnly);
+		await hydrate(copilotOnly);
 
-		const rotatedKey = encodeKiroCredential({ kind: "api_key", token: "ksk_rotated", region: "us-east-1" });
-		const rotatedCacheId = resolveModelCacheProviderId("kiro", { apiKey: rotatedKey });
-		const rotated = { ...model, name: "Rotated Kiro catalog" };
-		expect(writeModelCache(rotatedCacheId, Date.now(), [rotated], true, fingerprint, cacheDbPath)).toBe("written");
-		authStorage.keys.setRuntime("kiro", rotatedKey);
+		const rotatedId = "rotated-copilot-model";
+		expect(writeCopilot("gho_rotated", rotatedId)).toBe("written");
+		authStorage.keys.setRuntime("github-copilot", "gho_rotated");
 		peek.mockRejectedValueOnce(new Error("transient peek failure"));
-		await hydrate(kiroOnly);
-		expect(registry.find("kiro", model.id)?.name).toBe("Rewritten Kiro catalog");
-		await hydrate(kiroOnly);
-		expect(registry.find("kiro", model.id)?.name).toBe(rotated.name);
+		await hydrate(copilotOnly);
+		// The key change hid the old key's list at once, and the failed peek named no list to read in its place.
+		expect(registry.find("github-copilot", rewrittenId)).toBeUndefined();
+		expect(registry.find("github-copilot", rotatedId)).toBeUndefined();
+		await hydrate(copilotOnly);
+		expect(registry.find("github-copilot", rotatedId)?.name).toBe(base.name);
+		expect(registry.find("kiro", kiroModel.id)).toBeUndefined();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 

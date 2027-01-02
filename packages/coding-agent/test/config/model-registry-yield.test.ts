@@ -49,17 +49,24 @@ describe("ModelRegistry sliced discovery merge", () => {
 	/**
 	 * Runs one online discovery with `performance.now` advancing `stepMs` per reading (0.25ms spends a
 	 * merge slice's budget every few dozen rows; 0 never does). Counts event-loop turns taken after the
-	 * fetch reported done but before its rows are findable, calling `onMergeTurn` in each.
+	 * registry's merge began but before its rows are findable, calling `onMergeTurn` in each. The merge
+	 * begins at the first clock reading taken by the sliced-work runner: the adapter's own row build and
+	 * cache write read the same clock and slice too, so a count from the fetch's answer would also pass
+	 * with a merge that runs in one turn. A pass lands its state and rows together, so the discovery
+	 * state cannot mark the merge.
 	 */
 	async function discoverBulk(registry: ModelRegistry, stepMs: number, onMergeTurn?: () => void): Promise<number> {
 		let clock = 0;
-		const clockSpy = spyOn(performance, "now").mockImplementation(() => (clock += stepMs));
+		let merging = false;
+		const clockSpy = spyOn(performance, "now").mockImplementation(() => {
+			if (!merging) merging = new Error().stack?.includes("sliced-work") === true;
+			return (clock += stepMs);
+		});
 		let pending = true;
 		let mergeTurns = 0;
 		const turn = () => {
 			if (!pending) return;
-			const fetched = registry.getProviderDiscoveryState(PROVIDER)?.status === "ok";
-			if (fetched && registry.find(PROVIDER, BULK_IDS[0]) === undefined) {
+			if (merging && registry.find(PROVIDER, BULK_IDS[0]) === undefined) {
 				mergeTurns++;
 				onMergeTurn?.();
 			}

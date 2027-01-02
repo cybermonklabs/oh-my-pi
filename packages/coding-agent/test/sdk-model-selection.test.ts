@@ -1314,7 +1314,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	);
 
 	test("refreshes cached llama.cpp vision metadata for the startup default model", async () => {
-		writeCache("llama.cpp", [cachedModel("llama.cpp", "vision-model", "http://127.0.0.1:8080")]);
+		// The stored list is the one llama.cpp's plan names by its routes, not the bare provider id.
+		const planned = authed().modelRegistry;
+		const list = planned.rosterPlan("llama.cpp")[0]?.list;
+		planned.dispose();
+		if (list === undefined) throw new Error("llama.cpp keeps no stored list");
+		writeCache(list, [cachedModel("llama.cpp", "vision-model", "http://127.0.0.1:8080")]);
 		const fetch: FetchImpl = async input => {
 			const url = String(input);
 			if (url === "http://127.0.0.1:8080/models") {

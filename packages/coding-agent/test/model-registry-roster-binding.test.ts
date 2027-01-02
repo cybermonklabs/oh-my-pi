@@ -1220,10 +1220,15 @@ describe("ModelRegistry roster binding", () => {
 				relay: [["codex-relay-only", 272_000]],
 			};
 			let requests = 0;
+			// An account that joins the pool starts a relist of its own; its request waits here so that the old union's
+			// withdrawal is seen before any list of the new set can land.
+			const held = Promise.withResolvers<void>();
+			let holding = false;
 			const fx = await fixture(`codex-cohort-${step}`, async (input, init) => {
 				const request = toRequest(input, init);
 				if (!new URL(request.url).pathname.endsWith("/codex/models")) return new Response("", { status: 404 });
 				requests++;
+				if (holding) await held.promise;
 				const lister = request.url.startsWith(relay) ? "relay" : (request.headers.get("chatgpt-account-id") ?? "");
 				return codexAnswer(lists[lister]);
 			});
@@ -1256,6 +1261,7 @@ describe("ModelRegistry roster binding", () => {
 				mirror: unionOf(lists, first),
 			});
 			requests = 0;
+			holding = true;
 			if (step === "route") {
 				await fx.authStorage.credentials.remove(provider);
 				fx.authStorage.keys.setConfig(provider, "codex-relay-key");
@@ -1281,10 +1287,104 @@ describe("ModelRegistry roster binding", () => {
 			}
 			// Before the new set's pass: nothing of the old union, in the owner and both mirrors.
 			expect(seen()).toEqual({ owner: {}, mirror: {}, late: {} });
+			held.resolve();
 			await owner.refreshProvider(provider, "online");
 			await turns(2);
 			const expected = unionOf(lists, next);
 			expect(seen()).toEqual({ owner: expected, mirror: expected, late: expected });
+			// Oracle: a registry built now offers the same union after its own pass.
+			const fresh = fx.make();
+			await fresh.refreshProvider(provider, "online");
+			await turns(2);
+			expect(offered(fresh)).toEqual(expected);
+		},
+		120_000,
+	);
+
+	// An account that joins a Codex pool whose roster landed moves the roster to the new ordered set: the old union is
+	// withdrawn, and the registry then lists the new set on its own, so the account's models and tiers reach the
+	// session with no explicit refresh. An account that leaves starts no list request: the accounts that remain were
+	// listed already, and the next pass lists them again. If this regresses, a newly pooled account stays untagged
+	// until a restart or an explicit refresh, the old union shows while the relist runs, or each logout asks the
+	// endpoint again.
+	test.each([
+		["a second account joins", "join"],
+		["the first account leaves", "leave"],
+	] as const)(
+		"a Codex pool change lists the new set on its own only when an account joins: %s",
+		async (_title, step) => {
+			const provider = "openai-codex";
+			const lists: Record<string, AccountList> = {
+				"codex-account-a": [
+					["codex-a-only", 272_000],
+					["codex-shared", 200_000],
+				],
+				"codex-account-b": [
+					["codex-b-only", 272_000],
+					["codex-shared", 100_000],
+				],
+			};
+			let requests = 0;
+			// The relist's request waits here until the withdrawal has been checked.
+			const held = Promise.withResolvers<void>();
+			let holding = false;
+			const fx = await fixture(`codex-relist-${step}`, async (input, init) => {
+				const request = toRequest(input, init);
+				if (!new URL(request.url).pathname.endsWith("/codex/models")) return new Response("", { status: 404 });
+				requests++;
+				if (holding) await held.promise;
+				return codexAnswer(lists[request.headers.get("chatgpt-account-id") ?? ""]);
+			});
+			const account = (accountId: string, token = 1) => ({
+				type: "oauth" as const,
+				access: `${accountId}-access-${token}`,
+				refresh: `${accountId}-refresh`,
+				expires: Date.now() + 3_600_000,
+				accountId,
+			});
+			const [a, b] = ["codex-account-a", "codex-account-b"];
+			const first = step === "join" ? [a] : [a, b];
+			const next = step === "join" ? [a, b] : [b];
+			const ids = Object.keys(unionOf(lists, Object.keys(lists)));
+			await fx.authStorage.credentials.set(
+				provider,
+				first.map(id => account(id)),
+			);
+			const owner = fx.make();
+			const mirror = fx.mirrorOf(owner);
+			await owner.refreshProvider(provider, "online");
+			await turns(2);
+			const offered = (registry: ModelRegistry) => offeredWindows(registry, provider, ids);
+			// Control: the first set's pass landed its union.
+			expect(offered(owner)).toEqual(unionOf(lists, first));
+			requests = 0;
+			holding = true;
+			await fx.authStorage.credentials.set(
+				provider,
+				next.map(id => account(id, 2)),
+			);
+			await authSettled(owner);
+			await turns(2);
+			// The old union is withdrawn before any list of the new set lands, in the owner and its mirror.
+			expect({ owner: offered(owner), mirror: offered(mirror) }).toEqual({ owner: {}, mirror: {} });
+			holding = false;
+			held.resolve();
+			const until = async (done: () => boolean) => {
+				for (let turn = 0; turn < 200 && !done(); turn++) await turns(1);
+			};
+			if (step === "leave") {
+				await until(() => requests > 0);
+				expect({ owner: offered(owner), mirror: offered(mirror), requests }).toEqual({
+					owner: {},
+					mirror: {},
+					requests: 0,
+				});
+				return;
+			}
+			const expected = unionOf(lists, next);
+			await until(() => Object.keys(offered(owner)).length > 0);
+			await turns(2);
+			expect({ owner: offered(owner), mirror: offered(mirror) }).toEqual({ owner: expected, mirror: expected });
 			// Oracle: a registry built now offers the same union after its own pass.
 			const fresh = fx.make();
 			await fresh.refreshProvider(provider, "online");
@@ -1332,11 +1432,15 @@ describe("ModelRegistry roster binding", () => {
 				],
 			};
 			let requests = 0;
+			// A login that joins the pool starts a relist of its own; its request waits until the withdrawal is seen.
+			const held = Promise.withResolvers<void>();
+			let holding = false;
 			const fx = await fixture(`kiro-cohort-${step}`, async (input, init) => {
 				const request = toRequest(input, init);
 				const region = /^https:\/\/management\.([a-z0-9-]+)\.kiro\.dev\/$/.exec(request.url)?.[1];
 				if (!region || request.method !== "POST") return new Response("", { status: 404 });
 				requests++;
+				if (holding) await held.promise;
 				const { profileArn } = await jsonBody(request);
 				return kiroAnswer(lists[`${region} ${String(profileArn ?? "")}`]);
 			});
@@ -1359,6 +1463,7 @@ describe("ModelRegistry roster binding", () => {
 				mirror: union(first),
 			});
 			requests = 0;
+			holding = true;
 			await fx.authStorage.credentials.set(
 				provider,
 				next.map(login => kiroCredential(login, 2)),
@@ -1374,6 +1479,7 @@ describe("ModelRegistry roster binding", () => {
 			}
 			// Before the new set's pass: nothing of the old union, in the owner and both mirrors.
 			expect(seen()).toEqual({ owner: {}, mirror: {}, late: {} });
+			held.resolve();
 			await owner.refreshProvider(provider, "online");
 			await turns(2);
 			const expected = union(next);
