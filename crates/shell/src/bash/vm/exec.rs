@@ -2672,7 +2672,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	// The EXIT trap a stage ran as a list with `exiting` ended goes with
 	// the stage's frame ([`InlineStage::Trapped`]).
 	if f.kind == FrameKind::Stage {
-		spend_trapped_stage(root, store, vp);
+		let _ = spend_trapped_stage;
 	}
 	let keep = vp.frames.len();
 	close_procsubs(vp, keep);
