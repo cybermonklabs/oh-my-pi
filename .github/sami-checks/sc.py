@@ -164,8 +164,11 @@ TS_NATIVE = (
 # be one a row runs, so that a suite a rebase brings is not left unrun. What a mode of the runner runs
 # is read from its own --dry-run in the tree, with the pool width upstream's jobs give it
 # (TS_RUNNER_ENV), and never from its source; the modes, and the rest of CI that decides which tests
-# run, are what TS_DRIFT_PIN records (sc.py ts-drift-pin), read from the tool's checkout: the tree's
-# own copy, at TS_DRIFT_PIN_PATH, is no part of the surface it records.
+# run, are what TS_DRIFT_PIN records (sc.py ts-drift-pin). ts-drift reads the pin of the tree under
+# test (ts_drift_tree, tree_list: its copy at TS_DRIFT_PIN_PATH, else the tool's, as for a tree from
+# before the pin), as its reviews are of that tree's CI surface: a dispatch of another commit is
+# judged by that commit's reviews, not the dispatched ref's. The pin is no part of the surface it
+# records.
 TS_DRIFT_UNIT = "upstream's TS lists"
 TS_RUNNER = "scripts/ci-test-ts.ts"
 TS_RUNNER_ENV = {"OMP_TEST_CONCURRENCY": "4"}
@@ -13844,6 +13847,24 @@ def selftest_in(d):
     check("ts-drift: the runner runs as `bun scripts/ci-test-ts.ts MODE --dry-run` in the tree with a pool of 4; no bun reads UNKNOWN",
           (ran, not_ran[0], ts_runner_suites(*not_ran)[1].startswith("it could not be started: ")),
           ((3, f"{os.path.realpath(dtree)}|{TS_RUNNER} workspace --dry-run|4\n", ""), None, True))
+    # ts-drift reads the pin of the tree under test (ts_drift_tree), the gate's only for a tree without
+    # one: with the tree's copy of the pin it is that pin's result; with a tree's pin that records
+    # nothing, not the gate's pin's; with none, the gate's.
+    def drift_tree(t):
+        return ts_drift_tree(t, lambda tree, mode: base_runs.get(mode, (1, "", f"error: Unknown mode {mode}")))
+
+    made(dtree)
+    tree_pin = os.path.join(dtree, TS_DRIFT_PIN_PATH)
+    os.makedirs(os.path.dirname(tree_pin), exist_ok=True)
+    shutil.copy(pin, tree_pin)
+    r = drift_tree(dtree)
+    check("ts-drift: the tree's own pin is the one read",
+          (r["status"], r["note"]), (drift(dtree, pin_path=tree_pin)[0]["status"], "pin: the tree's; " + drift(dtree, pin_path=tree_pin)[0]["note"]))
+    open(tree_pin, "w").write('{"modes": ["workspace"], "files": [], "sites": []}\n')
+    check("ts-drift: a tree's pin that records nothing is read, not the gate's",
+          (drift_tree(dtree)["status"], drift_tree(dtree)["status"] == drift(dtree, pin_path=tree_pin)[0]["status"]), ("UNKNOWN", True))
+    os.remove(tree_pin)
+    check("ts-drift: a tree without a pin takes the gate's", drift_tree(dtree)["note"].split("; ")[0], "pin: the gate's")
     exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
     check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
           ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
@@ -19552,6 +19573,15 @@ def ts_drift(tree, runner=ts_runner_output, pin_path=TS_DRIFT_PIN):
                   failures=fails, note=note)
 
 
+def ts_drift_tree(tree, runner=ts_runner_output):
+    """ts_drift on TREE against TREE's own pin (tree_list: the gate's for a tree without one), with the
+    pin it read named first in its note."""
+    pin_path, whose = tree_list(TS_DRIFT_PIN, tree)
+    r = ts_drift(tree, runner, pin_path)
+    r["note"] = f"pin: {whose}; {r['note']}"
+    return r
+
+
 def plant_ts(row, tree):
     """The ts-small or ts-native row's plant (TS_PLANT_TEST) in each bun unit of the row: at the end of
     the first test file its arguments name, else in a new file in the first directory they name (the
@@ -19631,7 +19661,7 @@ def main(argv):
         cmd_ts_units(TS_NATIVE)
     elif c == "ts-drift":
         tree, = a
-        print(json.dumps(ts_drift(tree)))
+        print(json.dumps(ts_drift_tree(tree)))
     elif c == "ts-drift-pin":
         cmd_ts_drift_pin(a[0], a[1:])
     elif c == "libtest":
