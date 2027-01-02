@@ -45,6 +45,11 @@ const CONTEXT_MODE_TOOL_NAME = "ctx_execute";
 export const BOUNDED_GUIDANCE_TOOL_COUNT = 65;
 /** Gives the default tool a schema whose rendered docs exceed the per-device prompt cap. */
 export const OVERSIZED_SCHEMA_MODE = "--oversized-schema";
+/** Set (to any value): the server also declares resources and serves {@link RESOURCE_URI}. */
+export const RESOURCES_ENV = "OMP_TEST_MCP_RESOURCES";
+/** The one resource a server under {@link RESOURCES_ENV} advertises, and its text. */
+export const RESOURCE_URI = "review://catalog/item";
+export const RESOURCE_TEXT = "resource read succeeded";
 
 function defaultInputSchema(): Record<string, unknown> {
 	if (!process.argv.includes(OVERSIZED_SCHEMA_MODE)) {
@@ -73,9 +78,9 @@ function buildResult(method: string): Record<string, unknown> {
 			return {
 				protocolVersion: "2025-03-26",
 				serverInfo: { name: "instr-fixture", version: "1.0.0" },
-				// Declare only the tools capability so the client never probes
-				// resources/list or prompts/list — keeps the fixture minimal.
-				capabilities: { tools: {} },
+				// Declare only the tools capability (and resources under RESOURCES_ENV) so the
+				// client never probes prompts/list — keeps the fixture minimal.
+				capabilities: process.env[RESOURCES_ENV] ? { tools: {}, resources: {} } : { tools: {} },
 				...(contextModeWithoutInstructions ? {} : { instructions: serverInstructions() }),
 			};
 		case "tools/list": {
@@ -99,6 +104,12 @@ function buildResult(method: string): Record<string, unknown> {
 					];
 			return { tools };
 		}
+		case "resources/list":
+			return { resources: [{ uri: RESOURCE_URI, name: "Review resource", mimeType: "text/plain" }] };
+		case "resources/templates/list":
+			return { resourceTemplates: [] };
+		case "resources/read":
+			return { contents: [{ uri: RESOURCE_URI, mimeType: "text/plain", text: RESOURCE_TEXT }] };
 		case "tools/call":
 			return { content: [{ type: "text", text: TOOL_RESULT }], isError: false };
 		default:

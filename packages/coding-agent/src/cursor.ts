@@ -84,7 +84,8 @@ type CursorBridgeTool = AgentTool<any, any, any>;
  * and its advisors share one set of connections.
  */
 export interface CursorMcpResourceAdapter {
-	serverNames(): string[];
+	/** Async: on a subagent worker the frame arrives mid-turn, where a blocking read of main would hold the thread. */
+	serverNames(): Promise<string[]>;
 	getServerResources(
 		name: string,
 	): Promise<{ resources: { uri: string; name?: string; description?: string; mimeType?: string }[] } | undefined>;
@@ -1084,7 +1085,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async listMcpResources({ server }: { server?: string }): Promise<CursorMcpResource[]> {
 		const mcp = this.options.mcpResources;
 		if (!mcp) return [];
-		const names = server ? [server] : mcp.serverNames();
+		const names = server ? [server] : await mcp.serverNames();
 		// Concurrently: each name may block on that server's first catalog load,
 		// and a slow server should not delay the rest of the listing.
 		const catalogs = await Promise.all(names.map(async name => [name, await mcp.getServerResources(name)] as const));
