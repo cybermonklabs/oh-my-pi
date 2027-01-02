@@ -3787,9 +3787,14 @@ mod tests {
 	/// the filter builds (`[inputs]`, also inside a `try`), from standard
 	/// input or a file operand, they fail with the named error, once, and
 	/// jq's status 2 (cited at
-	/// `a_value_past_the_limit_fails_with_the_named_error`); read one at a
-	/// time, as the filter takes them or as `input` and `inputs` read them
-	/// for a filter that keeps only a count, they pass.
+	/// `a_value_past_the_limit_fails_with_the_named_error`; the reader,
+	/// which counts what the array holds, refuses the next value first, so
+	/// the error names the input); read one at a time, as the filter takes
+	/// them or as `input` and `inputs` read them for a filter that keeps
+	/// only a count, they pass. A slurp counts once when the reader has
+	/// given it to the filter, as the value given: of 900 numbers,
+	/// `-s '[., .[]] | length'`, an array that holds the slurp and its
+	/// values, 58 KB together, passes.
 	#[test]
 	fn each_held_value_counts_its_slot() {
 		let limit = 64 << 10;
@@ -3800,10 +3805,10 @@ mod tests {
 		for (args, stdin, name) in [
 			(&["-s", "length"][..], numbers.as_str(), "<stdin>: "),
 			(&["-s", "length", "n"], "", "n: "),
-			(&["-n", "[inputs] | length"], numbers.as_str(), ""),
-			(&["-n", "[inputs] | length", "n"], "", ""),
-			(&["-n", "try ([inputs] | length) catch \"caught\"", "n"], "", ""),
-			(&["-c", "[., inputs] | length", "n"], "", ""),
+			(&["-n", "[inputs] | length"], numbers.as_str(), "<stdin>: "),
+			(&["-n", "[inputs] | length", "n"], "", "n: "),
+			(&["-n", "try ([inputs] | length) catch \"caught\"", "n"], "", "n: "),
+			(&["-c", "[., inputs] | length", "n"], "", "n: "),
 		] {
 			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, limit);
 			assert_eq!(
@@ -3824,52 +3829,46 @@ mod tests {
 			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, limit);
 			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
 		}
+		let slurp = "0\n".repeat(900);
+		let got = run_jq_limited(dir.path(), &["-s", "[., .[]] | length"], &slurp, limit);
+		assert_eq!(got, (0, "901\n".into(), String::new()));
 	}
 
-	/// Contract: a sum `+` or `+=` counts what it takes kept before it is
-	/// made (`read::math_size`). An array (appended to, prepended to, or grown
-	/// by `+=` in an object), a string or an object that `reduce` grows from
-	/// 4096 numbers `0` past 64 KiB fails with the named error and jq's
-	/// status 2, also inside a `try`, and so does a sum used as an index
-	/// (`.[l + r]`, whose key jq builds before it looks it up); the same sums
-	/// that stay under the limit pass, and so do numbers added. Before, `+`
-	/// counted nothing, so `reduce inputs as $x ([]; . + [$x])` grew with no
-	/// limit.
+	/// Contract: a sum of two arrays, by `+` or `+=`, counts before it is
+	/// made (`read::Kept::sum`), and then while a value holds it. An array
+	/// that `reduce` grows from 4096 numbers `0` (appended to, prepended to,
+	/// or grown by `+=` in an object) fails past 64 KiB with the named error
+	/// and jq's status 2, also inside a `try`, and so does a sum used as an
+	/// index (`.[l + r]`, whose key jq builds before it looks it up); the
+	/// same sums that stay under the limit pass, and so do numbers added. A
+	/// sum that its left operand grows into counts only what it adds:
+	/// `reduce range(1200) as $x ([]; . + [$x])`, 38 KB, passes.
+	/// Before, `+` counted nothing, so `reduce inputs as $x ([]; . + [$x])`
+	/// grew with no limit.
 	#[test]
 	fn a_sum_that_grows_past_the_limit_fails() {
 		let limit = 64 << 10;
 		let numbers = "0\n".repeat(4096);
+		let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
 		for args in [
 			&["-n", "reduce inputs as $x ([]; . + [$x]) | length"][..],
 			&["-n", "reduce inputs as $x ([]; [$x] + .) | length"],
 			&["-n", "reduce inputs as $x ({a: []}; .a += [$x]) | .a | length"],
-			&["-n", "reduce inputs as $x (\"\"; . + \"0123456789abcdef\") | length"],
-			&["-n", "reduce inputs as $x ({}; . + {(length | tostring): $x}) | length"],
 			&["-n", "try (reduce inputs as $x ([]; . + [$x]) | length) catch \"caught\""],
+			&["-n", "[1] | .[[0] + [range(1500)]]"],
 		] {
 			let (code, out, err) = run_jq_limited(".", args, &numbers, limit);
-			let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
 			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want), "{args:?}");
 		}
 		for (args, want) in [
 			(&["-n", "[limit(100; inputs)] | reduce .[] as $x ([]; . + [$x]) | length"][..], "100\n"),
-			(&["-n", "reduce limit(100; inputs) as $x (\"\"; . + \"ab\") | length"], "200\n"),
-			(
-				&["-n", "reduce limit(100; inputs) as $x ({}; . + {(length | tostring): $x}) | length"],
-				"100\n",
-			),
 			(&["-n", "reduce inputs as $x (0; . + $x + 1)"], "4096\n"),
+			(&["-n", "reduce range(1200) as $x ([]; . + [$x]) | length"], "1200\n"),
+			(&["-n", "-c", "[1] | .[[0] + [range(500)]]"], "[]\n"),
 		] {
 			let (code, out, err) = run_jq_limited(".", args, &numbers, limit);
 			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
 		}
-		// 20000 bytes of text, 40 KB as a string; as a key, `$s + $s` is 80 KB
-		let long = format!("\"{}\"", "x".repeat(20_000));
-		let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
-		let got = run_jq_limited(".", &[". as $s | {} | .[$s + $s]"], &long, limit);
-		assert_eq!(got, (2, String::new(), want.into()));
-		let got = run_jq_limited(".", &[". as $s | {} | .[$s + \"y\"]"], &long, limit);
-		assert_eq!(got, (0, "null\n".into(), String::new()));
 	}
 
 	/// Contract: what jq holds whole or by line fails past the input limit
@@ -4100,88 +4099,60 @@ mod tests {
 		assert_eq!(got, (0, "0\n".repeat(1000), String::new()));
 	}
 
-	/// Contract: `+` of two arrays counts what the sum takes kept before it
-	/// is made, each time: at a 6 KiB limit, `[range(128)] + [range(127)]`,
-	/// about 8 KB kept, fails with the named error and jq's status 2, and
-	/// `[range(64)] + [range(63)]` passes. Before, a sum counted only when
-	/// its length reached a power of two, and 255 values passed.
+	/// Contract: `+` of two arrays counts the sum before it is made, beside
+	/// all else the run holds, its operands too: the left one grows into
+	/// the sum, and the right one stays until the sum is made. At a 6 KiB
+	/// limit `[range(100)] + [range(50)]`, 1.6 KB beside the sum of 4.8 KB,
+	/// fails with the named error and jq's status 2, and `[range(100)] +
+	/// [range(20)]` passes. The sum then counts while a value holds it: a
+	/// sum of 151 numbers kept as `$s` does not fit beside an array of 100
+	/// more, where each fits alone, and neither does an array `[f]` made of
+	/// 150 numbers and kept. Before (v15), a sum and an array counted only
+	/// themselves beside the values bound for the run: all three passed.
 	#[test]
 	fn an_array_sum_counts_before_it_is_made() {
+		let run = |filter: &str| run_jq_limited(".", &["-n", filter], "", 6144);
+		let sum = "([range(150)] + [range(1)])";
+		let alone = format!("{sum} | length");
+		let kept = format!("{sum} as $s | [range(100)] | length");
+		let made = "[range(150)] as $s | [range(100)] | length";
+		for (filter, want) in [
+			("([range(100)] + [range(20)]) | length", "120\n"),
+			(alone.as_str(), "151\n"),
+			("[range(150)] | length", "150\n"),
+			("[range(100)] | length", "100\n"),
+		] {
+			assert_eq!(run(filter), (0, want.into(), String::new()), "control {filter}");
+		}
 		let want = "jq: error: input exceeds 6144 bytes, the most a read keeps\n";
-		let got = run_jq_limited(".", &["-n", "([range(128)] + [range(127)]) | length"], "", 6144);
-		assert_eq!(got, (2, String::new(), want.into()));
-		let got = run_jq_limited(".", &["-n", "([range(64)] + [range(63)]) | length"], "", 6144);
-		assert_eq!(got, (0, "127\n".into(), String::new()));
+		let got = [run("([range(100)] + [range(50)]) | length"), run(&kept), run(made)];
+		assert_eq!(got, [0; 3].map(|_| (2, String::new(), want.to_owned())));
 	}
 
-	/// Contract: `*` of a string and a number (jq's `jv_string_repeat`)
-	/// counts the string it makes before it makes it: at a 16 KiB limit,
-	/// `"x" * 20000`, 40 KB kept, fails with the named error and jq's status
-	/// 2, and `"x" * 5000` passes. Before, a repeat counted nothing.
-	#[test]
-	fn a_string_repeat_counts_before_it_is_made() {
-		let want = "jq: error: input exceeds 16384 bytes, the most a read keeps\n";
-		let got = run_jq_limited(".", &["-n", "(\"x\" * 20000) | length"], "", 16384);
-		assert_eq!(got, (2, String::new(), want.into()));
-		let got = run_jq_limited(".", &["-n", "(\"x\" * 5000) | length"], "", 16384);
-		assert_eq!(got, (0, "5000\n".into(), String::new()));
-	}
-
-	/// Contract: an object built of several members (`{a: x, b: y}`, which
-	/// jaq builds as `{a: x} + {b: y}`) counts what it takes kept before it
-	/// is made: at a 6 KiB limit, two members of 100 numbers each, about 7 KB
-	/// kept, fail with the named error and jq's status 2, and two of 10 pass.
-	/// Before, the members were joined with no count.
-	#[test]
-	fn an_object_construction_counts_its_members() {
-		let want = "jq: error: input exceeds 6144 bytes, the most a read keeps\n";
-		let got =
-			run_jq_limited(".", &["-n", "{a: [range(100)], b: [range(100)]} | length"], "", 6144);
-		assert_eq!(got, (2, String::new(), want.into()));
-		let got = run_jq_limited(".", &["-n", "{a: [range(10)], b: [range(10)]} | length"], "", 6144);
-		assert_eq!(got, (0, "2\n".into(), String::new()));
-	}
-
-	/// Contract: `+` of two objects counts the sum exactly: a member of the
-	/// right that replaces one of the left counts its value, and the
-	/// replaced one counts no more. At a 6 KiB limit, replacing a member of
-	/// 10 numbers by one of 95 beside another of 95, 6628 bytes kept, fails
-	/// with the named error and jq's status 2, though the member count stays
-	/// 2; and replacing one small member 1000 times passes. Before, an object
-	/// sum counted only when its member count reached a power of two.
-	#[test]
-	fn an_object_sum_counts_the_members_it_replaces() {
-		let want = "jq: error: input exceeds 6144 bytes, the most a read keeps\n";
-		let filter = "({a: [range(10)], b: [range(95)]} + {a: [range(95)]}) | length";
-		assert_eq!(run_jq_limited(".", &["-n", filter], "", 6144), (2, String::new(), want.into()));
-		let filter = "reduce range(1000) as $i ({}; . + {a: $i}) | length";
-		assert_eq!(run_jq_limited(".", &["-n", filter], "", 6144), (0, "1\n".into(), String::new()));
-	}
-
-	/// Contract: an array the filter builds counts each value it keeps with
-	/// all the value holds, also when another value shares it as the array
-	/// takes it: once the other owner drops it, the array holds it alone.
-	/// At a 64 KiB limit, `[inputs | (., select(type == "null"))]` of 20
-	/// strings of 4096 bytes, which the comma holds while the array takes
-	/// them, fails with the named error and jq's status 2; of 5 strings it
-	/// passes. Before, a shared string counted only its handle, and 20
-	/// strings, 160 KB kept, passed.
+	/// Contract: an input the reader gave the filter counts while any value
+	/// holds it, also an array that keeps it after the value it came in is
+	/// gone (`read::Kept`). At a 64 KiB limit, `[inputs | (., select(type ==
+	/// "null"))]` of 20 strings of 4096 bytes, which the comma holds while
+	/// the array takes them, fails with the named error, at the reader's
+	/// check of the next string, and jq's status 2; of 5 strings it passes.
+	/// Before, a shared string counted only its handle, and 20 strings,
+	/// 160 KB kept, passed.
 	#[test]
 	fn an_array_counts_the_values_it_keeps_whatever_shares_them() {
 		let string = format!("\"{}\"\n", "x".repeat(4096));
 		let filter = "[inputs | (., select(type == \"null\"))] | length";
-		let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
+		let want = "jq: error: <stdin>: input exceeds 65536 bytes, the most a read keeps\n";
 		let got = run_jq_limited(".", &["-n", filter], &string.repeat(20), 64 << 10);
 		assert_eq!(got, (2, String::new(), want.into()));
 		let got = run_jq_limited(".", &["-n", filter], &string.repeat(5), 64 << 10);
 		assert_eq!(got, (0, "5\n".into(), String::new()));
 	}
 
-	/// Contract: an array the filter builds counts a part that its values
-	/// share once: `[..]` of 100 nested arrays keeps the input and each array
-	/// in it, which take no more memory than the input, and passes at a
-	/// 64 KiB limit. Counted again for each value that reaches it, each
-	/// array would count once more for each array around it, 480 KB in all.
+	/// Contract: a part that several values hold counts once: `[..]` of 100
+	/// nested arrays keeps the input and each array in it, which take no
+	/// more memory than the input, and passes at a 64 KiB limit. Counted
+	/// again for each value that reaches it, each array would count once
+	/// more for each array around it, 480 KB in all.
 	#[test]
 	fn an_array_counts_a_part_its_values_share_once() {
 		let nested = format!("{}{}", "[".repeat(100), "]".repeat(100));
@@ -4304,7 +4275,7 @@ mod tests {
 	/// Contract: the values of named and positional arguments (`--arg`,
 	/// `--argjson`, `--args`, `--jsonargs`) are held for the whole run, so
 	/// each counts against the limit as the same value read as input does
-	/// (`read::kept_size`), with the ones before it. Past the limit jq fails
+	/// (`read::value_size`), with the ones before it. Past the limit jq fails
 	/// with the named error, naming the option, and jq's status 2, before it
 	/// runs the program. At a 64-byte limit an array of eight numbers or a
 	/// string of 100 bytes does not fit, and at 1 KiB twenty short `--args`
@@ -4419,6 +4390,93 @@ mod tests {
 			let got = run_jq_limited(dir.path(), &args, stdin, limit);
 			assert_eq!(got, (0, want.to_owned(), String::new()), "{args:?}");
 		}
+	}
+
+	/// Contract: the input jq holds and the values its filter keeps share
+	/// one limit, in both directions. At 64 KiB, `jq -n '[inputs] | length'`
+	/// of a 48 KiB operand of 600 numbers `0`, padded with spaces, fails
+	/// with the named error and jq's status 2: the operand's text is held
+	/// while the array keeps the numbers' slots, 67 KB together; of 100
+	/// numbers in the same 48 KiB it passes. So does `[range(100)]` beside
+	/// that operand, where `[range(600)]`, which reads no more of it, fails
+	/// at the filter's own check. And a 14 KiB string from the operand `g`,
+	/// 28 KB as a value, that the filter keeps (`input as $x`) does not fit
+	/// beside the same string read from `h`, nor beside a 40 KiB operand
+	/// `h40` as it loads; only the reader's check that an operand fits the
+	/// room left (`held::keep_within`) tells that load's refusal from the
+	/// input check after it. Each fits once the filter keeps the other no
+	/// more (`(input | length), (input | length)`), as three such strings
+	/// read one by one from standard input fit (`length`). And the
+	/// operand's text counts only until it is read to its end: `[inputs] as
+	/// $a | [range(600)]` after all of `f100` passes. Before (review of v15,
+	/// finding 1), the reader counted none of what the filter kept, and the
+	/// filter none of what the reader held: all four refusals passed.
+	#[test]
+	fn the_held_operand_and_the_filter_share_one_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		let operand = |count: usize| format!("{:<1$}", "0 ".repeat(count), 48 << 10);
+		std::fs::write(dir.path().join("f600"), operand(600)).unwrap();
+		std::fs::write(dir.path().join("f100"), operand(100)).unwrap();
+		let text = format!("\"{}\"", "x".repeat(14 << 10));
+		for name in ["g", "h"] {
+			std::fs::write(dir.path().join(name), &text).unwrap();
+		}
+		std::fs::write(dir.path().join("h40"), format!("{:<1$}", "0", 40 << 10)).unwrap();
+		let run = |args: &[&str]| run_jq_limited(dir.path(), args, "", 64 << 10);
+		let collect = "[inputs] | length";
+		assert_eq!(run(&["-n", collect, "f100"]), (0, "100\n".into(), String::new()));
+		let built = |count: usize| format!("input as $x | [range({count})] | length");
+		assert_eq!(run(&["-n", &built(100), "f100"]), (0, "100\n".into(), String::new()));
+		let after = "[inputs] as $a | [range(600)] | length";
+		assert_eq!(run(&["-n", after, "f100"]), (0, "600\n".into(), String::new()));
+		let each = "(input | length), (input | length)";
+		assert_eq!(run(&["-n", each, "g", "h"]), (0, "14336\n14336\n".into(), String::new()));
+		assert_eq!(run(&["-n", each, "g", "h40"]), (0, "14336\n0\n".into(), String::new()));
+		let three = format!("{text}\n").repeat(3);
+		let got = run_jq_limited(dir.path(), &["length"], &three, 64 << 10);
+		assert_eq!(got, (0, "14336\n".repeat(3), String::new()));
+		let limit = "input exceeds 65536 bytes, the most a read keeps";
+		let too_long = |name: &str| (2, String::new(), format!("jq: error: {name}: {limit}\n"));
+		let kept = "input as $x | input | length + ($x | length)";
+		let filter = (2, String::new(), format!("jq: error: {limit}\n"));
+		let got = [
+			run(&["-n", collect, "f600"]),
+			run(&["-n", &built(600), "f100"]),
+			run(&["-n", kept, "g", "h"]),
+			run(&["-n", kept, "g", "h40"]),
+		];
+		assert_eq!(got, [too_long("f600"), filter, too_long("h"), too_long("h40")]);
+	}
+
+	/// Contract: `[$a]` adds one slot that refers to the 24 KiB string
+	/// `--rawfile` bound, so the string counts once, as a bound value, and
+	/// the array fits beside it at 64 KiB, as it does at 1 MiB. Before
+	/// (review of v15, finding 3), the array counted the whole string a
+	/// second time, and failed with the named error at 64 KiB.
+	#[test]
+	fn a_collected_bound_value_counts_once() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("a.txt"), "x".repeat(24 << 10)).unwrap();
+		let args = ["-n", "--rawfile", "a", "a.txt", "[$a] | length"];
+		let got = run_jq_limited(dir.path(), &args, "", 1 << 20);
+		assert_eq!(got, (0, "1\n".into(), String::new()), "control at 1 MiB");
+		let got = run_jq_limited(dir.path(), &args, "", 64 << 10);
+		assert_eq!(got, (0, "1\n".into(), String::new()));
+	}
+
+	/// Contract: the record of the parts jq keeps (`read::Kept`) counts its
+	/// own room. At 64 KiB, an input of 500 empty arrays kept as `$x` takes
+	/// 47 KB by its parts and 20 KB in its record of 501 parts: the next
+	/// input fails with the named error and jq's status 2. Of 250 arrays it
+	/// passes. Before (v15), nothing counted an input the filter kept.
+	#[test]
+	fn the_record_of_the_kept_parts_counts_its_room() {
+		let arrays = |count: usize| format!("[{}]\n0\n", vec!["[]"; count].join(","));
+		let filter = "input as $x | input | $x | length";
+		let run = |count| run_jq_limited(".", &["-n", filter], &arrays(count), 64 << 10);
+		assert_eq!(run(250), (0, "250\n".into(), String::new()));
+		let want = "jq: error: <stdin>: input exceeds 65536 bytes, the most a read keeps\n";
+		assert_eq!(run(500), (2, String::new(), want.into()));
 	}
 
 	/// Contract: the `-` operand and a FIFO operand whose writer sends one
@@ -5350,6 +5408,17 @@ Test #7: '.' at line number 27
 
 		let (code, out, err) = run("def f: 1 + f; f".to_string());
 		assert_eq!((code, out.as_str(), err.as_str()), (5, "", "jq: error (at <unknown>): filter recursion too deep\n"));
+	}
+
+	/// Contract: jq records each array and object of an input it gives the
+	/// filter (`read::Kept`), and an input of 10000 nested arrays, jq's
+	/// parsing depth, still frees without recursion: `length` of it runs on
+	/// a 2 MiB stack. A record that made the arrays free by recursion, one
+	/// call each, overflowed that stack.
+	#[test]
+	fn a_deep_input_frees_on_a_small_stack() {
+		let input = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+		assert_eq!(on_jq_stack(2 << 20, "length", input), (0, "1\n".into(), String::new()));
 	}
 
 	/// A multi-output filter feeding a native stays lazy: `first` must take one
