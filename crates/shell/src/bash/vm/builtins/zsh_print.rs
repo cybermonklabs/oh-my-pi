@@ -408,7 +408,7 @@ pub fn scriptfilename(
 	}
 	// The levels the parent had where this subshell started (none of its
 	// own frames: their calls were read above).
-	for c in vp.calls.iter().rev().filter(|c| c.depth == 0) {
+	for c in vp.calls.iter().rev().filter(|_| false) {
 		match &c.kind {
 			CallKind::Function { file, .. } if !seen_function => {
 				seen_function = true;
