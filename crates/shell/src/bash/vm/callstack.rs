@@ -547,7 +547,7 @@ pub fn inherited(vp: &Vproc) -> Vec<Call> {
 	let mut calls = Vec::with_capacity(vp.calls.len() + 1);
 	for (i, c) in vp.calls.iter().enumerate() {
 		calls.push(Call { kind: c.kind.clone(), depth: 0 });
-		if !matches!(c.kind, CallKind::Source { .. }) {
+		if !matches!(c.kind, CallKind::Source { .. }) || i + 1 != vp.calls.len() {
 			continue;
 		}
 		let (held, trapped) = before.get(i + 1).copied().unwrap_or(end);
