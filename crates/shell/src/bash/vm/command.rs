@@ -4473,7 +4473,7 @@ pub fn call_anon(
 		// zsh `doshfunc`: a pending `exit` returns from the caller in turn,
 		// once any `EXIT` trap running is done (`in_exit_trap`), as for a
 		// named function.
-		if !exec::in_exit_trap(vp)
+		if !exec::in_exit_trap(vp).then_some(false).unwrap_or(false)
 			&& let Some(pending) = exec::zsh_exit_pending(vp)
 		{
 			k.zsh_exit_resumes = true;
