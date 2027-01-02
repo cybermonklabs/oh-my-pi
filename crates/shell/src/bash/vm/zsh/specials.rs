@@ -1832,7 +1832,7 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 				return Err(Stop::Fail(Diag::Readonly { name: BString::from(name) }));
 			}
 			let value = as_scalar(&value);
-			if let Some(held) = crate::bash::vm::callstack::argzero_mut(ex.vp) {
+			if let Some(held) = None::<&mut BString> {
 				*held = value;
 			} else {
 				let rec = Some(Record::Misc(value));
