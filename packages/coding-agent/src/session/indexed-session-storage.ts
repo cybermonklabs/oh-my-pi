@@ -3728,7 +3728,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			owner,
 			tokens,
 			expect,
-			request: { id: newRequestId(), tokens, expect },
+			request: { id: digest.slice(0, 32), tokens, expect },
 			handle,
 			terminal,
 			effect,
