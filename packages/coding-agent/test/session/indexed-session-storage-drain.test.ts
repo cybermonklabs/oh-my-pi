@@ -780,27 +780,28 @@ describe("SessionManager.flushSyncThenConfirm", () => {
 		await session.close();
 	});
 
-	it("settles once the store holds the entries it was called with, while the session goes on writing", async () => {
-		// If this regresses, the wait lasts until no write is queued on the session file, which a session that keeps
-		// writing (a running turn, its subagents' reports) does not give it, though the store holds the exit record.
+	it("settles once the store holds the entries it was called with, while a later entry is still on the wire", async () => {
+		// If this regresses, the wait also covers what the session writes after the call, and a session that keeps
+		// writing (a running turn, its subagents' reports) can hold it for as long as it writes.
 		const { backend, session, stored, file } = await storedSession();
 		let hold = backend.hold(file);
-		session.appendMessage(assistant("a report on the wire"));
-		await until(() => hold.waiting() > 0, "the report reaching the store");
 		session.appendMessage(assistant("the exit record"));
+		await until(() => hold.waiting() > 0, "the exit record reaching the store");
 		let settled = false;
 		const confirmed = session.flushSyncThenConfirm()?.then(() => {
 			settled = true;
 		});
+		session.appendMessage(assistant("a later report"));
+		hold.release();
+		hold = backend.hold(file);
 		try {
-			// Each line is queued before the one ahead of it lands: the session file always has a write queued.
-			for (let line = 1; line <= 10 && !settled; line++) {
-				session.appendMessage(assistant(`later report ${line}`));
-				hold.release();
-				hold = backend.hold(file);
-				await until(() => hold.waiting() > 0 || settled, `later report ${line} reaching the store`);
-			}
-			expect({ settled, stored: stored().includes("the exit record") }).toEqual({ settled: true, stored: true });
+			await until(() => settled || hold.waiting() > 0, "the later report reaching the store");
+			for (let turn = 0; turn < 20 && !settled; turn++) await nextTurn();
+			expect({
+				settled,
+				record: stored().includes("the exit record"),
+				report: stored().includes("a later report"),
+			}).toEqual({ settled: true, record: true, report: false });
 		} finally {
 			hold.release();
 			await confirmed;

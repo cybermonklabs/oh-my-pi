@@ -10042,14 +10042,33 @@ export class SessionManager {
 	}
 
 	/**
+	 * Settle once storage confirmed the first `count` entries of the entry array of `generation`, or once `flushed`
+	 * settles, whichever comes first: a write queued after those entries is not waited for. Rejects when `flushed`
+	 * rejects first. Once the entries are confirmed, a later rejection of `flushed` is about a later write, which the
+	 * persistence log reports.
+	 */
+	async #untilEntriesConfirmed(flushed: Promise<void>, generation: number, count: number): Promise<void> {
+		const settled = flushed.then(() => true);
+		for (;;) {
+			const durable = this.#durable;
+			if (durable?.generation === generation && durable.confirmed >= count) {
+				settled.catch(() => undefined);
+				return;
+			}
+			if (await Promise.race([settled, ...this.#pendingAppendConfirmations])) return;
+		}
+	}
+
+	/**
 	 * {@link flushSync}, then, on a storage that only queues the publish
 	 * (indexed backends such as SQL), the wait for that publish: the promise
-	 * settles once {@link flush} has seen the store take the writes queued on
-	 * the session file when this is called, and rejects when one failed. A write
-	 * queued after the call is not waited for, so a session that keeps writing (a
-	 * running turn, its subagents' reports) does not keep the wait going; at exit
-	 * the store's own exit wait takes those. `undefined` when the synchronous
-	 * flush alone made the session durable (file and memory storage).
+	 * settles once storage confirmed the entries the session had when this is
+	 * called, or once {@link flush} has settled, and rejects when one of those
+	 * entries failed. A write queued after the call is not waited for, so a
+	 * session that keeps writing (a running turn, its subagents' reports) does
+	 * not keep the wait going; at exit the store's own exit wait takes those
+	 * writes. `undefined` when the synchronous flush alone made the session
+	 * durable (file and memory storage).
 	 *
 	 * On such a storage a rewrite queued while this manager's own earlier
 	 * publish is unconfirmed fails the store's size check. That publish's
@@ -10095,7 +10114,7 @@ export class SessionManager {
 					}),
 			);
 		}
-		return flushed.then(() => {
+		return this.#untilEntriesConfirmed(flushed, generation, count).then(() => {
 			if (this.#exclusiveStop) {
 				throw new Error("The session stopped under OMP_SESSION_EXCLUSIVE=1 before storage held its last entries.");
 			}
