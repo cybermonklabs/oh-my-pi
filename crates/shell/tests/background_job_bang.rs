@@ -627,6 +627,82 @@ async fn a_job_that_runs_something_before_exec_is_known_by_its_program() {
 	assert_shell_outputs(&rows).await;
 }
 
+/// The rows below: a job whose command substitution gives the turn back
+/// before its `exec` is known by its program. The turn given back waits
+/// for nothing, so a reader of `$!` waits on, as for the loop rows above;
+/// each substitution ends in a few turns, far less than a scheduler slice.
+/// Each named the job's own (virtual) pid before this change: the turn
+/// was parked as a wait for the read or the `stat` it gave back.
+async fn assert_known_by_its_program(start: &str) {
+	let row = pid_row(start);
+	assert_shell_outputs(&[(row.as_str(), "program\nst=143\n")]).await;
+}
+
+/// A PATH search of 20 names over 16 missing entries gives the turn back
+/// once, at the 256th candidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_searches_path_long_is_known_by_its_program() {
+	let path = (1..=16)
+		.map(|i| format!("/definitely-missing-{i}"))
+		.collect::<Vec<_>>()
+		.join(":");
+	assert_known_by_its_program(&format!(
+		"f() {{ local v=$(PATH='{path}'; type -P {{1..20}}); exec PROG; }}; f"
+	))
+	.await;
+}
+
+/// `read` of 20000 bytes of a character device, one byte a read, gives the
+/// turn back once within its one input part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_reads_long_is_known_by_its_program() {
+	assert_known_by_its_program(
+		"f() { local v=$(read -r -N 20000 x </dev/urandom); exec PROG; }; f",
+	)
+	.await;
+}
+
+/// zsh `read -d é` of 100 `\é` and an `xé` ends an input part at each `\é`
+/// (the probe does not take a two-byte delimiter escaped, as in
+/// `read_runaway::a_read_of_many_parts_gives_the_turn_back`): 101 parts,
+/// and its builtin gives the turn back between them, 6 times.
+#[test]
+fn a_zsh_job_whose_substitution_reads_many_parts_is_known_by_its_program() {
+	let row = format!(
+		r#"Z=$(mktemp); repeat 100 printf %s '\é' >> "$Z"; printf %s 'xé' >> "$Z"; {}; rm "$Z""#,
+		pid_row(r#"f() { local v=$(export LC_ALL=C.UTF-8; read -d é x < "$Z"); exec PROG; }; f"#)
+	);
+	assert_zsh_outputs(&[(row.as_str(), "program\nst=143\n")]);
+}
+
+/// `select` of 1000 empty replies (a regular file of empty lines) gives
+/// the turn back every 16 of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_selects_on_empty_replies_is_known_by_its_program() {
+	let row = format!(
+		r#"Z=$(mktemp); printf '\n%.0s' {{1..1000}} > "$Z"; {}; rm "$Z""#,
+		pid_row(r#"f() { local v=$(select x in a; do :; done < "$Z" 2>/dev/null); exec PROG; }; f"#)
+	);
+	assert_shell_outputs(&[(row.as_str(), "program\nst=143\n")]).await;
+}
+
+/// `.` of an engine fd that never ends (`/dev/zero`) reads to the input
+/// limit, and gives the turn back on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_sources_an_endless_fd_is_known_by_its_program() {
+	assert_known_by_its_program(
+		"f() { local v=$(. /dev/fd/3 3</dev/zero 2>/dev/null); exec PROG; }; f",
+	)
+	.await;
+}
+
+/// `.` of a file that never ends (`/dev/zero`) reads to the input limit,
+/// and gives the turn back on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_sources_an_endless_file_is_known_by_its_program() {
+	assert_known_by_its_program("f() { local v=$(. /dev/zero 2>/dev/null); exec PROG; }; f").await;
+}
+
 /// Differences from bash, kept on purpose; bash names the program in each.
 /// A function or group job that runs a program before its `exec` (also in
 /// a command substitution, a subshell or a pipeline stage), or reads a

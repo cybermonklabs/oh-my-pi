@@ -1334,12 +1334,13 @@ fn park(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, key: WaitKey, at: u64) 
 /// retry that made no progress. The retry before it made none either, and
 /// the drive loop has not parked since: the vproc spins. A wake that came
 /// late for an earlier wait gives a healthy wait one such retry, so only the
-/// second in a row counts. The mark lives in
+/// second in a row counts. A turn given back ([`WaitKey::Turn`]) made
+/// progress: it is no retry. The mark lives in
 /// [`VprocRare`](super::proc::VprocRare), so a vproc that never retries
 /// carries none.
 #[cfg(any(test, feature = "test-support"))]
 fn count_retry(vp: &mut Vproc, key: &WaitKey) {
-	if vp.blocked.as_ref().is_none_or(|b| b.key != *key) {
+	if *key == WaitKey::Turn || vp.blocked.as_ref().is_none_or(|b| b.key != *key) {
 		if let Some(rare) = vp.rare.as_deref_mut() {
 			rare.retried = None;
 		}
@@ -3807,7 +3808,10 @@ pub fn start_sub(
 	// the command waits for its loop, no later substitution runs a command
 	// (`execute_command_internal` returns at once); each expands to nothing.
 	if vp.pending_break.is_some() {
-		sc.sub = Some(PendingSub::NoFork { capture: Capture::default(), value: false });
+		sc.sub = Some(PendingSub::NoFork {
+			capture: Capture::new(k.engine.config().input_limit),
+			value:   false,
+		});
 		return Flow::Call;
 	}
 	let Sub { unit, entry, form, text, line } = sub;
@@ -3819,7 +3823,14 @@ pub fn start_sub(
 	// `line` is already shifted by this frame, so the difference is the
 	// child's whole shift.
 	let shift = first.saturating_sub(line);
-	let capture = Capture::default();
+	let limit = k.engine.config().input_limit;
+	// `${ cmd; }` and `${| cmd; }` run in this shell: a write past the limit
+	// must not end it as `EPIPE` would ([`Capture::in_shell`]).
+	let capture = if matches!(form, ComsubForm::NoFork | ComsubForm::Value) {
+		Capture::in_shell(limit)
+	} else {
+		Capture::new(limit)
+	};
 	let out = FdRef::mem(capture.clone());
 	// A command substitution runs without `set -e` unless `inherit_errexit`
 	// (on in posix mode) is set.
@@ -4012,7 +4023,7 @@ pub fn start_zsh_sub(
 	if let Some(flow) = fork_failed(k, vp, cx, 1, line) {
 		return flow;
 	}
-	let capture = Capture::default();
+	let capture = Capture::new(k.engine.config().input_limit);
 	let mut fds = vp.fds.clone();
 	fds.set(1, Some(FdRef::mem(capture.clone())));
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
@@ -4338,7 +4349,11 @@ pub fn settle_sub(
 		sc.sub = Some(pending);
 		return None;
 	}
-	let (out, status, value) = match pending {
+	// A capture whose writer passed the input limit holds nothing: the
+	// substitution fails with the limit's message (bash grows its buffer
+	// until the process runs out of memory).
+	let mut passed = None;
+	let (out, mut status, value) = match pending {
 		PendingSub::Fork { vpid, capture } => {
 			let Some(status) = k.proc_collect(cx.store, vpid) else {
 				sc.sub = Some(PendingSub::Fork { vpid, capture });
@@ -4348,11 +4363,15 @@ pub fn settle_sub(
 			// while it read, or once the read was over, as for a job.
 			super::end_held_sigint(k, vp, true);
 			super::end_held_sigint(k, vp, false);
+			passed = capture.passed_limit();
 			// zsh's `readoutput` trims the output itself; `=(…)` keeps it.
 			(capture.take(), status, vp.mode.dialect() == Dialect::Zsh)
 		},
 		// `${| ;}` left its `REPLY` in the capture (`pass_reply`).
-		PendingSub::NoFork { capture, value } => (capture.take(), vp.status, value),
+		PendingSub::NoFork { capture, value } => {
+			passed = capture.passed_limit();
+			(capture.take(), vp.status, value)
+		},
 		// A zsh hook call: its status is logged, the caller's `$?` is back.
 		PendingSub::Here { status } => (Vec::new(), std::mem::replace(&mut vp.status, status), true),
 		// A math function's value goes with its status.
@@ -4363,6 +4382,13 @@ pub fn settle_sub(
 		},
 	};
 	let mut out = out;
+	if let Some(limit) = passed {
+		let line = line_of(vp, 0);
+		k.diag(cx, vp, line, Diag::Usage { msg: probe::limit_message(limit).to_string().into() });
+		if status == 0 {
+			status = 1;
+		}
+	}
 	// zsh keeps NUL bytes (metafied in the word).
 	if out.contains(&0) && vp.mode.dialect() != Dialect::Zsh {
 		out.retain(|&c| c != 0);
