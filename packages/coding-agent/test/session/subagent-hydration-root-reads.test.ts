@@ -6,7 +6,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	registerPersistedSubagents,
+	requirePersistedRoster,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -35,8 +38,8 @@ function pricedTranscript(id: string, cost: number): string {
 		.join("\n")}\n`;
 }
 
-/** A stored root whose session spawned the Vibe child `Child`, with the transcripts of `Child` and the subagent `Worker`. */
-async function storedRootWithChildren(db: LeaseDb): Promise<string> {
+/** A stored root whose session spawned the Vibe child `Child`, with the transcripts of `Child` and of the subagents. */
+async function storedRootWithChildren(db: LeaseDb, workers: readonly string[] = ["Worker"]): Promise<string> {
 	const writer = SessionManager.create(db.dir.join("project"), db.dir.join("sessions", "-project-"), await db.open());
 	writer.appendMessage(userTurn("the user's turn"));
 	writer.appendMessage(createAssistantMessage("the reply"));
@@ -58,10 +61,12 @@ async function storedRootWithChildren(db: LeaseDb): Promise<string> {
 	// Written by a store that claims nothing, as the task tool's transcripts are.
 	const unclaimed = await db.open({ claims: false });
 	await unclaimed.writeText(path.join(file.slice(0, -".jsonl".length), "Child.jsonl"), pricedTranscript("Child", 0));
-	await unclaimed.writeText(
-		path.join(file.slice(0, -".jsonl".length), "Worker.jsonl"),
-		pricedTranscript("Worker", WORKER_COST),
-	);
+	for (const worker of workers) {
+		await unclaimed.writeText(
+			path.join(file.slice(0, -".jsonl".length), `${worker}.jsonl`),
+			pricedTranscript(worker, WORKER_COST),
+		);
+	}
 	await unclaimed.drain();
 	return file;
 }
@@ -178,5 +183,39 @@ it("reads a stored root for a listing when the session this thread runs writes a
 		}).toEqual({ read: true, child: undefined, worker: path.join(file.slice(0, -".jsonl".length), "Worker.jsonl") });
 	} finally {
 		await session.dispose();
+	}
+}, 60_000);
+
+it("reads each subagent transcript's head once when a listing starts while the start's scan runs", async () => {
+	const workers = ["Worker", "Alpha", "Bravo", "Charlie", "Delta", "Echo"];
+	await using db = await openLeaseDb("sqlite", "sqlite");
+	const file = await storedRootWithChildren(db, workers);
+	const storage = await db.open();
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	const session = sessionOn(manager);
+	// The metadata reads: the only scan of a transcript that names a head size.
+	const headReads = new Map<string, number>();
+	const scanLines = storage.scanLines!.bind(storage);
+	vi.spyOn(storage, "scanLines").mockImplementation((read, visit, headBytes) => {
+		if (headBytes !== undefined) headReads.set(path.basename(read), (headReads.get(path.basename(read)) ?? 0) + 1);
+		return scanLines(read, visit, headBytes);
+	});
+	try {
+		await Promise.all([
+			session.hydratePersistedSubagents(),
+			requirePersistedRoster(AgentRegistry.global(), file, storage),
+		]);
+		expect({
+			headReads: Object.fromEntries(headReads),
+			registered: workers.filter(id => AgentRegistry.global().get(id)?.sessionFile !== undefined),
+			cost: session.getSubagentTreeSpend().cost,
+		}).toEqual({
+			headReads: Object.fromEntries(workers.map(id => [`${id}.jsonl`, 1])),
+			registered: workers,
+			cost: expect.closeTo(WORKER_COST * workers.length, 10),
+		});
+	} finally {
+		await session.dispose();
+		for (const id of workers) AgentRegistry.global().unregister(id);
 	}
 }, 60_000);

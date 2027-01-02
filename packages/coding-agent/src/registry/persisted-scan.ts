@@ -40,7 +40,12 @@ import {
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
 } from "./agent-registry";
-import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import {
+	EXTENSION_AGENT_ENTRY,
+	type PersistedScanOptions,
+	queuePersistedScan,
+	sessionFileBelongsToRoot,
+} from "./persisted-agents";
 import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -845,20 +850,25 @@ export async function scanPersistedSubagents(
 		return rootSessionId;
 	};
 	const transcripts: PersistedTranscript[] = [];
-	await registerPersistedSubagentsFromDir(
-		registry,
-		root,
-		options.rootParentId,
-		vibeOwned,
-		readRootSessionId,
-		transcripts,
-		shouldContinue,
-		sessionFile,
-		storage,
-		options.rootParentId !== undefined,
-		options.owned,
-		options.onCopiedRef,
-	);
+	const register = () =>
+		registerPersistedSubagentsFromDir(
+			registry,
+			root,
+			options.rootParentId,
+			vibeOwned,
+			readRootSessionId,
+			transcripts,
+			shouldContinue,
+			sessionFile,
+			storage,
+			options.rootParentId !== undefined,
+			options.owned,
+			options.onCopiedRef,
+		);
+	// A roster listing reads the same heads, and its scans run one at a time in the registry's queue (the listing's
+	// own scan, without history, is already in it): this registration takes its turn there, so whichever of the two
+	// runs second finds the transcripts registered. The history reads below do not wait in the queue.
+	await (hydrateHistory ? queuePersistedScan(registry, register) : register());
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
 	const workers = Array.from({ length: Math.min(4, transcripts.length) }, async () => {

@@ -303,23 +303,16 @@ export async function requirePersistedRoster(
 			if (latch.settled) latches.delete(latchedRoot);
 		}
 	}
-	// Chain the scan body behind any other root's in-flight scan (same-root
-	// calls never reach here: they joined the latch above). The tail always
-	// stores a settled wrapper, so a failed scan settles it and the next root
-	// still proceeds.
+	// Chain the scan body behind any other scan queued on the registry (same-root
+	// roster calls never reach here: they joined the latch above).
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
 		owned: new Map(),
 		stems: storage ? artifactsTreeStems(stem) : [stem],
 	};
-	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
-	const scan = tail.then(() =>
+	const scan = queuePersistedScan(registry, () =>
 		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned, storage }),
-	);
-	taggedRegistry[kPersistedRosterScanTail] = scan.then(
-		() => {},
-		() => {},
 	);
 	latch.pending = scan.then(
 		() => {
@@ -344,6 +337,22 @@ export async function requirePersistedRoster(
 	latches.set(latchKey, latch);
 	await latch.pending;
 	return root;
+}
+
+/**
+ * Runs `body` once every scan already queued on `registry` has settled, and queues it before the scans after it.
+ * Besides the roster's own scans, a scan that hydrates history queues its registration here: it reads the same
+ * transcript heads, so of two scans of one tree the second finds them registered and reads only their tombstone keys.
+ * The tail always stores a settled wrapper, so a failed scan settles it and the next one still proceeds.
+ */
+export function queuePersistedScan(registry: AgentRegistryApi, body: () => Promise<void>): Promise<void> {
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const scan = (taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve()).then(body);
+	taggedRegistry[kPersistedRosterScanTail] = scan.then(
+		() => {},
+		() => {},
+	);
+	return scan;
 }
 
 /** {@link requirePersistedRoster} for a task start or a peer message, which goes on with in-memory peers when it fails. */
