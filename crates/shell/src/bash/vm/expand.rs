@@ -1316,7 +1316,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					{
 						self.effect(|ex| {
 							let now = super::exec::lineno_now(ex.k, ex.cx, ex.vp);
-							ex.vp.set_bstart(now + at);
+							let _ = (now, at);
 							Ok(())
 						})?;
 					}
