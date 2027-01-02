@@ -17,7 +17,7 @@ import { resolveBlobRefsInEntriesSync } from "./session-loader";
 /** A record read or written here blocks for the code that called the store: `ui.loop-blocked` names that code too. */
 const loopDelegate = beginLoopDelegate();
 
-/** Materialized records kept for the next field read of the same entries. */
+/** Materialized records a store keeps for the next field read of the same entries, after the first parse. */
 const CACHE_ENTRIES = 8;
 /**
  * Bytes the materialized records kept may hold together, each counted with
@@ -27,6 +27,39 @@ const CACHE_ENTRIES = 8;
  * `lazyImageDataSync` when a context build selects it.
  */
 const CACHE_BYTES = 16 * 1024 * 1024;
+/**
+ * Records parsed again after they left a store's cache, across every store in the process, kept in
+ * {@link hotRecords}: the entries a redraw shows, whose fields every redraw reads. A count bound of a few records
+ * made each redraw parse and deep-freeze each of them again; a record read once (a pass over every older entry) is
+ * never kept here, so such a pass holds no more than {@link CACHE_BYTES} as before.
+ */
+const HOT_ENTRIES = 1024;
+/**
+ * Bytes the records parsed again may hold together across every store, each counted as {@link CACHE_BYTES} counts
+ * it. One budget for all stores: a process running many sessions (inline subagents) keeps no more than this.
+ */
+export const HOT_RECORD_CACHE_BYTES = 32 * 1024 * 1024;
+/** Offsets a store remembers having parsed ({@link materialize}), so it knows a record parsed again. */
+const PARSED_OFFSETS = 8192;
+/** The task reads run in, counted up once a task that read a record is over ({@link currentTask}). */
+let task = 0;
+let taskEnding = false;
+
+/**
+ * The number of the task running now: a later task has a larger one. A record parsed again in a later task is an
+ * entry a redraw shows again ({@link HOT_ENTRIES}); one parsed again in the same task, a pass that reads every entry
+ * more than once, whose bodies must not stay in memory after it.
+ */
+function currentTask(): number {
+	if (!taskEnding) {
+		taskEnding = true;
+		setTimeout(() => {
+			task++;
+			taskEnding = false;
+		}, 0).unref();
+	}
+	return task;
+}
 /**
  * Records are written to the store's file, or compressed into one block when
  * the store keeps them in memory, in batches of at most this size: a batch
@@ -226,6 +259,31 @@ interface CachedRecord {
 	readonly bytes: number;
 }
 
+/** A record in {@link hotRecords}, naming its store by id only: a store nothing else holds is still collected. */
+interface HotRecord extends CachedRecord {
+	readonly store: number;
+}
+
+/**
+ * Records parsed again, of every store, by {@link hotKey} ({@link HOT_RECORD_CACHE_BYTES}); a record larger than that
+ * budget is not kept.
+ */
+const hotRecords = new LRUCache<string, HotRecord>({
+	max: HOT_ENTRIES,
+	maxSize: HOT_RECORD_CACHE_BYTES,
+	sizeCalculation: cached => cached.bytes,
+});
+let nextStoreId = 0;
+
+function hotKey(store: number, offset: number): string {
+	return `${store}:${offset}`;
+}
+
+/** The records parsed again that every store keeps together, and their bytes counted with images resolved. */
+export function hotRecordCacheStats(): { records: number; bytes: number } {
+	return { records: hotRecords.size, bytes: hotRecords.calculatedSize };
+}
+
 /**
  * One loaded manager's records of cold entries. They normally go to a private
  * file under the temporary directory. A write failure lets the store try a
@@ -291,6 +349,13 @@ export class ColdEntryStore {
 		sizeCalculation: cached => cached.bytes,
 	});
 	#materializations = 0;
+	/** This store's part of {@link hotKey}. */
+	readonly #id = nextStoreId++;
+	/**
+	 * Offsets of records this store parsed for a field read and counts as read once, with the task of that parse
+	 * ({@link PARSED_OFFSETS}, {@link currentTask}).
+	 */
+	readonly #parsed = new LRUCache<number, number>({ max: PARSED_OFFSETS });
 	#hydrations = 0;
 	/**
 	 * The entries made whole and not yet taken by their manager ({@link takeHydrated}), held weakly: a store can
@@ -438,30 +503,52 @@ export class ColdEntryStore {
 	}
 
 	/**
-	 * The record parsed, its blob references resolved and deep-frozen; the 8
-	 * most recent are cached while together they hold at most
-	 * {@link CACHE_BYTES}. A blob the store's tier restores after the parse is
-	 * not written into the frozen record: the record leaves the cache, and the
-	 * next read parses it again with the blob in the local store.
+	 * The record parsed, its blob references resolved and deep-frozen. After
+	 * its first parse the store keeps it among its 8 most recent while together
+	 * they hold at most {@link CACHE_BYTES}; a record parsed again in a later
+	 * task goes to {@link hotRecords}, where the records so parsed across every
+	 * store stay while together they hold at most
+	 * {@link HOT_RECORD_CACHE_BYTES}. A blob the store's tier restores after the
+	 * parse is not written into the frozen record: the record leaves both, and
+	 * the next read parses it again with the blob in the local store.
 	 */
 	materialize(record: ColdRecord): Readonly<Record<string, unknown>> {
+		const key = hotKey(this.#id, record.offset);
+		const hot = hotRecords.get(key);
+		if (hot) return hot.entry;
 		const cached = this.#cache.get(record.offset);
 		if (cached) return cached.entry;
-		const entry = this.parse(record, true, () => this.#cache.delete(record.offset));
+		const entry = this.parse(record, true, () => {
+			this.#cache.delete(record.offset);
+			hotRecords.delete(key);
+		});
 		const bytes = Math.max(record.length, freezeAndMeasure(entry));
 		this.#materializations++;
-		this.#cache.set(record.offset, { entry, bytes });
+		const now = currentTask();
+		const firstParse = this.#parsed.get(record.offset);
+		if (firstParse !== undefined && firstParse !== now) {
+			this.#parsed.delete(record.offset);
+			hotRecords.set(key, { entry, bytes, store: this.#id });
+		} else {
+			if (firstParse === undefined) this.#parsed.set(record.offset, now);
+			this.#cache.set(record.offset, { entry, bytes });
+		}
 		return entry;
 	}
 
 	/** Whether the materialized record is among those kept for the next field read ({@link materialize}). */
 	keepsMaterialized(record: ColdRecord): boolean {
-		return this.#cache.has(record.offset);
+		return this.#cache.has(record.offset) || hotRecords.has(hotKey(this.#id, record.offset));
 	}
 
-	/** Stop keeping the materialized record for the next field read: no field read follows the read that parsed it. */
+	/**
+	 * Stop keeping the materialized record for the next field read: no field read follows the read that parsed it, and
+	 * that parse does not count as a read ({@link hotRecords}).
+	 */
 	forgetMaterialized(record: ColdRecord): void {
 		this.#cache.delete(record.offset);
+		this.#parsed.delete(record.offset);
+		hotRecords.delete(hotKey(this.#id, record.offset));
 	}
 
 	/** Count a hydration of one of this store's entries, and keep `entry` for {@link takeHydrated}. */
@@ -518,6 +605,10 @@ export class ColdEntryStore {
 	close(): void {
 		this.#closed = true;
 		this.#cache.clear();
+		this.#parsed.clear();
+		const hotKeys: string[] = [];
+		for (const [key, hot] of hotRecords.entries()) if (hot.store === this.#id) hotKeys.push(key);
+		for (const key of hotKeys) hotRecords.delete(key);
 		this.#hydrated = [];
 		this.#pending = [];
 		this.#pendingBytes = 0;
