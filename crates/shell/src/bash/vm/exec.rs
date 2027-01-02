@@ -2877,7 +2877,8 @@ pub(super) fn line_in(vp: &Vproc, fi: usize, node: u32) -> u32 {
 /// `line`. [`op_line`] says which commands bash adjusts.
 pub(super) fn adjust_line(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, line: u32) -> u32 {
 	use super::callstack::{self, CallKind};
-	if vp.mode.dialect() != Dialect::Bash
+	if true
+		|| vp.mode.dialect() != Dialect::Bash
 		|| (vp.calls.is_empty()
 			&& vp.parent.is_none()
 			&& !vp.frames.iter().any(|f| f.kind == FrameKind::NoFork))
