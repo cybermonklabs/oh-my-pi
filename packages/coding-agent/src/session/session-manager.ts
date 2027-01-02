@@ -2925,6 +2925,12 @@ export class SessionManager {
 	/** How often one line names the live sessions whose entries the store has not accepted (see {@link #reportUnsent}). */
 	static unsentEntriesReportMs = 60_000;
 	/**
+	 * The largest stored transcript whose in-place edits (or owed whole rewrite) an exit keeps in a whole record when a
+	 * tail would keep its entries: a whole record of a 1.6 GB transcript took 27 to 31 s on a loaded machine (52 to 60
+	 * MB/s), so 16 MiB takes about 0.3 s of the 2 s an exit writes records for (see unsent-exit-records.ts).
+	 */
+	static unsentWholeRecordMaxBytes = 16 * 1024 * 1024;
+	/**
 	 * The sessions whose entries the store refused and has not taken since, live and held, each from its first
 	 * refusal until its entries land, its hold ends, it moves on, or it releases its entries.
 	 */
@@ -3403,7 +3409,8 @@ export class SessionManager {
 
 	/**
 	 * This session as an exit keeps it, or `undefined` when the store has all of it, nothing sends it again, or it is
-	 * not this process's to write: its entries released, another process took it over, or it keeps no file.
+	 * not this process's to write: its entries released, another process took it over, or it keeps no file. A tail
+	 * where {@link #unsentTail} gives one, else the whole next write.
 	 */
 	#unsentRecordSource(): UnsentRecordSource | undefined {
 		const sessionFile = this.#sessionFile;
@@ -3413,6 +3420,15 @@ export class SessionManager {
 			if (this.#closedForGood()) return undefined;
 			if (!this.holdsUnsavedChange() && this.#unconfirmedEntryCount() === 0) return undefined;
 		}
+		const reason = held ? "held" : this.#runningCloses > 0 ? "closing" : "refused";
+		const sessionId = this.#sessionId;
+		const tail = this.#unsentTail(held);
+		if (tail) {
+			const { from, basis, editsOwed } = tail;
+			const entryCount = this.#entries.length - from;
+			const lines = () => this.#unsentTailLines(from);
+			return { sessionFile, sessionId, reason, form: "tail", basis, editsOwed, entryCount, lines };
+		}
 		const known: UnsentRecordBasis =
 			this.#expectedDiskSize === null ? { kind: "absent" } : { kind: "size", size: this.#expectedDiskSize };
 		const basis: UnsentRecordBasis =
@@ -3421,8 +3437,40 @@ export class SessionManager {
 				: held?.kind === "absent"
 					? { kind: "absent" }
 					: known;
-		const reason = held ? "held" : this.#runningCloses > 0 ? "closing" : "refused";
-		return { sessionFile, sessionId: this.#sessionId, reason, basis, lines: () => this.#unsentRecordLines() };
+		const entryCount = this.#entries.length;
+		const lines = () => this.#unsentRecordLines();
+		return { sessionFile, sessionId, reason, form: "whole", basis, editsOwed: false, entryCount, lines };
+	}
+
+	/**
+	 * Where this session's exit record can start after the stored transcript, without reading a cold entry: at the first
+	 * entry the store has not confirmed, when it confirmed the ones before it under the live entry array (their ids and
+	 * parent links in order, `confirmedSize` bytes: {@link DurableFrontier}). The tail follows those bytes by their
+	 * length and header, or, for a held transcript whose close read them, by their digest: a held transcript of another
+	 * length, or none, gives no tail. One whose close could not read it follows by length and header, as its whole record
+	 * would. `undefined` where the stored beginning is not known to be this session's, and where an in-place edit of a
+	 * stored line or a whole rewrite is owed and the whole write is small enough to keep instead
+	 * ({@link unsentWholeRecordMaxBytes}); a larger one keeps the entries and names the edits it leaves out.
+	 */
+	#unsentTail(
+		held: StoredTranscriptState | undefined,
+	): { from: number; basis: UnsentRecordBasis; editsOwed: boolean } | undefined {
+		const durable = this.#durable;
+		if (durable?.generation !== this.#entriesGeneration) return undefined;
+		let basis: UnsentRecordBasis = { kind: "size", size: durable.confirmedSize };
+		if (held?.kind === "present") {
+			if (held.size !== durable.confirmedSize) return undefined;
+			basis = { kind: "held", size: held.size, storedSha256: held.fingerprint.split(":")[0]! };
+		} else if (held?.kind === "absent") return undefined;
+		const editsOwed = this.#owesEdit() || this.#rewriteRequired;
+		if (editsOwed && durable.confirmedSize <= SessionManager.unsentWholeRecordMaxBytes) return undefined;
+		return { from: durable.confirmed, basis, editsOwed };
+	}
+
+	/** The lines of the entries from `from` on, masked as the store gets them, as {@link #appendTailPastFrontier} writes them. */
+	*#unsentTailLines(from: number): Generator<string> {
+		const mask = this.storeMask();
+		for (let index = from; index < this.#entries.length; index++) yield this.#lineFor(this.#entries[index]!, mask);
 	}
 
 	/**

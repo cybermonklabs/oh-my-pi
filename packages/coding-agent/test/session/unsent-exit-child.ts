@@ -3,23 +3,33 @@
  * stored, and the next process opens them.
  *
  * Usage: bun unsent-exit-child.ts DIR MODE [DSN]
- * - MODE `exit`: sessions B and C store their first entries; then every statement on a session transcript fails as a
- *   lost connection does, B appends its last entry and its close is refused, so B's transcript is held; C appends its
- *   last entry, whose write is refused too.
+ * - MODE `exit`: sessions B, C, D and E store their first entries (E's is 64 KiB long); then every statement on a
+ *   session transcript fails as a lost connection does. B appends its last entry and its close is refused, so B's
+ *   transcript is held; C appends its last entry, whose write is refused too. D and E append their last entries and are
+ *   renamed, so each owes a whole rewrite for its title slot; a whole record is kept only up to 32 KiB of stored
+ *   transcript here (`SessionManager.unsentWholeRecordMaxBytes`), which D's fits and E's does not.
  * - MODE `closing`: session B stores its first entry, then appends its last one, whose write the store never ends (it
  *   waits at the blob it names, as a write to a stalled store does), and closes: the close still runs at the exit.
- * - MODE `reopen`: with a store that takes every write, opens B and then C with exit records on, as the next start of
- *   each session does, and writes `DIR/reopened.json` with the entries each open loaded.
+ * - MODE `torn`: on a file store, session B stores its first entry; then the first bytes of an append land after it, as
+ *   a full disk leaves them, the disk fills, and B appends its last entry and closes, refused: B holds a transcript
+ *   longer than the entries the store confirmed. Any owed edit lets a tail in place of a whole record here.
+ * - MODE `gone`: as `torn`, but B's file is deleted in place of the torn append: B holds no stored transcript.
+ * - MODE `reopen`: with a store that takes every write (the file store after `torn` or `gone`), opens each session of
+ *   `files.json` with exit records on, as the next start of each session does, and writes `DIR/reopened.json` with the
+ *   entries each open loaded.
  * - DSN: a PostgreSQL URL; without one, a SQLite file in DIR.
  * In `exit` and `closing`, every last entry holds a secret of the global secrets.yml; the child writes `DIR/files.json`
  * with the table, the files, how B's close ended and whether B holds its transcript, then exits through postmortem, as
  * `/exit` does, with exit records kept in `DIR/unsent-sessions`.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../../src/session/session-storage";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import { installFullDisk } from "../helpers/refusing-session-stores";
 
 /** The secret every last entry holds; unsent-exit-records.test.ts looks for it by the same text. */
 const UNSENT_EXIT_SECRET = "unsent-exit-secret-6f1d2c9a";
@@ -39,10 +49,10 @@ async function exitingStore(client: SqlSessionStorageClientLike) {
 	SessionManager.keepUnsentAtExit(records);
 	const agentDir = path.join(dir, "mask-agent");
 	await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: "${UNSENT_EXIT_SECRET}"\n`);
-	const open = async (name: string): Promise<SessionManager> => {
+	const open = async (name: string, first = `${name}: first entry`): Promise<SessionManager> => {
 		const manager = SessionManager.create(dir, sessions, storage, { suppressBreadcrumb: true });
 		manager.setStoreMasking({ enabled: () => true, agentDir });
-		manager.appendMessage(userTurn(`${name}: first entry`));
+		manager.appendMessage(userTurn(first));
 		await manager.ensureOnDisk();
 		await manager.flush();
 		return manager;
@@ -90,17 +100,29 @@ if (mode === "exit") {
 	// Only statements on a transcript fail: the lease rows stay writable, so the exit lets the claims go and the next
 	// process opens the sessions without waiting for them.
 	const outage = { on: false };
+	SessionManager.unsentWholeRecordMaxBytes = 32 * 1024;
 	const { table, open } = await exitingStore(refusing(sql, outage));
 	const b = await open("B");
 	const c = await open("C");
+	const d = await open("D");
+	const e = await open("E", `E: first entry ${"e".repeat(64 * 1024)}`);
 	outage.on = true;
 	b.appendMessage(userTurn(`B: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
 	const closed = await settled(b.close());
 	c.appendMessage(userTurn(`C: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
 	await c.flush().catch(() => undefined);
+	for (const [name, manager] of [
+		["D", d],
+		["E", e],
+	] as const) {
+		manager.appendMessage(userTurn(`${name}: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
+		await manager.setSessionName(`${name} renamed`, "user").catch(() => false);
+		await manager.flush().catch(() => undefined);
+	}
+	const file = (manager: SessionManager): string => manager.getSessionFile() ?? "";
 	await Bun.write(
 		filesJson,
-		JSON.stringify({ table, b: b.getSessionFile(), c: c.getSessionFile(), closed, held: b.holdsTranscript() }),
+		JSON.stringify({ table, b: file(b), c: file(c), d: file(d), e: file(e), closed, held: b.holdsTranscript() }),
 	);
 	await postmortem.exitAfterCleanup(0);
 } else if (mode === "closing") {
@@ -128,21 +150,48 @@ if (mode === "exit") {
 	b.appendMessage(userTurn(`B: LAST ENTRY ${UNSENT_EXIT_SECRET} with blob:sha256:${hash}`));
 	const closing = settled(b.close());
 	await reached.promise;
-	await Bun.write(filesJson, JSON.stringify({ table, b: b.getSessionFile(), c: "", closed: "running", held: false }));
+	await Bun.write(
+		filesJson,
+		JSON.stringify({ table, b: b.getSessionFile(), c: "", d: "", e: "", closed: "running", held: false }),
+	);
 	void closing;
 	await postmortem.exitAfterCleanup(0);
+} else if (mode === "torn" || mode === "gone") {
+	SessionManager.keepUnsentAtExit(records);
+	SessionManager.unsentWholeRecordMaxBytes = 0;
+	const b = SessionManager.create(dir, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	b.appendMessage(userTurn("B: first entry"));
+	await b.ensureOnDisk();
+	await b.flush();
+	const file = b.getSessionFile() ?? "";
+	installFullDisk(target => target.startsWith(sessions));
+	if (mode === "torn") fs.appendFileSync(file, '{"type":"message","id":"torn-append","parentId":');
+	else fs.rmSync(file);
+	b.appendMessage(userTurn("B: LAST ENTRY"));
+	const closed = await settled(b.close());
+	await Bun.write(
+		filesJson,
+		JSON.stringify({ table: "", store: "file", b: file, c: "", d: "", e: "", closed, held: b.holdsTranscript() }),
+	);
+	await postmortem.exitAfterCleanup(0);
 } else if (mode === "reopen") {
-	const files = (await Bun.file(filesJson).json()) as { table: string; b: string; c: string };
-	const storage = await SqlSessionStorage.create({
-		client: sql,
-		table: files.table,
-		leaseTable: `${files.table}_leases`,
-		claims: true,
-	});
-	await storage.refresh();
+	const files = (await Bun.file(filesJson).json()) as Record<"table" | "b" | "c" | "d" | "e", string> & {
+		store?: "file";
+	};
+	const storage: SessionStorage =
+		files.store === "file"
+			? new FileSessionStorage()
+			: await SqlSessionStorage.create({
+					client: sql,
+					table: files.table,
+					leaseTable: `${files.table}_leases`,
+					claims: true,
+				});
+	await storage.refresh?.();
 	SessionManager.keepUnsentAtExit(records);
 	const loaded: Record<string, string> = {};
-	for (const name of ["b", "c"] as const) {
+	for (const name of ["b", "c", "d", "e"] as const) {
+		if (!files[name]) continue;
 		const manager = await SessionManager.open(files[name], sessions, storage);
 		loaded[name] = JSON.stringify(manager.getEntries());
 		await manager.close();

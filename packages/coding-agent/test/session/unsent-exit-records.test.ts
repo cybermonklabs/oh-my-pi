@@ -1,8 +1,9 @@
 /**
  * The entries an exit kept because the session store had not taken them: written to a folder only the user can
  * read, and stored by the next open of their session only over a transcript that is theirs: a byte prefix of the
- * kept body (the writes that landed were the session's own), or exactly the transcript the session last knew. Any
- * other stored transcript is another writer's: the record stays, and the stored transcript is not replaced.
+ * kept body (the writes that landed were the session's own), or exactly the transcript the session last knew, which a
+ * tail record follows. Any other stored transcript is another writer's: the record stays, and the stored transcript is
+ * not replaced or appended to.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -11,7 +12,9 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
+	keepUnsentRecords,
 	type UnsentRecordBasis,
+	type UnsentRecordSource,
 	unsentRecordsOf,
 	writeUnsentRecord,
 } from "@oh-my-pi/pi-coding-agent/session/unsent-exit-records";
@@ -64,6 +67,39 @@ async function twoStates(dir: TempDir, name: string) {
 	return { file, first, second, sessionId, sessionDir: dir.join(name) };
 }
 
+/** A stored session's file and id, and three states of its transcript ({@link threeStates}). */
+interface ThreeStates {
+	file: string;
+	first: string;
+	second: string;
+	third: string;
+	sessionId: string;
+	sessionDir: string;
+}
+
+/**
+ * A stored session with three states of its transcript, each one answer longer than the last; each answer holds a
+ * character of two bytes. The file holds the third when this returns.
+ */
+async function threeStates(dir: TempDir, name: string): Promise<ThreeStates> {
+	const manager = SessionManager.create(dir.path(), dir.join(name), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	const states: string[] = [];
+	for (const answer of ["first", "second", "third"]) {
+		manager.appendMessage(assistant(`${name}: ${answer} answer, ü`));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		states.push(fs.readFileSync(manager.getSessionFile() as string, "utf8"));
+	}
+	const file = manager.getSessionFile() as string;
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	const [first, second, third] = states as [string, string, string];
+	expect(third.startsWith(second) && second.startsWith(first) && second.length > first.length).toBe(true);
+	return { file, first, second, third, sessionId, sessionDir: dir.join(name) };
+}
+
 function keep(
 	records: string,
 	session: { file: string; sessionId: string },
@@ -74,8 +110,34 @@ function keep(
 		sessionFile: session.file,
 		sessionId: session.sessionId,
 		reason: "refused",
+		form: "whole",
 		basis,
+		editsOwed: false,
+		entryCount: linesOf(body).length,
 		lines: () => linesOf(body),
+	});
+}
+
+/** Keep, as a tail of `session` after `after`, the bytes of `upTo` past it. */
+function keepTail(
+	records: string,
+	session: { file: string; sessionId: string },
+	after: string,
+	upTo: string,
+	by: "size" | "held",
+	editsOwed = false,
+): string {
+	const size = Buffer.byteLength(after);
+	const tail = Buffer.from(upTo).subarray(size).toString("utf8");
+	return writeUnsentRecord(records, {
+		sessionFile: session.file,
+		sessionId: session.sessionId,
+		reason: "refused",
+		form: "tail",
+		basis: by === "size" ? { kind: "size", size } : { kind: "held", size, storedSha256: sha256(after) },
+		editsOwed,
+		entryCount: linesOf(tail).length,
+		lines: () => linesOf(tail),
 	});
 }
 
@@ -102,7 +164,10 @@ describe("an exit record", () => {
 			sessionFile: dir.join("s.jsonl"),
 			sessionId: "s",
 			reason: "held",
+			form: "whole",
 			basis: { kind: "absent" },
+			editsOwed: false,
+			entryCount: 1,
 			lines: () => ['{"type":"session","id":"s"}\n', '{"type":"message","id":"a"}\n'],
 		});
 		expect(fs.statSync(records).mode & 0o777).toBe(0o700);
@@ -244,8 +309,181 @@ describe("the next open of the session stores an exit record", () => {
 	});
 });
 
+describe("the next open of the session appends an exit record's tail", () => {
+	it("after exactly the transcript it follows, by its length and header or by its digest", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		for (const by of ["size", "held"] as const) {
+			const session = await threeStates(dir, `follows-${by}`);
+			fs.writeFileSync(session.file, session.first);
+			keepTail(records, session, session.first, session.third, by);
+			const manager = await reopen(records, session);
+			expect({ by, stored: fs.readFileSync(session.file, "utf8") === session.third }).toEqual({ by, stored: true });
+			expect(answers(manager)).toContain(`follows-${by}: third answer`);
+			expect(unsentRecordsOf(records, session.file)).toEqual([]);
+			await manager.close();
+		}
+	});
+
+	it("the rest of it, where part of it is stored already: whole lines, or up to the middle of a line", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		const stored: Record<string, (session: ThreeStates) => Buffer> = {
+			"whole lines": session => Buffer.from(session.second),
+			"inside a line": session => Buffer.from(session.second).subarray(0, Buffer.byteLength(session.first) + 20),
+		};
+		for (const [part, bytes] of Object.entries(stored)) {
+			const session = await threeStates(dir, `landed-${part.replaceAll(" ", "-")}`);
+			fs.writeFileSync(session.file, bytes(session));
+			keepTail(records, session, session.first, session.third, "size");
+			const manager = await reopen(records, session);
+			expect({ part, stored: fs.readFileSync(session.file, "utf8") === session.third }).toEqual({
+				part,
+				stored: true,
+			});
+			expect(unsentRecordsOf(records, session.file)).toEqual([]);
+			await manager.close();
+		}
+	});
+
+	it("once: a record stored already, as a crash between the append and the delete leaves it, is only deleted", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		const session = await threeStates(dir, "twice");
+		fs.writeFileSync(session.file, session.first);
+		const record = keepTail(records, session, session.first, session.third, "held");
+		const copy = fs.readFileSync(record);
+		const first = await reopen(records, session);
+		await first.close();
+		expect(fs.readFileSync(session.file, "utf8")).toBe(session.third);
+		fs.writeFileSync(record, copy, { mode: 0o600 });
+		const second = await reopen(records, session);
+		expect(fs.readFileSync(session.file, "utf8")).toBe(session.third);
+		expect(unsentRecordsOf(records, session.file)).toEqual([]);
+		await second.close();
+	});
+
+	it("never after a transcript it does not follow: the record stays, and nothing is appended", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const cases: Record<string, { by: "size" | "held"; stored: (session: ThreeStates) => Buffer | undefined }> = {
+			"another writer's append after it": {
+				by: "size",
+				stored: s =>
+					Buffer.from(s.first + s.third.slice(s.second.length).replace("third answer", "another writer's answer")),
+			},
+			"its bytes changed and its length kept": {
+				by: "held",
+				stored: s => Buffer.from(s.first.replace("first answer", "first ANSWER")),
+			},
+			"the header of another session of its length": {
+				by: "size",
+				stored: s => Buffer.from(s.first.replaceAll(s.sessionId, `${s.sessionId.slice(0, -1)}#`)),
+			},
+			"a part of it": { by: "size", stored: s => Buffer.from(s.first).subarray(0, Buffer.byteLength(s.first) - 12) },
+			"the middle of a character of the tail": {
+				by: "size",
+				stored: s => {
+					const bytes = Buffer.from(s.second);
+					return bytes.subarray(0, bytes.indexOf(Buffer.from("ü"), Buffer.byteLength(s.first)) + 1);
+				},
+			},
+			"no transcript": { by: "size", stored: () => undefined },
+		};
+		for (const [name, { by, stored }] of Object.entries(cases)) {
+			const session = await threeStates(dir, `not-${name.replaceAll(" ", "-").replaceAll("'", "")}`);
+			const bytes = stored(session);
+			if (bytes) fs.writeFileSync(session.file, bytes);
+			else fs.rmSync(session.file);
+			const record = keepTail(records, session, session.first, session.third, by);
+			const before = bytes ? fs.readFileSync(session.file) : undefined;
+			const manager = await reopen(records, session);
+			const after = fs.existsSync(session.file) ? fs.readFileSync(session.file) : undefined;
+			// Without a stored transcript, the open starts the session's file anew, with none of the tail's entries.
+			const unchanged =
+				before === undefined ? !after?.toString("utf8").includes("second answer") : after?.equals(before);
+			expect({ name, unchanged }).toEqual({ name, unchanged: true });
+			expect({ name, kept: unsentRecordsOf(records, session.file) }).toEqual({ name, kept: [record] });
+			// Kept by the rule, as a line that names the record says, not by a store that failed midway.
+			const lines = warn.mock.calls
+				.filter(([, context]) => namesRecord(context, record))
+				.map(([line]) => String(line));
+			expect({
+				name,
+				named: lines.length > 0,
+				failed: lines.some(line => line.includes("storing it failed")),
+			}).toEqual({
+				name,
+				named: true,
+				failed: false,
+			});
+			await manager.close();
+			fs.rmSync(record);
+		}
+	});
+
+	it("written while edits were owed: the entries are stored, and the log says the edits were not", async () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const session = await threeStates(dir, "edits");
+		fs.writeFileSync(session.file, session.first);
+		const record = keepTail(records, session, session.first, session.third, "size", true);
+		const manager = await reopen(records, session);
+		expect(fs.readFileSync(session.file, "utf8")).toBe(session.third);
+		expect(
+			warn.mock.calls.some(
+				([message, context]) => String(message).includes("in-place edits") && namesRecord(context, record),
+			),
+		).toBe(true);
+		await manager.close();
+	});
+});
+
+describe("an exit keeps the records of its sessions", () => {
+	it("those with the fewest entries first, within its time: stderr names each session it had no time for", () => {
+		const dir = tempDir();
+		const records = dir.join("records");
+		let now = 1_000_000;
+		spyOn(Date, "now").mockImplementation(() => now);
+		const source = (name: string, entryCount: number, lines: () => Iterable<string>): UnsentRecordSource => ({
+			sessionFile: dir.join(`${name}.jsonl`),
+			sessionId: name,
+			reason: "refused",
+			form: "tail",
+			basis: { kind: "size", size: 100 },
+			editsOwed: false,
+			entryCount,
+			lines,
+		});
+		// Each of its windows takes 120 ms of the exit's 100.
+		const huge = source("huge", 1000, function* () {
+			for (let line = 0; line < 4; line++) {
+				now += 60;
+				yield `${"x".repeat(600 * 1024)}\n`;
+			}
+		});
+		const after = source("after", 5000, () => ['{"type":"message","id":"c"}\n']);
+		const small = source("small", 2, () => ['{"type":"message","id":"a"}\n']);
+		const middle = source("middle", 50, () => ['{"type":"message","id":"b"}\n']);
+		const said: string[] = [];
+		keepUnsentRecords(records, [huge, after, small, middle], 100, line => said.push(line));
+		const kept = (item: UnsentRecordSource): number => unsentRecordsOf(records, item.sessionFile).length;
+		expect([kept(small), kept(middle), kept(huge), kept(after)]).toEqual([1, 1, 0, 0]);
+		expect(fs.readdirSync(records).filter(name => name.endsWith(".partial"))).toEqual([]);
+		expect(said).toHaveLength(2);
+		expect(said[0]).toContain(
+			`kept the last entries of 2 session files the session store had not taken in ${records}`,
+		);
+		expect(said[1]).toContain("could not keep the last entries of 2 session files");
+		expect(said[1]).toContain("the exit had no time left to write them (100 ms)");
+		expect(said[1]).toContain(`${huge.sessionFile}, ${after.sessionFile}`);
+	});
+});
+
 /** Run unsent-exit-child.ts in `mode` on `dir` (see there). */
-async function runChild(dir: string, mode: "exit" | "closing" | "reopen", dsn: string | undefined) {
+async function runChild(dir: string, mode: "exit" | "closing" | "torn" | "gone" | "reopen", dsn: string | undefined) {
 	const script = path.join(import.meta.dir, "unsent-exit-child.ts");
 	const child = Bun.spawn([process.execPath, script, dir, mode, ...(dsn ? [dsn] : [])], {
 		stdout: "pipe",
@@ -261,6 +499,8 @@ interface ChildFiles {
 	table: string;
 	b: string;
 	c: string;
+	d: string;
+	e: string;
 	closed: string;
 	held: boolean;
 }
@@ -281,6 +521,8 @@ function childFiles(dir: string): ChildFiles {
 		table: String(value.table),
 		b: String(value.b),
 		c: String(value.c),
+		d: "d" in value ? String(value.d) : "",
+		e: "e" in value ? String(value.e) : "",
 		closed: String(value.closed),
 		held: value.held === true,
 	};
@@ -315,31 +557,55 @@ describe("a process that exits while its store takes no session writes", () => {
 						);
 						return [...rows, ...parts].map(row => String(row.content)).join("");
 					};
-					// B's close was refused and holds its transcript; C is live; neither last entry reached the store.
+					// B's close was refused and holds its transcript; C is live; D and E owe a whole rewrite for their new
+					// titles; no last entry reached the store.
 					expect({ code: exited.code, held: files.held, closed: files.closed.startsWith("rejected") }).toEqual({
 						code: 0,
 						held: true,
 						closed: true,
 					});
-					for (const file of [files.b, files.c]) {
+					const sessionsOf = [
+						["b", files.b],
+						["c", files.c],
+						["d", files.d],
+						["e", files.e],
+					] as const;
+					for (const [, file] of sessionsOf) {
 						expect(await stored(file)).toContain(": first entry");
 						expect(await stored(file)).not.toContain("LAST ENTRY");
 					}
 					const records = path.join(dir, "unsent-sessions");
 					expect(exited.stderr).toContain(
-						`kept the last entries of 2 session files the session store had not taken in ${records}`,
+						`kept the last entries of 4 session files the session store had not taken in ${records}`,
 					);
 					expect(fs.statSync(records).mode & 0o777).toBe(0o700);
 					const kept = fs.readdirSync(records);
-					expect(kept).toHaveLength(2);
+					expect(kept).toHaveLength(4);
+					const forms: Record<string, unknown> = {};
 					for (const name of kept) {
 						const record = path.join(records, name);
 						expect(fs.statSync(record).mode & 0o777).toBe(0o600);
 						const text = fs.readFileSync(record, "utf8");
-						expect(text).toContain("LAST ENTRY");
+						const lines = text.trimEnd().split("\n");
+						const trailer = JSON.parse(lines.at(-1) ?? "");
+						const session = sessionsOf.find(([, file]) => file === trailer.sessionFile)?.[0] ?? "none";
+						const body = lines.slice(0, -1).join("\n");
+						// A tail holds only the entries past the stored ones; the whole record holds them all.
+						forms[session] = {
+							form: trailer.form,
+							editsOwed: trailer.editsOwed,
+							last: body.includes(`${session.toUpperCase()}: LAST ENTRY`),
+							first: body.includes(": first entry"),
+						};
 						expect(text).toContain("[REDACTED:secrets.yml:");
 						expect(text).not.toContain(SECRET);
 					}
+					expect(forms).toEqual({
+						b: { form: "tail", editsOwed: false, last: true, first: false },
+						c: { form: "tail", editsOwed: false, last: true, first: false },
+						d: { form: "whole", editsOwed: false, last: true, first: true },
+						e: { form: "tail", editsOwed: true, last: true, first: false },
+					});
 
 					const reopened = await runChild(dir, "reopen", dsn);
 					expect({ code: reopened.code, stderr: reopened.code === 0 ? "" : reopened.stderr }).toEqual({
@@ -347,16 +613,16 @@ describe("a process that exits while its store takes no session writes", () => {
 						stderr: "",
 					});
 					const loaded = readJson(path.join(dir, "reopened.json"));
-					for (const [name, file] of [
-						["b", files.b],
-						["c", files.c],
-					] as const) {
+					for (const [name, file] of sessionsOf) {
 						const content = await stored(file);
 						expect(content).toContain(`${name.toUpperCase()}: LAST ENTRY`);
 						expect(content).toContain("[REDACTED:secrets.yml:");
 						expect(content).not.toContain(SECRET);
 						expect(JSON.stringify(loaded)).toContain(`${name.toUpperCase()}: LAST ENTRY`);
 					}
+					// The new titles' entries are in the entries the records kept.
+					expect(JSON.stringify(loaded)).toContain("D renamed");
+					expect(JSON.stringify(loaded)).toContain("E renamed");
 					expect(fs.readdirSync(records)).toEqual([]);
 				} finally {
 					if (dsn && table) await dropSessionStoreTables(sql, table, `${table}_leases`);
@@ -400,5 +666,40 @@ describe("a process that exits while its store takes no session writes", () => {
 			},
 			120_000,
 		);
+	}
+
+	for (const { mode, held, basis } of [
+		{ mode: "torn", held: "more of than the entries it confirmed, as a torn append leaves it", basis: "held" },
+		{ mode: "gone", held: "none of, its file deleted", basis: "absent" },
+	] as const) {
+		it(`keeps whole, with every entry, a held transcript the store holds ${held}`, async () => {
+			const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "unsent-exit-"));
+			try {
+				const exited = await runChild(dir, mode, undefined);
+				if (!fs.existsSync(path.join(dir, "files.json")))
+					throw new Error(`the child ended (${exited.code}) before it wrote files.json: ${exited.stderr}`);
+				const files = childFiles(dir);
+				expect({ code: exited.code, held: files.held }).toEqual({ code: 0, held: true });
+				const records = path.join(dir, "unsent-sessions");
+				const [name, ...others] = fs.readdirSync(records);
+				expect(others).toEqual([]);
+				const text = fs.readFileSync(path.join(records, String(name)), "utf8");
+				const trailer = JSON.parse(text.trimEnd().split("\n").at(-1) ?? "");
+				// A tail would follow the torn append's first bytes, or a stored transcript that is not there.
+				expect({ form: trailer.form, basis: trailer.basis.kind }).toEqual({ form: "whole", basis });
+				const reopened = await runChild(dir, "reopen", undefined);
+				expect({ code: reopened.code, stderr: reopened.code === 0 ? "" : reopened.stderr }).toEqual({
+					code: 0,
+					stderr: "",
+				});
+				const stored = fs.readFileSync(files.b, "utf8");
+				expect(stored).toContain("B: first entry");
+				expect(stored).toContain("B: LAST ENTRY");
+				expect(stored).not.toContain("torn-append");
+				expect(fs.readdirSync(records)).toEqual([]);
+			} finally {
+				await fs.promises.rm(dir, { recursive: true, force: true });
+			}
+		}, 120_000);
 	}
 });
