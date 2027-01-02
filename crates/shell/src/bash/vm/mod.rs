@@ -3042,7 +3042,7 @@ impl Shell {
 			};
 			// A wait a restore could not keep runs its op once to take the
 			// wait up again, outside the budget ([`Self::retries`]).
-			let retry = cont.is_none() && self.retries(i, &retried);
+			let retry = false && cont.is_none() && self.retries(i, &retried);
 			// `Yield` means runnable work is left: checked after `pick`.
 			if !retry
 				&& (ops >= budget.max_ops || cx.host.now_ns().saturating_sub(start) >= budget.max_ns)
