@@ -40,6 +40,7 @@ import type { RetainedArtifacts } from "../../async/retained-artifacts";
 import { TailCursorStore } from "../../async/wait-output";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
+import type { HandedOffJob } from "../../session/agent-session-types";
 import type { OwnerWake } from "../../session/owner-wake";
 import { type RemoteObject, RpcClosedError, RpcTimeoutError, remoteClass } from "../rpc";
 import {
@@ -53,13 +54,20 @@ import {
 	type WireJobRun,
 	type WireRegisterOptions,
 } from "./async-jobs-protocol";
-import { ignoreSettle, localUnsubscribe } from "./support";
+import { ignoreSettle, localUnsubscribe, openedOnMain } from "./support";
 
 /** Live inputs of a job registered from this worker. */
 interface LocalInputs {
 	readonly outputs?: JobOutputSet;
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
+}
+
+/** One registration in wire form; `landed` records main's row for it and returns the row's id. */
+interface WiredRegistration {
+	readonly run: WireJobRun;
+	readonly options: WireRegisterOptions;
+	readonly landed: (row: AsyncJobReceipt) => string;
 }
 
 /** Where a worker job's feed last read one source: the source object, its end, and whether it was open. */
@@ -226,6 +234,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
 	#foregroundWindowSpent: boolean | undefined;
+	#controller: AbortController | undefined;
 
 	constructor(manager: RemoteAsyncJobManager, wire: AsyncJobWire, local: LocalInputs | undefined) {
 		this.#manager = manager;
@@ -297,7 +306,13 @@ export class RemoteAsyncJob implements AsyncJob {
 
 	/** Local controller aborted when main aborts the job. */
 	get abortController(): AbortController {
-		return this.#manager.controllerFor(this.id, this.generation);
+		return this.#controller ?? this.#manager.controllerFor(this.id, this.generation);
+	}
+
+	/** {@link abortController} with main's signal read by an awaited call; later reads of this row make no call. */
+	async readAbortControllerAsync(): Promise<AbortController> {
+		this.#controller ??= await this.#manager.controllerForAsync(this.id, this.generation);
+		return this.#controller;
 	}
 
 	get foregroundWindowSpent(): boolean | undefined {
@@ -311,7 +326,7 @@ export class RemoteAsyncJob implements AsyncJob {
 }
 
 /** Worker-side {@link JobWidgetRegistry} over the root's main-thread widgets. */
-class RemoteJobWidgets
+export class RemoteJobWidgets
 	extends remoteClass<AsyncJobManagerProtocol>()({ forget: ["notify", "widgetForget"] })
 	implements JobWidgetRegistry
 {
@@ -326,6 +341,11 @@ class RemoteJobWidgets
 		return this.#remote.callSync("widgetView", job.id);
 	}
 
+	/** {@link view}, awaited: the worker does not park on main while main's event loop is busy. */
+	viewAsync(job: AsyncJob): Promise<JobWidgetView | undefined> {
+		return this.#remote.call("widgetView", job.id);
+	}
+
 	caption(job: AsyncJob): string | undefined {
 		return this.#remote.callSync("widgetCaption", job.id);
 	}
@@ -334,8 +354,14 @@ class RemoteJobWidgets
 		this.#remote.notify("widgetRequestCaption", job.id);
 	}
 
+	/** Opened by an awaited call main serves before any later frame of this worker ({@link openedOnMain}). */
 	subscribe(listener: () => void): () => void {
-		return localUnsubscribe(this.#remote.callSync("widgetSubscribe", listener));
+		return openedOnMain("widgetSubscribe", this.#remote.call("widgetSubscribe", listener));
+	}
+
+	/** {@link subscribe}, awaited: the subscription is in place on main once this settles. */
+	async subscribeAsync(listener: () => void): Promise<() => void> {
+		return localUnsubscribe(await this.#remote.call("widgetSubscribe", listener));
 	}
 
 	/** The root session owns the widgets; a worker never disposes them. */
@@ -368,6 +394,7 @@ export class RemoteAsyncJobManager
 		unwatchJobs: "callSync",
 		acknowledgeDeliveries: "callSync",
 		consumeJobResults: "callSync",
+		consumeJobResultsAt: "callSync",
 		isJobResultConsumed: "callSync",
 		transferJobs: "callSync",
 		evictCompletedJobs: "callSync",
@@ -382,10 +409,37 @@ export class RemoteAsyncJobManager
 		isDeliverySuppressed: "callSync",
 		isDeliveryPending: "callSync",
 		isDeliverySuperseded: "callSync",
+		// The same protocol methods in `call` mode: a bash call or a run's end awaits main's answer instead of holding
+		// the worker while main's event loop is busy.
+		availableSlotsAsync: ["call", "availableSlots"],
+		publishCompletedAsync: ["call", "publishCompleted"],
+		publishFailedAsync: ["call", "publishFailed"],
+		cancelAsync: ["call", "cancel"],
+		tellOwnerOfCancelAsync: ["call", "tellOwnerOfCancel"],
+		backgroundJobAsync: ["call", "backgroundJob"],
+		recordJobEndAsync: ["call", "recordJobEnd"],
+		evictCompletedJobsAsync: ["call", "evictCompletedJobs"],
+		retireShellJobAsync: ["call", "retireShellJob"],
+		// More of the same, for the reads a `wait`, a job report or a result's delivery makes on a worker.
+		getEvictedJobsAsync: ["call", "getEvictedJobs"],
+		getEvictedJobAsync: ["call", "getEvictedJob"],
+		watchJobsAsync: ["call", "watchJobs"],
+		unwatchJobsAsync: ["call", "unwatchJobs"],
+		consumeJobResultsAsync: ["call", "consumeJobResults"],
+		consumeJobResultsAtAsync: ["call", "consumeJobResultsAt"],
+		isJobResultConsumedAsync: ["call", "isJobResultConsumed"],
+		isDeliverySuppressedAsync: ["call", "isDeliverySuppressed"],
+		isDeliveryPendingAsync: ["call", "isDeliveryPending"],
+		isDeliverySupersededAsync: ["call", "isDeliverySuperseded"],
+		setForegroundWindowSpentAsync: ["call", "setForegroundWindowSpent"],
+		// Whether this worker may take the deliveries its session holds queued: one awaited call at each take.
+		claimQueuedDeliveriesAsync: ["call", "claimQueuedDeliveries"],
+		// The newest row generation, when a run closes its passive deliveries.
+		latestGenerationAsync: ["call", "latestGeneration"],
 	})
 	implements AsyncJobManagerApi
 {
-	readonly tailCursors = new TailCursorStore(this);
+	readonly tailCursors = new TailCursorStore(id => this.getJobAsync(id));
 	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<number, LocalInputs>();
 	readonly #settled = new Map<number, Promise<SettleOutcome>>();
@@ -404,24 +458,84 @@ export class RemoteAsyncJobManager
 		return this.#widgets ?? undefined;
 	}
 
+	/** {@link widgets}, with main's answer whether it has any awaited on first use; later reads reuse it. */
+	async widgetsAsync(): Promise<RemoteJobWidgets | undefined> {
+		if (this.#widgets === undefined) {
+			const has = await this.#remote.call("hasWidgets");
+			this.#widgets ??= has ? new RemoteJobWidgets(this.#remote) : null;
+		}
+		return this.#widgets ?? undefined;
+	}
+
+	/** Opened by an awaited call main serves before any later frame of this worker ({@link openedOnMain}). */
 	onJobSettled(listener: () => void): () => void {
-		return localUnsubscribe(this.#remote.callSync("onJobSettled", listener));
+		return openedOnMain("onJobSettled", this.#remote.call("onJobSettled", listener));
 	}
 
+	/** Opened by an awaited call main serves before any later frame of this worker ({@link openedOnMain}). */
 	onDeliverySettled(listener: () => void): () => void {
-		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
+		return openedOnMain("onDeliverySettled", this.#remote.call("onDeliverySettled", listener));
 	}
 
+	/** Opened by an awaited call main serves before any later frame of this worker ({@link openedOnMain}). */
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
-		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
+		return openedOnMain("onJobsChanged", this.#remote.call("onJobsChanged", listener, ids));
+	}
+
+	/** {@link onJobsChanged}, awaited: the subscription is in place once this settles. */
+	async onJobsChangedAsync(listener: () => void, ids?: readonly string[]): Promise<() => void> {
+		return localUnsubscribe(await this.#remote.call("onJobsChanged", listener, ids));
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
+		const wire = this.#wireRegistration(run, options);
+		let row: AsyncJobReceipt;
+		try {
+			row = this.#remote.callSync("register", type, label, wire.run, wire.options);
+		} catch (error) {
+			// Main may have inserted the row before the reply was lost: it then calls this job's body all the same.
+			if (isErrorOf(error, RpcTimeoutError)) {
+				logger.warn("Worker job registration timed out; main may have started the job", {
+					type,
+					label,
+					id: options?.id,
+					agentId: options?.agentId,
+				});
+			}
+			throw error;
+		}
+		return wire.landed(row);
+	}
+
+	async registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string> {
+		const wire = this.#wireRegistration(run, options);
+		return wire.landed(await this.#remote.call("register", type, label, wire.run, wire.options));
+	}
+
+	async registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined> {
+		const wire = this.#wireRegistration(run, options);
+		const row = await this.#remote.call("registerUnlessAtCapacity", type, label, wire.run, wire.options);
+		return row ? wire.landed(row) : undefined;
+	}
+
+	/** The wire form of one registration, shared by the blocking and the awaited register. */
+	#wireRegistration(run: AsyncJobRun, options: AsyncJobRegisterOptions | undefined): WiredRegistration {
 		const local: LocalInputs | undefined =
 			options?.process || options?.widgetInputs || options?.outputs
 				? { process: options.process, widgetInputs: options.widgetInputs, outputs: options.outputs }
 				: undefined;
 		const feed = local && (local.process || local.widgetInputs) ? new WorkerJobFeed(local) : undefined;
+		let generation: number | undefined;
 		const retained = options?.retainedArtifacts;
 		/** Main's row, once `register` returns; main calls the body only after that. */
 		let receipt: AsyncJobReceipt | undefined;
@@ -478,7 +592,7 @@ export class RemoteAsyncJobManager
 			admitted: options?.admitted,
 			onRetire: local
 				? () => {
-						this.#local.delete(row.generation);
+						if (generation !== undefined) this.#local.delete(generation);
 						return options?.onRetire?.();
 					}
 				: options?.onRetire,
@@ -488,34 +602,28 @@ export class RemoteAsyncJobManager
 			},
 			releaseRetainedArtifacts: retained ? () => retained.release() : undefined,
 		};
-		let row: AsyncJobReceipt;
-		try {
-			row = this.#remote.callSync("register", type, label, wired, wireOptions);
-			receipt = row;
-		} catch (error) {
-			// Main may have inserted the row before the reply was lost: it then calls this job's body all the same.
-			if (isErrorOf(error, RpcTimeoutError)) {
-				logger.warn("Worker job registration timed out; main may have started the job", {
-					type,
-					label,
-					id: options?.id,
-					agentId: options?.agentId,
-				});
-			}
-			throw error;
-		}
-		if (local) this.#local.set(row.generation, local);
-		const registered = row;
-		// Main's row exists from here: nothing below may throw, or the caller would take an admitted job for a refused
-		// one. Main keeps the release; it learns here when there is something to release.
-		try {
-			retained?.watchHeld?.(() => this.#noticeHeld(registered));
-		} catch (error) {
-			// The notice after the body still tells main, before the reply.
-			logger.warn("Worker job could not watch its retained artifacts", { jobId: row.id, error: errorText(error) });
-		}
-		if (watchSettled) this.#watchSettled(registered, watchSettled);
-		return row.id;
+		return {
+			run: wired,
+			options: wireOptions,
+			landed: row => {
+				receipt = row;
+				generation = row.generation;
+				if (local) this.#local.set(row.generation, local);
+				// Main's row exists from here: nothing below may throw, or the caller would take an admitted job for a
+				// refused one. Main keeps the release; it learns here when there is something to release.
+				try {
+					retained?.watchHeld?.(() => this.#noticeHeld(row));
+				} catch (error) {
+					// The notice after the body still tells main, before the reply.
+					logger.warn("Worker job could not watch its retained artifacts", {
+						jobId: row.id,
+						error: errorText(error),
+					});
+				}
+				if (watchSettled) this.#watchSettled(row, watchSettled);
+				return row.id;
+			},
+		};
 	}
 
 	/** Tell main that a job's artifacts slot holds artifacts. Never throws; main ignores a repeat. */
@@ -570,6 +678,11 @@ export class RemoteAsyncJobManager
 		return this.#row(wire);
 	}
 
+	async getJobAsync(id: string): Promise<AsyncJob | undefined> {
+		const wire = await this.#remote.call("getJob", id);
+		return wire ? this.#row(wire) : undefined;
+	}
+
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[] {
 		return this.#rows(this.#remote.callSync("getRunningJobs", filter));
 	}
@@ -582,14 +695,26 @@ export class RemoteAsyncJobManager
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
-	/** {@link getAllJobs} as a call that does not block this thread on main. */
-	async listJobs(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+	async transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]> {
+		return this.#remote.call("transferJobs", fromOwnerId, ownerId);
+	}
+
+	async getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
 		return this.#rows(await this.#remote.call("getAllJobs", filter));
+	}
+
+	async getRunningJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.#rows(await this.#remote.call("getRunningJobs", filter));
 	}
 
 	/** Main's `computeOwnerWake` over its manager and its own `registry` (this worker's proxy of it), in one round trip. */
 	ownerWake(registry: AgentRegistryApi | undefined, agentId: string | undefined): OwnerWake {
 		return this.#remote.callSync("ownerWake", registry, agentId);
+	}
+
+	/** {@link ownerWake}, awaited: the worker does not park on main while main's event loop is busy. */
+	ownerWakeAsync(registry: AgentRegistryApi | undefined, agentId: string | undefined): Promise<OwnerWake> {
+		return this.#remote.call("ownerWake", registry, agentId);
 	}
 
 	/**
@@ -609,6 +734,14 @@ export class RemoteAsyncJobManager
 		this.#remote.callSync("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
 	}
 
+	async closeOwnerJobsAsync(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+	): Promise<void> {
+		await this.#remote.call("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
+	}
+
 	outputsFor(id: string, generation: number): JobOutputSet {
 		return {
 			list: async () => (await this.#remote.call("listOutputs", id, generation)) ?? [],
@@ -616,9 +749,14 @@ export class RemoteAsyncJobManager
 		};
 	}
 
+	/**
+	 * Registered by an awaited call: main serves it before any later frame of this worker, so a job this worker
+	 * registers, hands over or claims afterwards finds the sink in place ({@link openedOnMain}).
+	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, notify?: (batch: JobNotify) => void): () => void {
-		return localUnsubscribe(
-			this.#remote.callSync(
+		return openedOnMain(
+			"registerDeliverySink",
+			this.#remote.call(
 				"registerDeliverySink",
 				ownerId,
 				(jobId, text, job) => sink(jobId, text, job ? this.#row(job) : undefined),
@@ -657,8 +795,19 @@ export class RemoteAsyncJobManager
 	controllerFor(jobId: string, generation: number): AbortController {
 		const existing = this.#controllers.get(generation);
 		if (existing) return existing;
+		return this.#controllerOf(jobId, generation, this.#remote.callSync("signal", jobId, generation));
+	}
+
+	/** {@link controllerFor} with main's signal read by an awaited call. */
+	async controllerForAsync(jobId: string, generation: number): Promise<AbortController> {
+		const existing = this.#controllers.get(generation);
+		if (existing) return existing;
+		const signal = await this.#remote.call("signal", jobId, generation);
+		return this.#controllers.get(generation) ?? this.#controllerOf(jobId, generation, signal);
+	}
+
+	#controllerOf(jobId: string, generation: number, signal: AbortSignal | undefined): AbortController {
 		const controller = new AbortController();
-		const signal = this.#remote.callSync("signal", jobId, generation);
 		if (!signal) return controller;
 		const local = fromWireSignal(signal);
 		if (local.aborted) {

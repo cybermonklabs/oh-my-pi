@@ -165,6 +165,11 @@ export interface AgentSessionHandle {
 	 */
 	readonly hasPendingWake: boolean;
 	/**
+	 * {@link hasPendingWake}, read without blocking: on a subagent worker the parts that live on main (or on the
+	 * session's home thread) are awaited instead of parking the worker on main.
+	 */
+	hasPendingWakeAsync(): Promise<boolean>;
+	/**
 	 * The job manager holding the agent's background jobs, as this thread reaches it: the lifecycle reads there what
 	 * the agent still owns before it parks it. Main's handle of a session homed on another thread reaches main's.
 	 */
@@ -192,6 +197,11 @@ export interface AgentSessionHandle {
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
 	/**
+	 * {@link subscribeRunState}, set up without blocking: a handle for a session homed on another thread opens its
+	 * forwarding subscription on main by an awaited call. Transitions reach `listener` once this settles.
+	 */
+	subscribeRunStateAsync(listener: (state: "running" | "idle") => void): Promise<() => void>;
+	/**
 	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session event
 	 * carries (an IRC wake that ends without a turn, a hold released, a job settling, a prompt that fails before its
 	 * turn); returns the unsubscribe function.
@@ -205,6 +215,11 @@ export interface AgentSessionHandle {
 	getSessionAgents(): AgentDefinition[];
 	/** Whether a message from `from` still waits for a turn of its own. */
 	hasQueuedIrcFrom(from: string): boolean;
+	/**
+	 * Whether the agent can answer `from` without being messaged again: {@link isStreaming} or
+	 * {@link hasQueuedIrcFrom}. Read without blocking: a handle for a session homed on another thread awaits main.
+	 */
+	canAnswerAsync(from: string): Promise<boolean>;
 	/** Whether a queued IRC message, injected as a user turn at the next step boundary, ends a `wait`. */
 	hasIrcInterrupts(): boolean;
 	/** Emit a display-only IRC relay observation on this session's UI. */

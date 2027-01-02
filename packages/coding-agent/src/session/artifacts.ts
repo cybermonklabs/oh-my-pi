@@ -67,6 +67,8 @@ export interface ArtifactManagerApi {
 	 * `getArtifactsDir()` and `resolveLocalRoot` key off; null without a session file.
 	 */
 	readonly sessionDir: string | null;
+	/** {@link sessionDir}, awaited; for a manager that reads it from another thread (a subagent worker's of main's). */
+	readSessionDir?(): Promise<string | null>;
 	/** Claim a new spill id and its file without writing content. */
 	allocatePath(): Promise<{ id: string; path: string }>;
 	/** Save `content` as a new spill; returns its id. */

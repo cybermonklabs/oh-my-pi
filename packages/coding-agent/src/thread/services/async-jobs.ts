@@ -24,6 +24,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobType,
 } from "../../async/job-manager";
 import type { RetainedArtifacts } from "../../async/retained-artifacts";
 import { TextTap } from "../../job-widgets/text-tap";
@@ -39,6 +40,7 @@ import {
 	type JobFeedDelta,
 	toWireSignal,
 	type WireJobFeed,
+	type WireJobRun,
 	type WireRegisterOptions,
 	type WireRunContext,
 } from "./async-jobs-protocol";
@@ -345,6 +347,95 @@ function serveManager(
 	const retainedMirrors = new WeakMap<AsyncJobManager, Map<number, RetainedMirrorEntry>>();
 	/** Each worker job's settle by row generation, kept from its registration until the row goes. */
 	const rowSettles = new WeakMap<AsyncJobManager, Map<number, RowSettleEntry>>();
+	/** Registers a worker's job on main's manager: main's row id and generation. */
+	const register = (
+		manager: AsyncJobManager,
+		type: AsyncJobType,
+		label: string,
+		run: WireJobRun,
+		options: WireRegisterOptions | undefined,
+	): Pick<AsyncJob, "id" | "generation"> => {
+		const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
+		const opts = mainRegisterOptions(options, feed);
+		const release = options?.outputs && peer.retain?.();
+		const stop = release && subscriptions.track(threadId, release);
+		if (stop) {
+			opts.onRetire = async () => {
+				try {
+					await options?.onRetire?.();
+				} finally {
+					stop();
+				}
+			};
+		}
+		const releaseRetained = options?.releaseRetainedArtifacts;
+		let mirrors = retainedMirrors.get(manager);
+		if (!mirrors) {
+			mirrors = new Map();
+			retainedMirrors.set(manager, mirrors);
+		}
+		const byGeneration = mirrors;
+		let generation: number | undefined;
+		let settles = rowSettles.get(manager);
+		if (!settles) {
+			settles = new Map();
+			rowSettles.set(manager, settles);
+		}
+		const settlesByGeneration = settles;
+		const rowSettled = Promise.withResolvers<void>();
+		// The manager calls it once the row settles: main answers the worker's `whenSettled` with no lookup.
+		opts.onSettled = () => {
+			rowSettled.resolve();
+		};
+		// Kept until the row goes, so a wait that reaches main after the settle needs no lookup either.
+		const retire = opts.onRetire;
+		opts.onRetire = () => {
+			if (generation !== undefined) settlesByGeneration.delete(generation);
+			return retire?.();
+		};
+		const retained = releaseRetained
+			? new MirroredRetainedArtifacts(
+					releaseRetained,
+					() => {
+						const hold = peer.retain?.();
+						return hold && subscriptions.track(threadId, hold);
+					},
+					() => {
+						if (generation !== undefined) byGeneration.delete(generation);
+					},
+				)
+			: undefined;
+		if (retained) opts.retainedArtifacts = retained;
+		try {
+			// The receipt comes from the row `admit` inserted: no lookup after the insert can fail the registration.
+			const receipt = manager.admit(
+				type,
+				label,
+				async ctx => {
+					try {
+						return await run({
+							jobId: ctx.jobId,
+							signal: toWireSignal(ctx.signal),
+							reportProgress: ctx.reportProgress,
+							markRunning: ctx.markRunning,
+							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
+						} satisfies WireRunContext);
+					} finally {
+						// The job ended, with or without its final delta: keep the widget's last data as it is.
+						feed?.seal();
+					}
+				},
+				opts,
+			);
+			generation = receipt.generation;
+			settlesByGeneration.set(receipt.generation, { id: receipt.id, settled: rowSettled.promise });
+			if (retained) byGeneration.set(receipt.generation, { id: receipt.id, mirror: retained });
+			return receipt;
+		} catch (error) {
+			stop?.();
+			throw error;
+		}
+	};
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -372,6 +463,12 @@ function serveManager(
 			const job = manager.getJob(id);
 			if (job?.generation === generation) job.resultTail = tail;
 		},
+		recordJobEnd: (manager, id, generation, end) => {
+			const job = manager.getJob(id);
+			if (job?.generation !== generation) return;
+			if (end.resultTail) job.resultTail = end.resultTail;
+			job.endTime = end.endTime;
+		},
 		ownerWake: (manager, registry, agentId) => computeOwnerWake(manager, registry, agentId),
 		onJobSettled: (manager, listener) =>
 			subscriptions.track(
@@ -388,88 +485,9 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
-		register: (manager, type, label, run, options) => {
-			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
-			const opts = mainRegisterOptions(options, feed);
-			const release = options?.outputs && peer.retain?.();
-			const stop = release && subscriptions.track(threadId, release);
-			if (stop) {
-				opts.onRetire = async () => {
-					try {
-						await options?.onRetire?.();
-					} finally {
-						stop();
-					}
-				};
-			}
-			const releaseRetained = options?.releaseRetainedArtifacts;
-			let mirrors = retainedMirrors.get(manager);
-			if (!mirrors) {
-				mirrors = new Map();
-				retainedMirrors.set(manager, mirrors);
-			}
-			const byGeneration = mirrors;
-			let generation: number | undefined;
-			let settles = rowSettles.get(manager);
-			if (!settles) {
-				settles = new Map();
-				rowSettles.set(manager, settles);
-			}
-			const settlesByGeneration = settles;
-			const rowSettled = Promise.withResolvers<void>();
-			// The manager calls it once the row settles: main answers the worker's `whenSettled` with no lookup.
-			opts.onSettled = () => {
-				rowSettled.resolve();
-			};
-			// Kept until the row goes, so a wait that reaches main after the settle needs no lookup either.
-			const retire = opts.onRetire;
-			opts.onRetire = () => {
-				if (generation !== undefined) settlesByGeneration.delete(generation);
-				return retire?.();
-			};
-			const retained = releaseRetained
-				? new MirroredRetainedArtifacts(
-						releaseRetained,
-						() => {
-							const hold = peer.retain?.();
-							return hold && subscriptions.track(threadId, hold);
-						},
-						() => {
-							if (generation !== undefined) byGeneration.delete(generation);
-						},
-					)
-				: undefined;
-			if (retained) opts.retainedArtifacts = retained;
-			try {
-				// The receipt comes from the row `admit` inserted: no lookup after the insert can fail the registration.
-				const receipt = manager.admit(
-					type,
-					label,
-					async ctx => {
-						try {
-							return await run({
-								jobId: ctx.jobId,
-								signal: toWireSignal(ctx.signal),
-								reportProgress: ctx.reportProgress,
-								markRunning: ctx.markRunning,
-								pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-							} satisfies WireRunContext);
-						} finally {
-							// The job ended, with or without its final delta: keep the widget's last data as it is.
-							feed?.seal();
-						}
-					},
-					opts,
-				);
-				generation = receipt.generation;
-				settlesByGeneration.set(receipt.generation, { id: receipt.id, settled: rowSettled.promise });
-				if (retained) byGeneration.set(receipt.generation, { id: receipt.id, mirror: retained });
-				return receipt;
-			} catch (error) {
-				stop?.();
-				throw error;
-			}
-		},
+		register: (manager, type, label, run, options) => register(manager, type, label, run, options),
+		registerUnlessAtCapacity: (manager, type, label, run, options) =>
+			manager.atCapacity ? undefined : register(manager, type, label, run, options),
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
@@ -495,6 +513,7 @@ function serveManager(
 		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
+		consumeJobResultsAt: (manager, jobs) => manager.consumeJobResultsAt(jobs),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),
@@ -518,6 +537,7 @@ function serveManager(
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
+		claimQueuedDeliveries: (manager, ownerId, entries) => manager.claimQueuedDeliveries(ownerId, entries),
 		whenSettled: async (manager, jobId, generation) => {
 			// A row this worker registered and the manager still holds: the settle its registration bound, no lookup.
 			const entry = rowSettles.get(manager)?.get(generation);

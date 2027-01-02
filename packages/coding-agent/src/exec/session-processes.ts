@@ -77,13 +77,13 @@ export async function listLeftoverProcesses(
 	sessionId: string,
 	held: readonly HeldProcess[],
 	excludedPids: Iterable<number>,
-	excludedAfterScan: () => Iterable<number>,
+	excludedAfterScan: () => Iterable<number> | Promise<Iterable<number>>,
 ): Promise<LeftoverProcess[]> {
 	if (!sessionId) return [];
 	const excluded = new Set(excludedPids);
 	const tagged = await listProcessesWithEnvPrefixAsync(BASH_SESSION_ENV, `${sessionId}@`);
 	// Read at once: a job's child that the table holds can end, and leave the job's pids, while the lookups below run.
-	for (const pid of excludedAfterScan()) excluded.add(pid);
+	for (const pid of await excludedAfterScan()) excluded.add(pid);
 	const procs = await ownedTagged(sessionId, tagged);
 	const seen = new Set(procs.map(proc => proc.pid));
 	const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);

@@ -17,12 +17,28 @@ import { resolveClaudePaths } from "../config/claude-paths";
 import { daemonDir } from "../daemon/paths";
 import type { ResolveContext } from "../internal-urls/types";
 
+type FileChangePrivacyContext = Pick<ResolveContext, "session" | "localProtocolOptions" | "sessionFile">;
+
 /** Locations, not filename rules: native collectors also check resolved paths and built-in credential names. */
-export function getFileChangePrivacy({
-	session,
-	localProtocolOptions,
-	sessionFile,
-}: Pick<ResolveContext, "session" | "localProtocolOptions" | "sessionFile"> = {}): FileChangePrivacy {
+export function getFileChangePrivacy(context: FileChangePrivacyContext = {}): FileChangePrivacy {
+	const options = context.localProtocolOptions ?? context.session?.localProtocolOptions;
+	return fileChangePrivacy(context, options?.getArtifactsDir?.());
+}
+
+/**
+ * {@link getFileChangePrivacy}, with the `local://` artifacts dir awaited where the options can read it that way:
+ * a subagent worker's bash call awaits main for it instead of holding the whole worker while main is busy.
+ */
+export async function getFileChangePrivacyAsync(context: FileChangePrivacyContext = {}): Promise<FileChangePrivacy> {
+	const options = context.localProtocolOptions ?? context.session?.localProtocolOptions;
+	const artifactsDir = options?.readArtifactsDir ? await options.readArtifactsDir() : options?.getArtifactsDir?.();
+	return fileChangePrivacy(context, artifactsDir);
+}
+
+function fileChangePrivacy(
+	{ session, sessionFile }: FileChangePrivacyContext,
+	protocolArtifactsDir: string | null | undefined,
+): FileChangePrivacy {
 	const env = process.env;
 	const privatePaths = new Set<string>();
 	function add(value: string | null | undefined): void {
@@ -51,7 +67,7 @@ export function getFileChangePrivacy({
 	add(sessionFile ?? session?.getSessionFile?.());
 	add(session?.getArtifactsDir?.());
 	// Subagents may pin local:// to their parent's artifacts while writing a different transcript.
-	add((localProtocolOptions ?? session?.localProtocolOptions)?.getArtifactsDir?.());
+	add(protocolArtifactsDir);
 	// Temp roots are always excluded, even when a worktree lives inside one.
 	// The native policy checks both their logical and physical spellings.
 	add(os.tmpdir());
