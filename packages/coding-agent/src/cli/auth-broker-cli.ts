@@ -880,13 +880,16 @@ const ROTATE_GRACE_MS = 1_000;
 /** What the broker answered a bearer: a snapshot, the marked 401 of a bearer it does not accept, or anything else. */
 type BearerProbe = "accepted" | "rejected" | "unknown";
 
-/** One authenticated snapshot request to the broker at `url` with `bearer`; a failed connection is `unknown`. */
-async function probeBrokerBearer(url: string, bearer: string): Promise<BearerProbe> {
+/**
+ * One authenticated snapshot request to the broker at `url` with `bearer`, given up at `deadline` (epoch ms); a
+ * failed connection or an answer after the deadline is `unknown`.
+ */
+async function probeBrokerBearer(url: string, bearer: string, deadline: number): Promise<BearerProbe> {
 	try {
 		const response = await fetch(`${url}/v1/snapshot`, {
 			headers: { Authorization: `Bearer ${bearer}` },
 			redirect: "error",
-			signal: AbortSignal.timeout(ROTATE_APPLY_TIMEOUT_MS),
+			signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
 		});
 		await response.body?.cancel().catch(() => {});
 		if (response.status === 200) return "accepted";
@@ -899,14 +902,19 @@ async function probeBrokerBearer(url: string, bearer: string): Promise<BearerPro
 	}
 }
 
-/** Whether the broker at `url` answers each bearer as `expected` within {@link ROTATE_APPLY_TIMEOUT_MS}. */
+/**
+ * Whether the broker at `url` answers each bearer as `expected` within {@link ROTATE_APPLY_TIMEOUT_MS}. Each probe
+ * gets only the time left, and answers that arrive after the deadline do not count, so a slow broker fails the
+ * wait at the deadline.
+ */
 async function brokerAnswers(url: string, expected: ReadonlyArray<readonly [string, BearerProbe]>): Promise<boolean> {
 	const deadline = Date.now() + ROTATE_APPLY_TIMEOUT_MS;
 	for (;;) {
-		const answers = await Promise.all(expected.map(([bearer]) => probeBrokerBearer(url, bearer)));
+		const answers = await Promise.all(expected.map(([bearer]) => probeBrokerBearer(url, bearer, deadline)));
+		const left = deadline - Date.now();
+		if (left <= 0) return false;
 		if (answers.every((answer, index) => answer === expected[index][1])) return true;
-		if (Date.now() >= deadline) return false;
-		await Bun.sleep(ROTATE_PROBE_INTERVAL_MS);
+		await Bun.sleep(Math.min(ROTATE_PROBE_INTERVAL_MS, left));
 	}
 }
 
