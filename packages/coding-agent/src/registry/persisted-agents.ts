@@ -104,7 +104,11 @@ function latchOwnershipValid(
 	return true;
 }
 
-async function resolveRootSessionFile(
+/**
+ * The root transcript of the session tree `hint` (else the main session) lives in, found by climbing parent
+ * transcripts, without the roster scan. A fault reading the store is thrown.
+ */
+export async function resolveRootSessionFile(
 	registry: AgentRegistryApi,
 	hint?: string | null,
 	storage?: SessionStorage,
