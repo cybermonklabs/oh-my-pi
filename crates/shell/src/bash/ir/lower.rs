@@ -1448,7 +1448,7 @@ impl Lower {
 		if self.deferred {
 			let syntax = (kept || !self.source_replay).then(subtree);
 			if kept {
-				body.kept_syntax.clone_from(&syntax);
+				body.kept_syntax.clone_from(&self.unit.kept_syntax);
 			}
 			body.deferred = Some(if self.source_replay {
 				BString::default()
@@ -1459,7 +1459,7 @@ impl Lower {
 			return Ok(body);
 		}
 		if kept {
-			body.kept_syntax = Some(subtree());
+			body.kept_syntax.clone_from(&self.unit.kept_syntax);
 		}
 		let mut sub = Self {
 			unit:          body,
