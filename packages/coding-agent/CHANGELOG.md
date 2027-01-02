@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- With OTLP export on, each session, subagents included, sends a `create_agent` span under its own session id when it opens, so a subagent that stops before its first model call still appears in traces
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

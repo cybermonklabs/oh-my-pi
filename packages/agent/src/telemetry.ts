@@ -186,7 +186,7 @@ export const GenAIOperation = {
 export type GenAIOperationName = (typeof GenAIOperation)[keyof typeof GenAIOperation];
 
 /** Identifies which agent span a callback is reporting on. */
-export type TelemetrySpanKind = "invoke_agent" | "chat" | "execute_tool" | "handoff" | "judgment";
+export type TelemetrySpanKind = "create_agent" | "invoke_agent" | "chat" | "execute_tool" | "handoff" | "judgment";
 
 /**
  * Aggregated usage + cost surface passed to {@link AgentTelemetryConfig.costEstimator}.
@@ -307,7 +307,8 @@ export interface AgentTelemetryWarning {
 		| "on_span_end_failed"
 		| "normalize_agent_name_failed"
 		| "normalize_provider_failed"
-		| "on_telemetry_warning_failed";
+		| "on_telemetry_warning_failed"
+		| "session_open_span_failed";
 	readonly message: string;
 	readonly error?: unknown;
 }
@@ -564,6 +565,8 @@ function resolveDynamicAttributes(telemetry: AgentTelemetry, ctx: TelemetryAttri
 
 function kindToOperation(kind: TelemetrySpanKind): GenAIOperationName | undefined {
 	switch (kind) {
+		case "create_agent":
+			return GenAIOperation.CreateAgent;
 		case "invoke_agent":
 			return GenAIOperation.InvokeAgent;
 		case "chat":
@@ -691,6 +694,51 @@ function safeOnSpanEnd(telemetry: AgentTelemetry | undefined, ctx: TelemetryHook
 		emitTelemetryWarning(telemetry, {
 			code: "on_span_end_failed",
 			message: "onSpanEnd threw; swallowing telemetry hook failure",
+			error: err,
+		});
+	}
+}
+
+/** Conversation ids each telemetry config already sent its `create_agent` span for. */
+const openedConversations = new WeakMap<AgentTelemetryConfig, Set<string>>();
+
+/**
+ * Record that a session opened: one `create_agent` span, ended as soon as it starts, with the
+ * envelope every other span of the session carries (`gen_ai.conversation.id`, agent identity,
+ * configured and resolved attributes). A session that ends before its first model call, such as a
+ * subagent stopped during startup, has no other span, so without this its conversation id reaches
+ * no trace. No model attribute: the span is no model call. Sent once per telemetry config and
+ * conversation id, so a host may call it from each place a session can first open. No-op when
+ * telemetry is disabled.
+ *
+ * **Non-fatal.** Its callers run while a session starts, so a tracer that throws (a remote tracer
+ * whose channel closed) is reported through {@link AgentTelemetryConfig.onTelemetryWarning} and
+ * swallowed; the id stays unsent, so a later caller tries again.
+ */
+export function recordSessionOpen(telemetry: AgentTelemetry | undefined): void {
+	if (!telemetry) return;
+	const conversationId = telemetry.conversationId;
+	let opened: Set<string> | undefined;
+	if (conversationId) {
+		opened = openedConversations.get(telemetry.config);
+		if (!opened) {
+			opened = new Set();
+			openedConversations.set(telemetry.config, opened);
+		}
+		if (opened.has(conversationId)) return;
+	}
+	try {
+		const agent = normalizedTelemetryAgent(telemetry);
+		const name = agent?.name ? `create_agent ${agent.name}` : "create_agent";
+		const span = startSpan(telemetry, "create_agent", name, { spanKind: SpanKind.INTERNAL });
+		if (!span) return;
+		if (conversationId) opened?.add(conversationId);
+		safeOnSpanEnd(telemetry, { span, kind: "create_agent", model: undefined, agent, conversationId });
+		span.end();
+	} catch (err) {
+		emitTelemetryWarning(telemetry, {
+			code: "session_open_span_failed",
+			message: "the session-open span failed; swallowing telemetry failure",
 			error: err,
 		});
 	}

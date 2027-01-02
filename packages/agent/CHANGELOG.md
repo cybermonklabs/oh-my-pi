@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `recordSessionOpen()`, which emits a `create_agent` span with the session's `gen_ai.conversation.id` and agent identity, so a session that ends before its first model call still has a span
+- `TelemetrySpanKind` now includes `"create_agent"`: `onSpanStart`, `onSpanEnd` and `resolveAttributes` also receive the session-open span (with no model), and a tracer failure while sending it is reported as the `session_open_span_failed` warning
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AgentBusyError, type AgentTelemetryConfig, type Tracer } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	type AgentTelemetryConfig,
+	GenAIAttr,
+	GenAIOperation,
+	type Tracer,
+} from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,6 +27,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 function createAssistantStopMessage(text: string): AssistantMessage {
@@ -1420,5 +1427,35 @@ describe("runSubprocess telemetry propagation", () => {
 
 		expect(createAgentSessionSpy).toHaveBeenCalledTimes(1);
 		expect(createAgentSessionSpy.mock.calls[0]?.[0]?.telemetry).toBeUndefined();
+	});
+
+	it("a spawn that fails before its AgentSession exists still sends a span under its own session id", async () => {
+		const exporter = new InMemorySpanExporter();
+		const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+		// The transcript is open, and then session startup fails (a cancel or a startup error
+		// lands before createAgentSession builds the AgentSession), so no loop or session span runs.
+		const createAgentSessionSpy = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockRejectedValue(new Error("startup failed before the session existed"));
+		const parentTelemetry: AgentTelemetryConfig = {
+			tracer: provider.getTracer("executor-open-span-test"),
+			conversationId: "parent-conversation",
+		};
+
+		const result = await runSubprocess({ ...baseOptions, id: "0-OpenSpan", parentTelemetry });
+		await provider.forceFlush();
+
+		expect(result.exitCode).not.toBe(0);
+		const sessionId = createAgentSessionSpy.mock.calls[0]?.[0]?.sessionManager?.getSessionId();
+		expect(sessionId).toBeString();
+		const opened = exporter
+			.getFinishedSpans()
+			.filter(span => span.attributes[GenAIAttr.OperationName] === GenAIOperation.CreateAgent)
+			.map(span => ({
+				conversationId: span.attributes[GenAIAttr.ConversationId],
+				agentId: span.attributes[GenAIAttr.AgentId],
+			}));
+		expect(opened).toEqual([{ conversationId: sessionId, agentId: "0-OpenSpan" }]);
+		await provider.shutdown();
 	});
 });

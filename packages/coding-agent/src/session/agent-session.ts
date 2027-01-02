@@ -40,6 +40,7 @@ import {
 	type BeforeToolCallResult,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
+	recordSessionOpen,
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
@@ -6534,6 +6535,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// conversation's session id/metadata (issue #6625). Guarded because this
 		// runs once during construction before the advisor controller exists.
 		if (this.#advisors) this.#advisors.refreshProviderIdentity();
+		// One `create_agent` span the first time this session runs under a conversation id: at
+		// construction and after each switch to a new session (recordSessionOpen sends it once per
+		// telemetry config and id). A session that ends before its first model call, such as a
+		// subagent stopped during startup, has no other span under its own id.
+		recordSessionOpen(resolveTelemetry(this.agent.telemetry, sid));
 	}
 
 	#notifySessionChangeCallbacks(): void {
