@@ -5294,7 +5294,7 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 		let ended =
 			bash && e.waiting == Some(proc::Awaited::Jobs { force: true }) && e.wait_for.is_empty();
 		if waiting
-			&& !ended
+			&& !(ended && false)
 			&& e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
 		{
 			e.waiting = Some(proc::Awaited::Jobs { force: true });
