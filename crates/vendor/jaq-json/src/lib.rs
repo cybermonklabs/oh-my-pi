@@ -369,9 +369,6 @@ fn str_bounds_from_start(b: &[u8], start: Option<&Val>, end: Option<&Val>) -> Op
         None => b.len(),
         Some(de) => {
             let mut e = if de > f64::from(i32::MAX) { i32::MAX as usize } else { de as usize };
-            if (e as f64) < de {
-                e += 1;
-            }
             str_offset(b, true, e)
         }
     };
