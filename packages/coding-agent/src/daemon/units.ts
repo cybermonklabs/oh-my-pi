@@ -21,7 +21,7 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
+import { adoptChild, type ProcessIdentity, processIdentity, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
 import {
@@ -67,6 +67,11 @@ const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
 const DETACHED_POLL_MS = 250;
 /** How often an unleased unit that reports in-flight work is re-checked for idleness. */
 const BUSY_RECHECK_MS = 1_000;
+/** How soon a start mark that a launch could not read (no descriptor was free) is read again while the process is held. */
+const PID_START_REREAD_MS = 250;
+/** First wait before rows the store refused are written again; it doubles while the store keeps refusing them. */
+const PERSIST_RETRY_BASE_MS = 1_000;
+const PERSIST_RETRY_MAX_MS = 30_000;
 /** Store meta key: fds the previous image kept across its re-exec, claimed by restored units or closed. */
 const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
@@ -533,6 +538,10 @@ export class UnitTable {
 	readonly #moduleChildren = new Set<ManagedChild>();
 	/** Fds the previous image kept across the re-exec that no unit has claimed yet. */
 	readonly #inheritedFds = new Set<number>();
+	/** Units whose row the store refused (a full or read-only disk); each is written again later. */
+	readonly #owedWrites = new Set<UnitEntry>();
+	#owedRetry: NodeJS.Timeout | undefined;
+	#owedRetryMs = PERSIST_RETRY_BASE_MS;
 	#holdIdleUntil = 0;
 	#shuttingDown = false;
 
@@ -899,10 +908,13 @@ export class UnitTable {
 				if (operation.signal === "SIGINT") runtime.pty.write("\u0003");
 				else runtime.pty.kill();
 			} else {
-				const pid = entry.snapshot.pids[0];
-				const processRef = pid === undefined ? null : Process.fromPid(pid);
-				if (!processRef) throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
-				processRef.killTree(SIGNAL_NUMBER[operation.signal]);
+				const found = this.#identify(entry);
+				// No other process can have the pid of a child this image has not reaped: its own handle signals it.
+				const handle = runtime.child?.reaped === false ? runtime.child : undefined;
+				if (found.kind === "same") found.process.killTree(SIGNAL_NUMBER[operation.signal]);
+				else if (found.kind === "unknown" && handle) handle.kill(operation.signal);
+				else if (found.kind === "unknown") throw new Error(`Unit ${entry.snapshot.key}: ${this.#unproven(entry)}`);
+				else throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
 			}
 		}
 		return { unit: copySnapshot(entry.snapshot) };
@@ -1198,6 +1210,8 @@ export class UnitTable {
 			const state = child.state();
 			keep.add(state.stdin).add(state.stdout).add(state.stderr);
 		}
+		// The next image reads the store: rows it refused before get one more write.
+		this.#writeOwed();
 		const fds = Array.from(keep);
 		this.#store.setMeta(INHERITED_FDS_META, JSON.stringify(fds));
 		return fds;
@@ -1268,6 +1282,10 @@ export class UnitTable {
 			clearTimeout(runtime?.restartTimer);
 			await runtime?.log?.close();
 		}
+		// The next daemon reads the store: rows it refused before get one more write.
+		this.#writeOwed();
+		clearTimeout(this.#owedRetry);
+		this.#owedRetry = undefined;
 		await this.#disposeModules();
 	}
 
@@ -1607,6 +1625,9 @@ export class UnitTable {
 		}
 		const target = Process.fromPid(pid);
 		if (!target || target.status() !== "running") throw new Error(`No process with pid ${pid}`);
+		// Without its start nothing could later prove that the pid still names this process, so no stop could end it.
+		const startedAt = target.startTime();
+		if (startedAt === null) throw new Error(`Process ${pid} cannot be adopted: its start time cannot be read`);
 		for (const other of this.#units.values()) {
 			if (!isTerminal(other.snapshot.state) && other.snapshot.pids.includes(pid)) {
 				throw new Error(`Process ${pid} already belongs to ${other.snapshot.kind} unit ${other.snapshot.key}`);
@@ -1626,8 +1647,8 @@ export class UnitTable {
 		snapshot.command = target.args().join(" ") || undefined;
 		snapshot.state = "running";
 		snapshot.pids = [pid];
-		entry.pidStartedAt = target.startTime() ?? undefined;
-		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
+		entry.pidStartedAt = startedAt;
+		snapshot.startedAt = startedAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
 		const dir = unitLogDir(snapshot.id);
@@ -1891,11 +1912,54 @@ export class UnitTable {
 		entry.snapshot.pids = [pid];
 		entry.pidStartedAt = processStartTime(pid);
 		this.#transition(entry);
+		if (entry.pidStartedAt === undefined) this.#rereadPidStart(entry, entry.procRuntime!.launch);
+	}
+
+	/**
+	 * Read a start mark that the launch could not read again soon, while this image still holds the process: once it
+	 * no longer does, the pid may name another process, and a daemon that crashed could prove nothing about it.
+	 */
+	#rereadPidStart(entry: UnitEntry, launch: number): void {
+		setTimeout(() => {
+			if (this.#shuttingDown || entry.procRuntime?.launch !== launch || entry.pidStartedAt !== undefined) return;
+			if (!this.#holds(entry)) return;
+			this.#identify(entry);
+			if (entry.pidStartedAt === undefined) this.#rereadPidStart(entry, launch);
+		}, PID_START_REREAD_MS).unref();
 	}
 
 	#trackPidStart(entry: UnitEntry): void {
 		const pid = entry.snapshot.pids[0];
 		entry.pidStartedAt = pid === undefined ? undefined : processStartTime(pid);
+	}
+
+	/** Whether this image holds the unit's process, so that no other process can have its pid. */
+	#holds(entry: UnitEntry): boolean {
+		const runtime = entry.procRuntime;
+		return Boolean(
+			runtime?.child?.reaped === false || runtime?.pty || (runtime?.detached && !runtime.detached.exited),
+		);
+	}
+
+	/**
+	 * What the unit's pid and start mark prove about the process that has the pid now; `gone` without a pid. No other
+	 * process can have the pid of one this image launched and still holds, so a start mark its launch could not read
+	 * (no descriptor was free) is read again first.
+	 */
+	#identify(entry: UnitEntry): ProcessIdentity {
+		const pid = entry.snapshot.pids[0];
+		if (pid === undefined) return { kind: "gone" };
+		if (entry.pidStartedAt === undefined && this.#holds(entry)) {
+			entry.pidStartedAt = processStartTime(pid);
+			if (entry.pidStartedAt !== undefined) this.#persist(entry);
+		}
+		return processIdentity(pid, entry.pidStartedAt);
+	}
+
+	/** Why the unit's process is left alone when {@link #identify} finds it `unknown`. */
+	#unproven(entry: UnitEntry): string {
+		const why = entry.pidStartedAt === undefined ? "its start was never recorded" : "its start cannot be read now";
+		return `process ${entry.snapshot.pids[0]} was not signalled: nothing proves it is still this unit's process (${why})`;
 	}
 
 	#ptyHandlers(entry: UnitEntry, launch: number, session: PtySession): (error: Error | null, chunk: string) => void {
@@ -1928,18 +1992,22 @@ export class UnitTable {
 				// The native run gives up waiting for a child that outlives its kill and reports `cancelled` with no exit
 				// status. That child is still the unit's process: settling now would clear its pid, and a restart would
 				// launch a second one beside it. It settles when that process exits.
-				const pid = entry.snapshot.pids[0];
-				if (result.exitCode === undefined && result.cancelled && pid !== undefined) {
-					const live = isSameProcess(pid, entry.pidStartedAt) ? Process.fromPid(pid) : null;
-					if (live?.status() === "running") {
+				if (result.exitCode === undefined && result.cancelled) {
+					const found = this.#identify(entry);
+					if (found.kind !== "gone") {
 						// The native session itself is closed and refuses further calls: a later stop kills the process
-						// through its pin, not through this session.
+						// through its pin, not through this session. One that cannot be read now (no descriptor left) is
+						// polled until it is provably gone.
 						const runtime = entry.procRuntime;
 						if (runtime?.launch === launch && runtime.pty === session) runtime.pty = undefined;
-						void live.waitForExit().then(
-							() => this.#settleProc(entry, launch),
-							error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
-						);
+						if (found.kind === "unknown") {
+							this.#monitorDetached(entry, launch);
+						} else {
+							void found.process.waitForExit().then(
+								() => this.#settleProc(entry, launch),
+								error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+							);
+						}
 						return;
 					}
 				}
@@ -2229,16 +2297,23 @@ export class UnitTable {
 		}
 	}
 
-	/** Catch up a detached unit's output and notice its exit when no process handle reports it. */
+	/**
+	 * Catch up a detached unit's output, and notice the exit of a unit whose process no handle of this image reports:
+	 * only a process that is provably gone settles it. One that cannot be read now (no descriptor left), or whose start
+	 * was never recorded, may still be the unit's.
+	 */
 	async #refreshDetached(entry: UnitEntry): Promise<void> {
 		const runtime = entry.procRuntime;
-		if (!runtime || entry.snapshot.policy.survive !== "detached" || isSettled(entry.snapshot.state)) return;
+		if (!runtime || isSettled(entry.snapshot.state)) return;
 		const launch = runtime.launch;
 		await this.#readDetachedOutput(entry, launch);
-		if (launch !== runtime.launch || (runtime.detached && !runtime.detached.exited)) return;
-		const pid = entry.snapshot.pids[0];
-		if (pid !== undefined && isSameProcess(pid, entry.pidStartedAt)) return;
-		await this.#settleProc(entry, launch);
+		if (launch !== runtime.launch) return;
+		if (runtime.child || runtime.pty || (runtime.detached && !runtime.detached.exited)) {
+			// Its handle reports the exit; a start mark the launch could not read is read now.
+			if (entry.pidStartedAt === undefined) this.#identify(entry);
+			return;
+		}
+		if (this.#identify(entry).kind === "gone") await this.#settleProc(entry, launch);
 	}
 
 	async #pollPort(entry: UnitEntry, launch: number, ready: DaemonReadySpec): Promise<void> {
@@ -2421,10 +2496,22 @@ export class UnitTable {
 		}
 		entry.snapshot.state = "stopping";
 		this.#transition(entry);
-		const pid = entry.snapshot.pids[0];
-		const processRef = pid === undefined ? null : Process.fromPid(pid);
+		// Only a process proven to be the unit's is signalled: through its pin, or through this image's own handle on a
+		// child it has not reaped, whose pid no other process can have.
+		const found = this.#identify(entry);
+		const processRef = found.kind === "same" ? found.process : null;
+		const handle = found.kind === "unknown" && runtime.child?.reaped === false ? runtime.child : undefined;
 		if (processRef) await terminateUnitProcess(entry, processRef, timeoutMs, timeoutMs + 1_000);
-		else runtime.pty?.kill();
+		else if (runtime.pty) runtime.pty.kill();
+		else if (handle) {
+			handle.kill("SIGTERM");
+			await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs);
+			if (!handle.reaped) handle.kill("SIGKILL");
+		} else if (found.kind === "unknown") {
+			const message = this.#unproven(entry);
+			logger.warn("Daemon unit stop left its process alone", { id: entry.snapshot.id, message });
+			runtime.log?.append(`[stop: ${message}]\n`);
+		}
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
 		if (!settled && !isTerminal(entry.snapshot.state)) {
@@ -2432,7 +2519,9 @@ export class UnitTable {
 			// still running has not: settling it here would clear the entry's pids and mark it terminal, and the
 			// restart or replacing open behind this stop would then launch a second process under the same key.
 			// The pin taken before the kill is read, not the pid again: a pid reused since would read as running.
-			if (processRef?.status() !== "running") await this.#settleProc(entry, runtime.launch);
+			// Without a pin, only a pid that is provably gone settles it: one that cannot be read proves nothing.
+			const gone = processRef ? processRef.status() !== "running" : this.#identify(entry).kind === "gone";
+			if (gone) await this.#settleProc(entry, runtime.launch);
 		}
 	}
 
@@ -2560,11 +2649,11 @@ export class UnitTable {
 		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
 		const runtime = entry.procRuntime;
 		const pid = stored.snapshot.pids[0] ?? stored.pid;
-		const alive =
-			wasLive &&
-			stored.snapshot.state !== "stopping" &&
-			pid !== undefined &&
-			isSameProcess(pid, stored.pidStartedAt);
+		// What the recorded pid and start mark prove about the process that has the pid now. A process nothing proves
+		// to be the unit's (no start mark was recorded, or it cannot be read now) is neither signalled nor taken for gone.
+		const found: ProcessIdentity =
+			wasLive && pid !== undefined ? processIdentity(pid, stored.pidStartedAt) : { kind: "gone" };
+		const alive = wasLive && stored.snapshot.state !== "stopping" && pid !== undefined && found.kind !== "gone";
 		if (alive && survive === "detached") {
 			if (stored.snapshot.state === "restarting") entry.snapshot.state = proc?.ready ? "starting" : "running";
 			// The saved offset lags what the last daemon reported: read to the end before arming notify.
@@ -2596,23 +2685,31 @@ export class UnitTable {
 			return;
 		}
 		let survivor: Process | null = null;
-		if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
-			const target = Process.fromPid(pid);
-			if (target) await terminateUnitProcess(entry, target, 500, 2_000);
+		if (found.kind === "same") {
+			await terminateUnitProcess(entry, found.process, 500, 2_000);
 			// A process the kill did not end is still this unit's. Recording it as exited would clear its pid, and a
 			// restart would launch a second one beside it: it stays `stopping` and settles when it exits.
-			if (target?.status() === "running") survivor = target;
+			if (found.process.status() === "running") survivor = found.process;
 		}
-		if (survivor) {
+		if (survivor || found.kind === "unknown") {
+			// An unknown process was not signalled; it stays `stopping` too, and settles once its pid is provably gone.
 			entry.snapshot.state = "stopping";
 			runtime.stopRequested = true;
 			runtime.stopReason = "daemon exited";
 			runtime.recoveryOwner = stored.owner;
 			const launch = runtime.launch;
-			void survivor.waitForExit().then(
-				() => this.#settleProc(entry, launch),
-				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
-			);
+			if (survivor) {
+				void survivor.waitForExit().then(
+					() => this.#settleProc(entry, launch),
+					error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+				);
+			} else {
+				logger.warn("Restored daemon unit left its process alone", {
+					id: stored.id,
+					reason: this.#unproven(entry),
+				});
+				this.#monitorDetached(entry, launch);
+			}
 		} else if (wasLive) {
 			entry.snapshot.state = "exited";
 			entry.snapshot.pids = [];
@@ -2831,9 +2928,26 @@ export class UnitTable {
 		}
 	}
 
+	/** Write the unit's row. A row the store refuses is owed: written with the next row it takes, or by a retry. */
 	#persist(entry: UnitEntry): void {
 		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) return;
+		if (this.#write(entry)) this.#writeOwed();
+	}
+
+	/** Write every owed row; stops at the first the store refuses again, which schedules the next try. */
+	#writeOwed(): void {
+		for (const entry of this.#owedWrites) {
+			if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) {
+				this.#owedWrites.delete(entry);
+			} else if (!this.#write(entry)) return;
+		}
+		this.#owedRetryMs = PERSIST_RETRY_BASE_MS;
+	}
+
+	/** One row write; false when the store refused it (a full or read-only disk), and the row is then owed. */
+	#write(entry: UnitEntry): boolean {
 		const snapshot = entry.snapshot;
+		this.#owedWrites.delete(entry);
 		try {
 			this.#store.saveUnit({
 				id: snapshot.id,
@@ -2853,8 +2967,27 @@ export class UnitTable {
 				completion: entry.completion,
 				pendingCompletions: entry.pendingCompletions,
 			});
+			return true;
 		} catch (error) {
-			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
+			logger.warn("Failed to persist daemon unit; it is written again later", {
+				id: snapshot.id,
+				error: errorMessage(error),
+			});
+			this.#owedWrites.add(entry);
+			this.#retryOwedWrites();
+			return false;
 		}
+	}
+
+	/** Try the owed rows again after a wait that doubles while the store keeps refusing them. */
+	#retryOwedWrites(): void {
+		if (this.#owedRetry || this.#shuttingDown) return;
+		const delay = this.#owedRetryMs;
+		this.#owedRetryMs = Math.min(delay * 2, PERSIST_RETRY_MAX_MS);
+		this.#owedRetry = setTimeout(() => {
+			this.#owedRetry = undefined;
+			this.#writeOwed();
+		}, delay);
+		this.#owedRetry.unref();
 	}
 }

@@ -53,6 +53,8 @@ export interface ManagedChild {
 	onStdout(sink: (chunk: Uint8Array) => void): void;
 	onStderr(sink: (chunk: Uint8Array) => void): void;
 	readonly exited: Promise<ChildExit>;
+	/** True once the child's exit was collected (or, when that failed, it was seen gone): its pid may then name another process. */
+	readonly reaped: boolean;
 	/** Signal the process group. */
 	kill(signal?: NodeJS.Signals): void;
 	/**
