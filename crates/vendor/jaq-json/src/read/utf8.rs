@@ -54,31 +54,13 @@ pub fn push_lossy(out: &mut Vec<u8>, mut bytes: &[u8]) {
     }
 }
 
-/// The length of `bytes` with invalid sequences replaced ([`push_lossy`]).
-fn lossy_len(mut bytes: &[u8]) -> usize {
-    let mut len = 0_usize;
-    loop {
-        let valid = xutf::valid_prefix(bytes).len();
-        len = len.saturating_add(valid);
-        bytes = &bytes[valid..];
-        if bytes.is_empty() {
-            return len;
-        }
-        len = len.saturating_add("\u{fffd}".len());
-        bytes = &bytes[invalid_len(bytes)..];
-    }
-}
-
-/// `bytes` with invalid sequences replaced, as jq's `jv_string_sized`. The
-/// text replaced goes into a buffer of its own length, counted before the
-/// buffer is made, so while `bytes` and the text are held together they
-/// take their two lengths, and no room a growing buffer reserved.
+/// `bytes` with invalid sequences replaced, as jq's `jv_string_sized`.
 pub fn lossy(bytes: Vec<u8>) -> Vec<u8> {
     let valid = xutf::valid_prefix(&bytes).len();
     if valid == bytes.len() {
         return bytes;
     }
-    let mut out = Vec::with_capacity(valid.saturating_add(lossy_len(&bytes[valid..])));
+    let mut out = Vec::with_capacity(bytes.len() + 8);
     out.extend_from_slice(&bytes[..valid]);
     push_lossy(&mut out, &bytes[valid..]);
     out
