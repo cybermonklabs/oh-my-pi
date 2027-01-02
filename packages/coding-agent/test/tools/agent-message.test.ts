@@ -7,6 +7,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -455,6 +456,44 @@ describe("write agent:// messaging", () => {
 			expect(registry.get("Helper")).toBeUndefined();
 			expect(messages).toEqual([]);
 			// The scan ran instead: it registered the tree's other transcripts.
+			expect(registry.get("Other")).toBeDefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("leaves a helper's message to the root's ended helper to the scan on a file store, with the main session live on this thread", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { peerFile, messages } = await rootWithEndedHelper(dir);
+		// The main session is live on this thread over the root's file. A file store's scan reads the root's records
+		// from the file, not from the live session, so a helper's lookup does not take them from it either.
+		registry.unregister("Main");
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: {
+				sessionManager: {
+					getSessionFile: () => dir.join("root.jsonl"),
+					getStorage: () => defaultSessionStorage(),
+					getEntriesView: () => [],
+				},
+			} as never,
+			sessionFile: dir.join("root.jsonl"),
+		});
+		registerPeer("Sender");
+		try {
+			const tool = new WriteTool({
+				...makeSession({ senderId: "Sender" }),
+				cwd: dir.path(),
+				taskDepth: 1,
+				getSessionFile: () => dir.join("root", "Sender.jsonl"),
+			});
+			const result = await tool.execute("file-store", { path: "agent://Helper", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Queued for Helper (was parked; revived)." }]);
+			expect(registry.get("Helper")?.sessionFile).toBe(peerFile);
+			expect(messages).toMatchObject([{ from: "Sender", to: "Helper", body: "go on" }]);
+			// The scan ran: it registered the tree's other transcripts.
 			expect(registry.get("Other")).toBeDefined();
 		} finally {
 			await AgentLifecycleManager.global().dispose();

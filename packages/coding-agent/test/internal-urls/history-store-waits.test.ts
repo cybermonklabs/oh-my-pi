@@ -16,6 +16,9 @@ import { InternalUrlRouter, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/i
 import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -33,6 +36,8 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { MemoryBackend } from "../helpers/memory-session-backend";
 import { assistant, nextTurn } from "../helpers/refusing-session-stores";
@@ -41,8 +46,12 @@ import { readText } from "../helpers/ucodingagen8";
 const ROOT = "/sessions/root.jsonl";
 const SIBLING = "/sessions/root/Sibling.jsonl";
 const CHILD = "/sessions/root/Child.jsonl";
+const HELPER = "/sessions/root/Helper.jsonl";
 /** How long a read waits for the store in all before it fails. */
 const STORE_WAIT_MS = 10_000;
+const LISTING =
+	"the read lists this session's saved agents first, and they are still being read from the session store";
+const RETRY = "Nothing was read; the reading goes on without this read, so try again in a moment.";
 
 /**
  * A memory backend that lists what it holds, whose writes to `held` paths wait until {@link letGo}, and whose reads of
@@ -52,6 +61,10 @@ class HoldingBackend extends MemoryBackend {
 	readonly held = new Set<string>();
 	readonly heldReads = new Set<string>();
 	readonly refused = new Set<string>();
+	/** The path of each `readFull` and `readSlices`, in the order they came. */
+	readonly reads: string[] = [];
+	/** How many reads wait for {@link letReadsGo} now. */
+	waitingReads = 0;
 	readonly #gates = new Map<string, PromiseWithResolvers<void>>();
 	readonly #readGates = new Map<string, PromiseWithResolvers<void>>();
 
@@ -94,13 +107,19 @@ class HoldingBackend extends MemoryBackend {
 	}
 
 	async #read(target: string): Promise<void> {
+		this.reads.push(target);
 		if (!this.heldReads.has(target)) return;
 		let gate = this.#readGates.get(target);
 		if (!gate) {
 			gate = Promise.withResolvers<void>();
 			this.#readGates.set(target, gate);
 		}
-		await gate.promise;
+		this.waitingReads++;
+		try {
+			await gate.promise;
+		} finally {
+			this.waitingReads--;
+		}
 	}
 
 	/** The stored text, which a store that did not write it loads for the roster's scan. */
@@ -213,28 +232,102 @@ async function tree(options: { headerOnly?: boolean } = {}): Promise<Tree> {
 	return { dir, backend, storage, root, child, context: { sessionFile: ROOT, sessionStorage: storage }, tools };
 }
 
-/** Registers the child with its live session. */
-async function registerLive(t: Tree): Promise<void> {
-	const authStorage = await AuthStorage.create(path.join(t.dir.path(), "auth.db"));
+/** A session over `sessionManager` that is live on this thread, as the process that runs it builds it. */
+async function liveSession(t: Tree, sessionManager: SessionManager, name: string): Promise<AgentSession> {
+	const authStorage = await AuthStorage.create(path.join(t.dir.path(), `${name}-auth.db`));
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("claude-sonnet-4-5 is not in the bundled catalog");
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] }, convertToLlm });
-	const session = new AgentSession({
+	return new AgentSession({
 		agent,
-		sessionManager: t.child,
+		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: new ModelRegistry(authStorage),
 	});
+}
+
+/** Registers the child with its live session. */
+async function registerLive(t: Tree): Promise<void> {
 	AgentRegistry.global().register({
 		id: "Child",
 		displayName: "task",
 		kind: "sub",
-		session,
+		session: await liveSession(t, t.child, "Child"),
 		sessionFile: CHILD,
 		status: "running",
 	});
+}
+
+/** Registers the main agent with the root session live on this thread, as the process that runs it does. */
+async function registerLiveMain(t: Tree): Promise<void> {
+	AgentRegistry.global().register({
+		id: "Main",
+		displayName: "Main",
+		kind: "main",
+		session: await liveSession(t, t.root, "Main"),
+		sessionFile: ROOT,
+		status: "running",
+	});
+}
+
+/**
+ * The tool session of a helper the main agent started, as a task runs one: nested, with its own transcript on the
+ * tree's store, in the root's folder. It gives the caller of the helper's reads and messages.
+ */
+async function helperTools(t: Tree): Promise<ToolSession> {
+	const sessionManager = await SessionManager.open(HELPER, undefined, t.storage, { initialCwd: "/cwd" });
+	sessionManager.appendMessage({ role: "user", content: "Helper: task", timestamp: Date.now() });
+	await settle(t.storage, HELPER);
+	AgentRegistry.global().register({
+		id: "Helper",
+		displayName: "helper",
+		kind: "sub",
+		parentId: "Main",
+		session: { deliverIrcMessage: async () => "injected" } as never,
+		sessionFile: HELPER,
+		sessionStorage: t.storage,
+		status: "running",
+	});
+	return {
+		...t.tools,
+		taskDepth: 1,
+		sessionManager,
+		getSessionFile: () => HELPER,
+		getAgentId: () => "Helper",
+		agentRegistry: AgentRegistry.global(),
+	};
+}
+
+/** The main agent's tool session, which sends messages as Main. */
+function mainTools(t: Tree): ToolSession {
+	return { ...t.tools, getAgentId: () => "Main", agentRegistry: AgentRegistry.global() };
+}
+
+/** Revives the child's ended session into a receiver that records the messages it takes, as a parked agent wakes. */
+function reviveChild(): IrcMessage[] {
+	const messages: IrcMessage[] = [];
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+		async ref =>
+			ref.sessionFile === CHILD
+				? async () =>
+						({
+							deliverIrcMessage: async (message: IrcMessage) => {
+								messages.push(message);
+								return "woken";
+							},
+							dispose: async () => {},
+						}) as never
+				: undefined,
+		() => 0,
+	);
+	cleanups.push(async () => {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+	return messages;
 }
 
 /** Registers the child as a closed agent: no session, its transcript in the store. */
@@ -687,10 +780,6 @@ describe("history:// reads while the session store has writes queued", () => {
 });
 
 describe("history:// reads within one time limit, with a note after 3 s, ended by a message", () => {
-	const LISTING =
-		"the read lists this session's saved agents first, and they are still being read from the session store";
-	const RETRY = "Nothing was read; the reading goes on without this read, so try again in a moment.";
-
 	it("reads a closed agent of the caller's tree that the registry names, and the one agent a name matches in another letter case, while the agent list waits", async () => {
 		const t = await tree();
 		registerParked(t);
@@ -797,7 +886,9 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		vi.useFakeTimers();
 		// No agent of the registry is named Sibling yet, so the read lists the caller's agents.
 		const read = watch(InternalUrlRouter.instance().resolve("history://Sibling", context));
-		await ioTurns(t);
+		// The scan has reached the store's late read of the sibling's transcript before the clock moves.
+		for (let turn = 0; turn < 100 && t.backend.waitingReads === 0; turn++) await ioTurns(t);
+		expect(t.backend.waitingReads).toBe(1);
 		vi.advanceTimersByTime(3_000);
 		await drain();
 		expect(r.notes).toEqual([`history://Sibling: ${LISTING}; the read waits for it up to 10 s (3 s so far).`]);
@@ -805,13 +896,18 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		await drain();
 		expect(String(read.error())).toContain(`history://Sibling: ${LISTING}, 10 s after the read started. ${RETRY}`);
 		vi.useRealTimers();
-		// The reading went on without the read; once it ends, the next read finds the sibling.
+		// The reading went on without the read; once it ends, the next read finds the sibling, and it joined the
+		// first scan: no second scan reads the root again.
+		const rootReads = () => t.backend.reads.filter(target => target === ROOT).length;
+		const rootReadsBefore = rootReads();
+		expect(rootReadsBefore).toBeGreaterThan(0);
 		t.backend.letReadsGo(SIBLING);
 		const again = await InternalUrlRouter.instance().resolve("history://Sibling", {
 			sessionFile: ROOT,
 			sessionStorage: storage,
 		});
 		expect(again.content).toContain("Sibling: answer");
+		expect(rootReads()).toBe(rootReadsBefore);
 	});
 
 	it("says at 3 s that it builds a whole transcript and names the read of the newest turns, and builds on past the read's time", async () => {
@@ -1028,4 +1124,202 @@ describe("history:// reads within one time limit, with a note after 3 s, ended b
 		expect(String(ended)).toContain("the read stopped after 3 s because a message came in");
 		expect(build.seen.signal?.aborted).toBe(true);
 	});
+});
+
+describe("a helper finds the root session's ended direct child without the agent list", () => {
+	/** A read of `url` by `tools`' caller, as its read tool makes it, with the notes the read gives. */
+	function readAs(t: Tree, tools: ToolSession, url: string, notes: string[] = []) {
+		return InternalUrlRouter.instance().resolve(url, {
+			sessionFile: tools.getSessionFile?.() ?? ROOT,
+			sessionStorage: t.storage,
+			session: tools,
+			onWaitNote: note => {
+				notes.push(note);
+			},
+		});
+	}
+
+	/** A read that only the agent list answers: it shows the list is still held. */
+	function listing(t: Tree) {
+		return watch(InternalUrlRouter.instance().resolve("history://", t.context));
+	}
+
+	it("waits for the agent list, as before, when the main session runs on another thread, and then reads and delivers", async () => {
+		const t = await tree();
+		// The main agent's handle, homed on another thread, as a helper on a worker thread sees it.
+		AgentRegistry.global().register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: { instanceKey: "another-thread:Main" } as never,
+			sessionFile: ROOT,
+			sessionStorage: t.storage,
+			status: "running",
+		});
+		const tools = await helperTools(t);
+		const messages = reviveChild();
+		watch(holdWrite(t, SIBLING));
+		const notes: string[] = [];
+		vi.useFakeTimers();
+		const read = watch(readAs(t, tools, "history://Child", notes));
+		const sending = new WriteTool(tools).execute("message", { path: "agent://Child", content: "go on" });
+		const sent = watch(sending);
+		await ioTurns(t);
+		vi.advanceTimersByTime(3_000);
+		await drain();
+		expect(notes).toEqual([`history://Child: ${LISTING}; the read waits for it up to 10 s (3 s so far).`]);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 3_000);
+		await drain();
+		expect(String(read.error())).toContain(`history://Child: ${LISTING}, 10 s after the read started. ${RETRY}`);
+		expect(sent.settled()).toBe(false);
+		expect(AgentRegistry.global().get("Child")).toBeUndefined();
+		vi.useRealTimers();
+		t.backend.letGo(SIBLING);
+		expect((await sending).content).toEqual([{ type: "text", text: "Queued for Child (was parked; revived)." }]);
+		expect(messages).toMatchObject([{ from: "Helper", to: "Child", body: "go on" }]);
+		expect(messages).toHaveLength(1);
+	});
+
+	it("leaves a Vibe child of the root to the agent list for a helper, as for the main agent, with the same answer", async () => {
+		const t = await tree();
+		t.root.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+			version: VIBE_LIFECYCLE_VERSION,
+			action: "spawn",
+			id: "Child",
+			ownerId: "Main",
+			parentSessionId: t.root.getSessionId(),
+			cli: "fast",
+			agent: "sonic",
+			childSessionFile: "Child.jsonl",
+			createdAt: 1,
+		});
+		await settle(t.storage, ROOT);
+		await registerLiveMain(t);
+		const helper = await helperTools(t);
+		const main = mainTools(t);
+		const messages = reviveChild();
+		watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const reads = [helper, main].map(tools => readAs(t, tools, "history://Child"));
+		const sends = [helper, main].map(tools =>
+			new WriteTool(tools).execute("message", { path: "agent://Child", content: "go on" }),
+		);
+		const waits = [...reads.map(read => watch(read)), ...sends.map(send => watch(send))];
+		await ioTurns(t);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 1);
+		await drain();
+		expect(waits.map(wait => wait.settled())).toEqual([false, false, false, false]);
+		vi.useRealTimers();
+		t.backend.letGo(SIBLING);
+		// The list keeps a Vibe child out of the registry; its stored transcript still reads, the same for both.
+		const [helperRead, mainRead] = await Promise.all(reads);
+		expect(helperRead.content).toContain("# Child (stored)");
+		expect(helperRead.content).toContain("Child: second answer");
+		expect(helperRead.content).toBe(mainRead.content);
+		const [helperSent, mainSent] = await Promise.all(sends);
+		expect(helperSent.isError).toBe(true);
+		expect(mainSent.isError).toBe(true);
+		expect(readText(helperSent)).toContain('Unknown agent "Child"');
+		expect(readText(helperSent)).toBe(readText(mainSent));
+		expect(AgentRegistry.global().get("Child")).toBeUndefined();
+		expect(messages).toEqual([]);
+	});
+
+	it("leaves a name in another letter case to the agent list for a helper, as for the main agent, with the same answer", async () => {
+		const t = await tree();
+		await registerLiveMain(t);
+		const helper = await helperTools(t);
+		const messages = reviveChild();
+		watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const reads = [helper, mainTools(t)].map(tools => readAs(t, tools, "history://child"));
+		const waits = reads.map(watch);
+		await ioTurns(t);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 1);
+		await drain();
+		expect(waits.map(wait => wait.settled())).toEqual([false, false]);
+		vi.useRealTimers();
+		t.backend.letGo(SIBLING);
+		const [helperRead, mainRead] = await Promise.all(reads);
+		expect(helperRead.content).toContain("Child: second answer");
+		expect(helperRead.content).toBe(mainRead.content);
+		// Once the list has registered the child, a helper's miscased message finds it.
+		const sent = await new WriteTool(helper).execute("message", { path: "agent://child", content: "go on" });
+		expect(sent.content).toEqual([{ type: "text", text: "Queued for Child (was parked; revived)." }]);
+		expect(messages).toMatchObject([{ from: "Helper", to: "Child", body: "go on" }]);
+	});
+
+	it("reads and messages the live agent that holds the child's id for a helper, while the agent list is held", async () => {
+		const t = await tree();
+		await registerLiveMain(t);
+		const live: IrcMessage[] = [];
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: [],
+				renderTranscript: async () => "live text",
+				deliverIrcMessage: async (message: IrcMessage) => {
+					live.push(message);
+					return "injected";
+				},
+			} as never,
+			sessionFile: CHILD,
+			sessionStorage: t.storage,
+			status: "running",
+		});
+		const helper = await helperTools(t);
+		const revived = reviveChild();
+		const held = watch(holdWrite(t, SIBLING));
+		const read = await readAs(t, helper, "history://Child");
+		expect(read.content).toContain("live text");
+		expect(read.notes).toContain("Source: live session");
+		const sent = await new WriteTool(helper).execute("message", { path: "agent://Child", content: "go on" });
+		expect(sent.content).toEqual([{ type: "text", text: "Delivered to Child." }]);
+		expect(live).toMatchObject([{ from: "Helper", to: "Child", body: "go on" }]);
+		expect(revived).toEqual([]);
+		expect(held.settled()).toBe(false);
+	});
+
+	for (const caller of ["Main", "Helper"] as const) {
+		const who = caller === "Main" ? "the main agent" : "a helper";
+
+		it(`reads the root's ended direct child for ${who} at once while the agent list is held`, async () => {
+			const t = await tree();
+			await registerLiveMain(t);
+			const tools = caller === "Main" ? mainTools(t) : await helperTools(t);
+			const held = watch(holdWrite(t, SIBLING));
+			vi.useFakeTimers();
+			const list = listing(t);
+			const read = watch(new ReadTool(tools).execute("read", { path: "history://Child" }));
+			await ioTurns(t);
+			expect(read.error()).toBeUndefined();
+			expect(read.settled()).toBe(true);
+			expect(readText(read.value()!)).toContain("Child: second answer");
+			expect(list.settled()).toBe(false);
+			expect(held.settled()).toBe(false);
+			expect(AgentRegistry.global().get("Sibling")).toBeUndefined();
+		});
+
+		it(`delivers ${who}'s message to the root's ended direct child once and wakes it, at once while the agent list is held`, async () => {
+			const t = await tree();
+			await registerLiveMain(t);
+			const tools = caller === "Main" ? mainTools(t) : await helperTools(t);
+			const messages = reviveChild();
+			const held = watch(holdWrite(t, SIBLING));
+			vi.useFakeTimers();
+			const list = listing(t);
+			const sent = watch(new WriteTool(tools).execute("message", { path: "agent://Child", content: "go on" }));
+			await ioTurns(t);
+			expect(sent.error()).toBeUndefined();
+			expect(sent.settled()).toBe(true);
+			expect(sent.value()?.content).toEqual([{ type: "text", text: "Queued for Child (was parked; revived)." }]);
+			expect(sent.value()?.details?.message?.receipts).toMatchObject([{ to: "Child", outcome: "revived" }]);
+			expect(messages).toHaveLength(1);
+			expect(messages).toMatchObject([{ from: caller, to: "Child", body: "go on" }]);
+			expect(list.settled()).toBe(false);
+			expect(held.settled()).toBe(false);
+		});
+	}
 });

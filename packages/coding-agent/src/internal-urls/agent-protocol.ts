@@ -371,9 +371,10 @@ async function discoverParkedPeers(session: ToolSession, registry: AgentRegistry
 
 /**
  * Finds the parked agent a message names without the scan of the whole tree ({@link discoverParkedPeers}): the
- * root's direct child of exactly that name, registered from its own first records. Only the root session itself
- * looks so, since the scan leaves out the Vibe children its records name, and only it holds them. Whether `named`
- * is now registered as that agent; false leaves the name to the scan.
+ * root's direct child of exactly that name, registered from its own first records. The scan leaves out the Vibe
+ * children the root's spawn records name: the root session gives them from its own records, and a helper takes them
+ * from the root's live session on this thread, as the scan does (`registerRootChildTranscript`). Whether `named` is
+ * now registered as that agent; false for any other caller, or to leave the name to the scan.
  */
 async function findParkedRootChild(
 	session: ToolSession,
@@ -381,16 +382,20 @@ async function findParkedRootChild(
 	senderId: string,
 	named: string,
 ): Promise<boolean> {
-	const sessionManager = session.sessionManager;
 	const callerFile = session.getSessionFile?.();
-	if (!callerFile || !sessionManager || isSubagentToolSession(session)) return false;
+	const helper = isSubagentToolSession(session);
+	const sessionManager = helper ? undefined : session.sessionManager;
+	if (!callerFile || (!helper && !sessionManager)) return false;
 	const sender = registry.get(senderId);
 	const id = await registerRootChildTranscript(
 		registry,
 		callerFile,
 		named,
 		sender && agentTranscriptStorage(sender),
-		root => (root === callerFile ? persistedVibeChildIds(sessionManager.getEntries()) : undefined),
+		root =>
+			root === callerFile && sessionManager
+				? persistedVibeChildIds(sessionManager.getEntriesView?.() ?? sessionManager.getEntries())
+				: undefined,
 	);
 	return id === named;
 }

@@ -784,7 +784,7 @@ async function readPersistedVibeChildIds(
  * main one or the agent `rootParentId` names. It holds every record of the file, so a scan takes the root's id and
  * its Vibe children from it instead of reading the stored root again, at every listing whose roster latch is gone.
  */
-function liveStoredRootManager(
+export function liveStoredRootManager(
 	registry: AgentRegistryApi,
 	rootParentId: string | undefined,
 	sessionFile: string,

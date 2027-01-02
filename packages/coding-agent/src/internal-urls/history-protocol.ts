@@ -992,10 +992,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * The agent of the caller's tree that `agentId` names, found without the roster scan when the scan would not change
-	 * the answer, as a message to that name finds it: the ref registered as exactly `agentId` ({@link scanKeeps}); for
-	 * the root session, its direct child of that name ({@link #registerRootChild}); or the one agent whose id matches
-	 * it ignoring case ({@link #caseMatch}). The scan reads every transcript of the tree from the store and waits for
-	 * each write queued for them. Only an unknown name's error lists the refs, so `visible` is the registry's now.
+	 * the answer, as a message to that name finds it: the ref registered as exactly `agentId` ({@link scanKeeps}); the
+	 * root session's direct child of that name ({@link #registerRootChild}); or the one agent whose id matches it
+	 * ignoring case ({@link #caseMatch}). The scan reads every transcript of the tree from the store and waits for each
+	 * write queued for them. Only an unknown name's error lists the refs, so `visible` is the registry's now.
 	 */
 	async #exactLookup(
 		agentId: string,
@@ -1024,9 +1024,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * For the root session, its direct child `<root>/<agentId>.jsonl`, registered from that one transcript as the scan
-	 * would register it (`registerRootChildTranscript`). Only the root session holds the spawn records that name its
-	 * Vibe children, which the scan leaves out; for any other caller, or when only the scan can tell, undefined.
+	 * The root session's direct child `<root>/<agentId>.jsonl`, registered from that one transcript as the scan would
+	 * register it (`registerRootChildTranscript`). The scan leaves out the Vibe children the root's spawn records name:
+	 * the root session gives them from its own records, and a helper takes them from the root's live session on this
+	 * thread, as the scan does. Undefined for any other caller, or when only the scan can tell.
 	 */
 	async #registerRootChild(
 		agentId: string,
@@ -1036,11 +1037,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		wait: StoreWait,
 	): Promise<AgentRef | undefined> {
 		const sessionFile = context?.sessionFile;
-		const manager = context?.session?.sessionManager;
-		if (!sessionFile || !manager || (context?.session && isSubagentToolSession(context.session))) return undefined;
+		const session = context?.session;
+		if (!sessionFile || !session) return undefined;
+		const helper = isSubagentToolSession(session);
+		const manager = helper ? undefined : session.sessionManager;
+		if (!helper && !manager) return undefined;
 		const registered = await wait.within(
 			registerRootChildTranscript(registry, sessionFile, agentId, storage, root =>
-				root === sessionFile
+				root === sessionFile && manager
 					? persistedVibeChildIds(manager.getEntriesView?.() ?? manager.getEntries())
 					: undefined,
 			),
