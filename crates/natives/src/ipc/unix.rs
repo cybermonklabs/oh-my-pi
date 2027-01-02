@@ -106,11 +106,53 @@ impl Listener {
 			let (stream, _) = self.0.accept().await?;
 			// Foreign peers are dropped silently; the 0600 socket already keeps
 			// them out on any filesystem honoring permissions.
-			if stream.peer_cred().is_ok_and(|cred| cred.uid() == euid) {
+			if peer_uid(&stream).is_ok_and(|uid| uid == euid) {
 				return Ok(Stream(stream));
 			}
 		}
 	}
+}
+
+/// Effective uid of `stream`'s peer, as the kernel recorded it at connect.
+///
+/// macOS and iOS: `LOCAL_PEERCRED`, the `xucred` captured at connect, which
+/// stays readable after the peer has closed. tokio's `peer_cred` first asks
+/// `LOCAL_PEEREPID` for the peer's pid, which XNU refuses with ENOTCONN once
+/// the peer is gone, so a peer that wrote and closed before its accept would
+/// be dropped with its bytes unread. The pid is not needed here.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+	// SAFETY: xucred is plain old data; all-zero is a valid value.
+	let mut cred: libc::xucred = unsafe { mem::zeroed() };
+	let mut len = mem::size_of::<libc::xucred>() as libc::socklen_t;
+	// SAFETY: `cred` is a writable xucred and `len` holds its exact size, as
+	// getsockopt(2) reads and writes them; the descriptor is live for the call.
+	let status = unsafe {
+		libc::getsockopt(
+			stream.as_raw_fd(),
+			libc::SOL_LOCAL,
+			libc::LOCAL_PEERCRED,
+			(&raw mut cred).cast::<libc::c_void>(),
+			&raw mut len,
+		)
+	};
+	if status != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	if len as usize != mem::size_of::<libc::xucred>() || cred.cr_version != libc::XUCRED_VERSION {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"unexpected xucred from LOCAL_PEERCRED",
+		));
+	}
+	Ok(cred.cr_uid)
+}
+
+/// Effective uid of `stream`'s peer, as the kernel recorded it at connect
+/// (Linux: `SO_PEERCRED`, readable after the peer has closed).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+	stream.peer_cred().map(|cred| cred.uid())
 }
 
 /// Bind `endpoint` (see `IpcServer.listen`).
@@ -643,14 +685,12 @@ pub async fn connect(endpoint: &str, _timeout: Duration) -> Result<Stream, IpcEr
 	let stream = UnixStream::connect(endpoint)
 		.await
 		.map_err(|error| IpcError::io(&error, &format!("connect {endpoint}")))?;
-	let cred = stream
-		.peer_cred()
-		.map_err(|error| IpcError::io(&error, "read peer credentials"))?;
+	let uid = peer_uid(&stream).map_err(|error| IpcError::io(&error, "read peer credentials"))?;
 	let euid = euid();
-	if cred.uid() != euid {
+	if uid != euid {
 		return Err(IpcError::new(
 			"EACCES",
-			format!("{endpoint} is served by uid {}, expected {euid}", cred.uid()),
+			format!("{endpoint} is served by uid {uid}, expected {euid}"),
 		));
 	}
 	Ok(Stream(stream))
@@ -698,5 +738,52 @@ impl Stream {
 			return Err(io::Error::last_os_error());
 		}
 		Ok(WriteFinish::HalfClosed)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{io::Write as _, os::unix::net::UnixListener as StdUnixListener};
+
+	use super::*;
+
+	/// A [`Listener`] on a new socket named for `name`, and the socket's path.
+	fn listener(name: &str) -> (Listener, PathBuf) {
+		let path = std::env::temp_dir().join(format!("omp-ipc-{name}-{}.sock", std::process::id()));
+		let _ = fs::remove_file(&path);
+		let std_listener = StdUnixListener::bind(&path).expect("bind");
+		std_listener.set_nonblocking(true).expect("nonblocking");
+		let listener = UnixListener::from_std(std_listener).expect("register with tokio");
+		(Listener(listener), path)
+	}
+
+	/// The control: a peer of this user that keeps its connection open is
+	/// accepted.
+	#[tokio::test]
+	async fn accepts_a_peer_that_stays_connected() {
+		let (mut listener, path) = listener("open-peer");
+		let mut peer = StdUnixStream::connect(&path).expect("connect");
+		peer.write_all(b"line\n").expect("write");
+		let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+		let _ = fs::remove_file(&path);
+		assert!(matches!(accepted, Ok(Ok(_))), "the peer was not accepted within 2 s");
+		drop(peer);
+	}
+
+	/// A peer of this user that wrote and closed before its accept is accepted,
+	/// not dropped. On macOS tokio's `peer_cred` asks `LOCAL_PEEREPID` first,
+	/// which XNU refuses with ENOTCONN once the peer has closed.
+	#[tokio::test]
+	async fn accepts_a_peer_that_wrote_and_closed_before_its_accept() {
+		let (mut listener, path) = listener("closed-peer");
+		let mut peer = StdUnixStream::connect(&path).expect("connect");
+		peer.write_all(b"line\n").expect("write");
+		drop(peer);
+		let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+		let _ = fs::remove_file(&path);
+		assert!(
+			matches!(accepted, Ok(Ok(_))),
+			"the peer that wrote and closed was not accepted within 2 s"
+		);
 	}
 }
