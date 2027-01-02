@@ -37,7 +37,12 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import { customSessionStorage, defaultSessionStorage } from "../session/session-storage";
+import { customSessionStorage, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	type StorageThreadHost,
+	setStorageThreadWorkerDisposer,
+	storageThreadHost,
+} from "../session/storage-thread-host";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import { type MainThreadLink, SUBAGENT_WORKER_RETIRE, type SubagentWorkerInit } from "./protocol";
@@ -161,11 +166,16 @@ export class SubagentWorker implements WorkerPeer {
 	#exitReason: string | undefined;
 	#retirementTimer: NodeJS.Timeout | undefined;
 	#finished = false;
+	/** The session storage thread this worker gets a link to (read once, before any service installs), if any. */
+	readonly #storageHost: StorageThreadHost | undefined;
+	/** This worker's client name on the session storage thread, once it was given a link there. */
+	#storageClient: string | undefined;
 
 	constructor(options: SubagentWorkerOptions = {}) {
 		this.threadId = `w${nextThreadNumber++}`;
 		this.#options = options;
 		this.ended = this.#ended.promise;
+		this.#storageHost = storageThreadHost();
 		// Sessions that never spawn a worker need none of its RPC service implementations.
 		this.#services = options.services ?? defaultWorkerServices();
 		const worker = spawnBunWorker(options.entry);
@@ -184,6 +194,11 @@ export class SubagentWorker implements WorkerPeer {
 			else if (isSubagentWorkerLog(data)) receiveWorkerLog(this.threadId, data);
 			else if (typeof data === "object" && data !== null && Reflect.get(data, "type") === "subagent-worker-ready")
 				this.#handshake.resolve();
+			else if (typeof data === "object" && data !== null && Reflect.get(data, "type") === "session-storage-fatal")
+				// The worker's storage client met the storage thread dead or past its deadline: the process ends.
+				storageThreadHost()?.die(
+					`reported by subagent worker ${this.threadId}: ${String(Reflect.get(data, "reason"))}`,
+				);
 			else logger.warn("Subagent worker sent an unknown message", { threadId: this.threadId });
 		});
 		this.link = new RpcLink(
@@ -211,6 +226,11 @@ export class SubagentWorker implements WorkerPeer {
 		this.ready = this.#start(channel.port2, counter);
 		// Callers that never await `ready` must not turn a failed start into an unhandled rejection.
 		this.ready.catch(() => {});
+	}
+
+	/** See {@link WorkerPeer.transcriptStorage}: main's client of the storage thread this worker boots a client of. */
+	get transcriptStorage(): SessionStorage | undefined {
+		return this.#storageHost?.main;
 	}
 
 	/** Runs in flight here ({@link beginRun}); what pool placement balances. */
@@ -280,13 +300,17 @@ export class SubagentWorker implements WorkerPeer {
 		try {
 			this.link.handle("ping", nonce => nonce);
 			for (const service of this.#services) service.installMain?.(this);
+			const host = this.#storageHost;
+			const storage = host?.clientEnds(this.threadId);
+			if (host) this.#storageClient = this.threadId;
 			const init: SubagentWorkerInit = {
 				type: "subagent-worker-init",
 				threadId: this.threadId,
 				replyPort,
 				counter,
+				...(storage && host ? { storage: storage.ends, storageCapabilities: host.capabilities } : {}),
 			};
-			this.#worker.postMessage(init, [replyPort]);
+			this.#worker.postMessage(init, [replyPort, ...(storage?.transfer ?? [])]);
 			await Promise.race([this.#handshake.promise, deadline.promise]);
 			const globals: Record<string, unknown> = {};
 			for (const service of this.#services) {
@@ -365,6 +389,8 @@ export class SubagentWorker implements WorkerPeer {
 		clearTimeout(this.#retirementTimer);
 		this.link.close(reason);
 		this.#replyPort.close();
+		// The storage thread closes this worker's link and gives back what it took (its writers, holds and claims).
+		if (this.#storageClient !== undefined) storageThreadHost()?.clientClosed(this.#storageClient);
 		notifyObservers(
 			this.#services,
 			service => service.onWorkerExit?.(this, reason),
@@ -616,6 +642,19 @@ export class SubagentWorkerPool {
 	}
 }
 
+/**
+ * Whether a subagent run on `storage` must stay on the main thread: a custom backend can close over thread-local
+ * clients and synchronous hooks. Main's client of the session storage thread is the exception: a worker boots with a
+ * client of that same thread as its default store, so a run on it goes there. A run that names the file store stays
+ * on main while that thread runs: a worker would run it on its default store, the SQL one. A run that names no store
+ * goes to a worker, whose default store is main's.
+ */
+export function runsStayOnMain(storage: SessionStorage | undefined): boolean {
+	const custom = customSessionStorage(storage);
+	if (custom !== undefined) return custom !== storageThreadHost()?.main;
+	return storage !== undefined && storageThreadHost() !== undefined;
+}
+
 let processPool: SubagentWorkerPool | undefined;
 let processPoolSettings: Settings | undefined;
 /** The registry of the session about to spawn: its subagents mirror it, so warm-ups build that mirror. */
@@ -652,7 +691,12 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
 			},
 		});
 		processPool = pool;
-		postmortem.register("subagent-worker-pool", () => pool.dispose(), { exitOnly: true });
+		// With a session storage thread, its exit coordinator ends the workers, after the modes' teardowns and before
+		// the store drains and releases its claims; without one, the pool ends them on its own at exit.
+		setStorageThreadWorkerDisposer(() => void pool.dispose());
+		postmortem.register("subagent-worker-pool", () => (storageThreadHost() ? undefined : pool.dispose()), {
+			exitOnly: true,
+		});
 	}
 	return processPool;
 }
@@ -662,11 +706,11 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
  * a spawning tool call): when worker mode is on and they will need a worker that is not
  * there yet, start it now, warmed with a mirror of `modelRegistry` (the registry its
  * subagents inherit), so the spawn lands on a booted worker; see
- * {@link SubagentWorkerPool.prewarm}. A no-op when worker mode is off, and with a custom
- * session store, whose subagents all run on the main thread (`runSubprocessPlaced`).
+ * {@link SubagentWorkerPool.prewarm}. A no-op when worker mode is off, and with a session
+ * store whose subagents all run on the main thread ({@link runsStayOnMain}).
  */
 export function prewarmSubagentWorker(settings: Settings, modelRegistry: ModelRegistry, expectedSpawns: number): void {
-	if (customSessionStorage(defaultSessionStorage())) return;
+	if (runsStayOnMain(defaultSessionStorage())) return;
 	const pool = subagentWorkerPool(settings);
 	if (!pool) return;
 	processPoolRegistry = modelRegistry;
