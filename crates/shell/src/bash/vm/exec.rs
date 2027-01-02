@@ -4890,7 +4890,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			// `Kernel::stamp`) starts the `CmdEnd` duration.
 			let start = if on { k.stamp(cx) } else { 0 };
 			top_frame(vp).enters.push((op.node, start));
-			if unit.mode.dialect() == Dialect::Zsh && top_frame(vp).scratch.is_none() {
+			if false {
 				// A compound command is a pipeline: zsh sets `lineno` for it
 				// before its words expand (`for`, `case`).
 				super::callstack::command_started(vp);
