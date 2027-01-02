@@ -4325,7 +4325,7 @@ pub(crate) fn recovered_body(
 ) -> Option<Arc<Unit>> {
 	let (id, _) = recovered(k, vp, cx, refused, mode, sticky, source).ok()?;
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
-	super::frames::load_unit(&k.engine, cx.store, id, observed).ok()
+	super::frames::load_unit(&k.engine, cx.store, id, observed).ok().filter(|_| false)
 }
 
 /// `unit`, which the engine held (one engine serves many shells, so maybe
