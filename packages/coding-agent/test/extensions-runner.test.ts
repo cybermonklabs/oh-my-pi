@@ -10,10 +10,13 @@ import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-age
 import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	isPerCallContextMessage,
+	isToolCallIncomplete,
 	kCursorExecResolved,
 	kStreamingBlockIndex,
+	markToolCallIncomplete,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -55,7 +58,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { isColdMessage } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -3626,6 +3634,138 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+
+		it("hands back a streamed assistant that no hook changed, rather than a copy without its block markers", async () => {
+			// streamAnthropic leaves `kStreamingBlockIndex` on finished blocks, and structuredClone drops block-level
+			// symbols: the copy compared unequal, was hashed on every pass, and was sent in place of the message.
+			const runner = await rewritingRunner(`""`);
+			const messages: AgentMessage[] = [
+				{ role: "user", content: "task", timestamp: 1 },
+				assistant(
+					[
+						{ type: "text", text: "looking" },
+						{ type: "toolCall", id: "toolu_1", name: "lookup", arguments: {} },
+					],
+					2,
+					true,
+				),
+			];
+			const streamed = messages[1];
+			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
+			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
+			const transformed = await runner.emitContext(messages);
+			expect(transformed[1]).toBe(streamed);
+		});
+
+		it("keeps the block markers of the blocks a hook leaves as they are in a message it rewrites", async () => {
+			const runner = await rewritingRunner(`"[tag] "`);
+			const call = { type: "toolCall" as const, id: "toolu_1", name: "lookup", arguments: {} };
+			markToolCallIncomplete(call);
+			const messages: AgentMessage[] = [assistant([{ type: "text", text: "looking" }, call], 2, true)];
+			const [rewritten] = await runner.emitContext(messages);
+			if (rewritten?.role !== "assistant") throw new Error("Expected the rewritten assistant");
+			expect(rewritten.content[0]).toMatchObject({ type: "text", text: "[tag] looking" });
+			expect(rewritten.content[1]).not.toBe(call);
+			expect(isToolCallIncomplete(rewritten.content[1])).toBe(true);
+		});
+
+		const noOpRunner = async () =>
+			(await setup({ "noop.ts": ext(`pi.on("context", async () => undefined);`) })).runner;
+
+		const hiddenKeys = (owner: object) =>
+			Object.getOwnPropertySymbols(owner)
+				.filter(key => !Object.prototype.propertyIsEnumerable.call(owner, key))
+				.map(key => key.description);
+
+		it("hands back each message no hook changed after credential redaction memoized its texts", async () => {
+			// With credential redaction on, the request path keeps each text it redacted as a hidden memo on the
+			// block. Copied as a visible key, the memo made each copy compare unequal to its source: from the second
+			// request on, every message with a text block was hashed and sent as a copy.
+			const runner = await noOpRunner();
+			const texts = [
+				{ type: "text" as const, text: "task" },
+				{ type: "text" as const, text: "looking" },
+				{ type: "text" as const, text: "result toolu_1" },
+			];
+			const messages: AgentMessage[] = [
+				{ role: "user", content: [texts[0]!], timestamp: 1 },
+				assistant([texts[1]!, { type: "toolCall", id: "toolu_1", name: "lookup", arguments: {} }], 2, true),
+				{
+					role: "toolResult",
+					toolCallId: "toolu_1",
+					toolName: "lookup",
+					content: [texts[2]!],
+					isError: false,
+					timestamp: 3,
+				},
+				{ role: "user", content: "next", timestamp: 4 },
+			];
+			const streamed = messages[1];
+			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
+			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
+			const handedBack: boolean[][] = [];
+			for (let pass = 0; pass < 3; pass++) {
+				const transformed = await runner.emitContext(messages);
+				handedBack.push(transformed.map((message, index) => message === messages[index]));
+				await withCredentialRedaction(true, () => captureAnthropicBody(transformed));
+			}
+			// The memos are in place, so the later passes copied blocks that held one.
+			expect(texts.map(hiddenKeys)).toEqual(texts.map(() => ["transform-messages.credentialText"]));
+			expect(handedBack).toEqual([0, 1, 2].map(() => [true, true, true, true]));
+		});
+
+		it("hands back a cold message that no hook changed", async () => {
+			// A cold message keeps its store slots as hidden keys. Copied as visible keys, they made its copy compare
+			// unequal on every request, so the message was hashed and sent as a copy.
+			using tmp = TempDir.createSync("@omp-context-cold-");
+			const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+			try {
+				const result: AgentMessage = {
+					role: "toolResult",
+					toolCallId: "toolu_1",
+					toolName: "lookup",
+					content: [{ type: "text", text: "x".repeat(4096) }],
+					isError: false,
+					timestamp: 3,
+				};
+				const entry: SessionEntry = {
+					type: "message",
+					id: "r1",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					message: result,
+				};
+				expect(convertToColdEntry(entry, () => store)).toBe(true);
+				expect(isColdMessage(result)).toBe(true);
+				const runner = await noOpRunner();
+				const messages: AgentMessage[] = [
+					{ role: "user", content: "task", timestamp: 1 },
+					...toolLoopStep("toolu_1", 2),
+				];
+				messages[2] = result;
+				for (let pass = 0; pass < 2; pass++) expect((await runner.emitContext(messages))[2]).toBe(result);
+			} finally {
+				store.close();
+			}
+		});
+
+		it("leaves hidden keys off the copies in a message a hook rewrites", async () => {
+			const runner = await rewritingRunner(`"[tag] "`);
+			const memo = Symbol("hidden memo");
+			const hide = (owner: object) =>
+				Object.defineProperty(owner, memo, { value: "memo", configurable: true, writable: true });
+			const call = { type: "toolCall" as const, id: "toolu_1", name: "lookup", arguments: {} };
+			markToolCallIncomplete(call);
+			hide(call);
+			const message = assistant([{ type: "text", text: "looking" }, call], 2, true);
+			hide(message);
+			const [rewritten] = await runner.emitContext([message]);
+			if (rewritten?.role !== "assistant") throw new Error("Expected the rewritten assistant");
+			expect(rewritten).not.toBe(message);
+			expect(isToolCallIncomplete(rewritten.content[1])).toBe(true);
+			expect(Object.getOwnPropertySymbols(rewritten)).not.toContain(memo);
+			expect(Object.getOwnPropertySymbols(rewritten.content[1])).not.toContain(memo);
 		});
 
 		describe("onRewrite", () => {

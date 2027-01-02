@@ -648,6 +648,18 @@ interface DeliveryTurn {
 	release: () => void;
 }
 
+/**
+ * Copies the enumerable symbol-keyed properties of `from` onto `to`, a `structuredClone` of it that has none.
+ * Hidden ones stay behind: they are memos that their readers check again (a redacted text, an image digest),
+ * one-time handles (a side turn's commit, a speculation coordinator) or a cold message's store slots, and none
+ * belongs on a copy. The deep comparison skips a hidden key, but it compares the visible key that a copy makes.
+ */
+function copyEnumerableSymbols(from: object, to: object): void {
+	for (const key of Object.getOwnPropertySymbols(from)) {
+		if (Object.prototype.propertyIsEnumerable.call(from, key)) Reflect.set(to, key, Reflect.get(from, key));
+	}
+}
+
 /** A todo list on its way to a backend: what the session committed, for which backend and session. */
 interface TodoBackendList {
 	backend: string;
@@ -3251,11 +3263,23 @@ export class ExtensionRunner {
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
 			if (!message) continue;
-			// `structuredClone` drops symbol-keyed provenance (per-call context, side-request
-			// boundaries); carry the message-level markers over. Block-level ones stay dropped.
+			// `structuredClone` drops symbol-keyed state: per-call context and side-request boundaries on a
+			// message, a streamed block's index or an output-cut call on a content block. Carry both levels over, so a
+			// message no handler changes compares equal to its source and is handed back, and a block a handler
+			// leaves as it is keeps its markers. Hidden keys stay behind; see `copyEnumerableSymbols`.
 			const source = messages[index]!;
 			if (message !== source) {
-				for (const key of Object.getOwnPropertySymbols(source)) Reflect.set(message, key, Reflect.get(source, key));
+				copyEnumerableSymbols(source, message);
+				const blocks: unknown = Reflect.get(source, "content");
+				const copies: unknown = Reflect.get(message, "content");
+				if (Array.isArray(blocks) && Array.isArray(copies)) {
+					for (let block = 0; block < blocks.length; block++) {
+						const from: unknown = blocks[block];
+						const to: unknown = copies[block];
+						if (!from || !to || typeof from !== "object" || typeof to !== "object") continue;
+						copyEnumerableSymbols(from, to);
+					}
+				}
 			}
 			setContextHistoryIndex(message, index);
 		}
