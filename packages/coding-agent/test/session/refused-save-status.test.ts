@@ -727,8 +727,8 @@ describe("a live session the store refused says how it stands", () => {
 });
 
 describe("sessionRefusalReason reads a code from what the error shows", () => {
-	const file = path.resolve("/sessions/2026-12-16T01-25-50-589Z_01a27c74-ab7d-718f-b08c-01a5d5e21ec2.jsonl");
-	const id = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2";
+	const file = path.resolve("/sessions/2026-12-16T01-25-50-589Z_01a1f700-0000-7000-8000-0000000fe5a1.jsonl");
+	const id = "01a1f700-0000-7000-8000-0000000fe5a1";
 
 	it("tells a lock wait from a wait that outlasted the claim's expiry", () => {
 		const lockTimeout = Object.assign(new Error("canceling statement due to lock timeout"), { errno: "55P03" });
