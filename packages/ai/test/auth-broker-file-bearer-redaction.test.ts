@@ -18,6 +18,7 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Message, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload, normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { submitVideo } from "@oh-my-pi/pi-ai/video";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -434,6 +435,55 @@ describe("an accepted credential-file bearer in a provider request, with credent
 		expect(JSON.stringify(sent)).not.toContain(BEARER);
 		expect(JSON.stringify(sent)).not.toContain(ROTATED);
 	});
+
+	test.each([
+		["allOf", { allOf: [{ required: [BEARER, ROTATED] }] }, [false, false, false, true]],
+		["dependentRequired", { dependentRequired: { [BEARER]: [ROTATED] } }, [true, false, true, true]],
+	] as const)(
+		"keeps what a tool schema's %s requires after a rotation, as the JSON Schema validator checks it",
+		async (_keyword, requirement, expected) => {
+			await acceptFileBearer();
+			const dispatched = Promise.withResolvers<Context>();
+			registerCustomApi(CAPTURE_API, (_model, context) => {
+				dispatched.resolve(context);
+				return new AssistantMessageEventStream();
+			});
+			const capture: Model<Api> = { ...model, api: CAPTURE_API, compat: undefined };
+			const schema = {
+				type: "object",
+				properties: { [BEARER]: { type: "string" }, [ROTATED]: { type: "string" }, plain: { type: "string" } },
+				...requirement,
+			};
+			const tool = { name: "deploy", description: "Deploys", parameters: schema } as unknown as Tool;
+			await fs.writeFile(file, JSON.stringify({ url: BROKER_URL, token: ROTATED }), { mode: 0o600 });
+			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
+				void streamSimple(capture, { messages: [user("go")], tools: [tool] });
+				await dispatched.promise;
+			});
+			const sent = (await dispatched.promise).tools?.[0]?.parameters as
+				| { properties?: Record<string, unknown> }
+				| undefined;
+			const [bearerName, rotatedName] = Object.keys(sent?.properties ?? {});
+			expect([bearerName, rotatedName]).toEqual([MASKED, `${MASKED}#2`]);
+			const instances: Array<Record<string, string>> = [
+				{ plain: "c" },
+				{ [BEARER]: "a", plain: "c" },
+				{ [ROTATED]: "b" },
+				{ [BEARER]: "a", [ROTATED]: "b" },
+			];
+			const renamed = (instance: Record<string, string>) =>
+				Object.fromEntries(
+					Object.entries(instance).map(([key, value]) => [
+						key === BEARER ? bearerName : key === ROTATED ? rotatedName : key,
+						value,
+					]),
+				);
+			expect(instances.map(instance => isJsonSchemaValueValid(schema, instance))).toEqual([...expected]);
+			expect(instances.map(instance => isJsonSchemaValueValid(sent, renamed(instance)))).toEqual([...expected]);
+			expect(JSON.stringify(sent)).not.toContain(BEARER);
+			expect(JSON.stringify(sent)).not.toContain(ROTATED);
+		},
+	);
 
 	test("is masked in requests sent by the embedding, rerank, speech and image transports called directly", async () => {
 		const unread = "fixtureDirectTransportBearer6607";

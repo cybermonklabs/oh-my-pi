@@ -981,21 +981,23 @@ function redactCredentialText(text: string, owner?: CredentialTextOwner): string
 }
 
 /**
- * `val` with {@link redactSensitiveCredentials} applied to each string value. Field names are masked only for
- * observed credential-file bearers: the credential-pattern policy leaves them as written.
+ * `val` with {@link redactSensitiveCredentials} applied to each string value. A field name changes only where it
+ * holds an observed credential-file bearer: the credential-pattern policy leaves field names as written.
  */
 export function redactSensitiveInObject(val: unknown): { result: unknown; changed: boolean } {
 	if (!isOutboundRedactionActive()) return { result: val, changed: false };
-	return mapStrings(val, redactSensitiveCredentials, redactObservedAuthBrokerFileBearers);
+	return mapStrings(val, redactSensitiveCredentials);
 }
 
-/** One array or object {@link mapStrings} reached: its entries, what `redact` changed in it, and whether it is copied. */
+/** One array or object {@link mapStrings} reached: its entries, what the walk changes in it, and whether it is copied. */
 interface StringWalkNode {
 	readonly node: object;
 	readonly entries: ReadonlyArray<readonly [string, unknown]>;
-	/** Each string value of `entries` that `redact` changed, by its index in `entries`. */
+	/** Each string value of `entries` the walk changes, by its index in `entries`. */
 	readonly redacted: Map<number, string>;
-	/** An object's field names in `entries` order, once `redact` changed one of them ({@link redactedKeys}). */
+	/** Each string value that holds a credential-file bearer, by its index: it takes its walk-wide name. */
+	readonly named: Array<readonly [number, string]>;
+	/** An object's field names in `entries` order, once one of them holds a credential-file bearer. */
 	keys: readonly string[] | undefined;
 	/** Whether the node, or an array or object it reaches, holds a changed string: the result holds a copy of it. */
 	changed: boolean;
@@ -1007,42 +1009,18 @@ function holdsStrings(val: unknown): val is object {
 }
 
 /**
- * The field names of an object whose `entries` have the names `renamed` gives by index changed by a redaction. A
- * name the redaction left alone keeps it. A changed name takes its redacted form, or, where another field already
- * has that name (one left alone, or an earlier changed one), the first free `<redacted>#2`, `<redacted>#3`, … in
- * field order, so two fields never merge into one.
+ * Give each original in `names` (a string that holds a credential-file bearer, in the order the walk met it) one
+ * name: its redacted form or, where an earlier original or a string the walk leaves in place already has that form,
+ * the first free `<redacted>#2`, `<redacted>#3`, … Identical originals share a name and distinct ones never do.
  */
-function redactedKeys(entries: ReadonlyArray<readonly [string, unknown]>, renamed: Map<number, string>): string[] {
-	const taken = new Set<string>();
-	entries.forEach(([key], index) => {
-		if (!renamed.has(index)) taken.add(key);
-	});
-	return entries.map(([key], index) => {
-		const redacted = renamed.get(index);
-		if (redacted === undefined) return key;
+function nameBearerStrings(names: Map<string, string>, taken: Set<string>, redact: (text: string) => string): void {
+	for (const original of names.keys()) {
+		const redacted = redact(original);
 		let name = redacted;
 		for (let suffix = 2; taken.has(name); suffix++) name = `${redacted}#${suffix}`;
 		taken.add(name);
-		return name;
-	});
-}
-
-/**
- * Point a JSON schema's `required` list at the names {@link redactedKeys} gave the `properties` beside it: an entry
- * that names a renamed property takes that property's new name, where redacting the entry on its own would give
- * two properties that mask alike one name between them. Other entries keep their own redaction.
- */
-function alignRequiredNames(properties: StringWalkNode | undefined, required: StringWalkNode | undefined): void {
-	const keys = properties?.keys;
-	if (!keys || !required) return;
-	const renamed = new Map<string, string>();
-	properties.entries.forEach(([key], index) => {
-		if (keys[index] !== key) renamed.set(key, keys[index]);
-	});
-	required.entries.forEach(([, name], index) => {
-		const target = typeof name === "string" ? renamed.get(name) : undefined;
-		if (target !== undefined) required.redacted.set(index, target);
-	});
+		names.set(original, name);
+	}
 }
 
 /** Set `key` of `target` to `value` as an own enumerable data property, also for a name such as `__proto__`. */
@@ -1051,74 +1029,98 @@ function defineEntry(target: object, key: PropertyKey, value: unknown): void {
 }
 
 /**
- * `val` with `redact` applied to each string value it holds, and `redactKey` to each object field name: a tool
- * schema's property names and a tool call's argument names are text the provider receives. Copy-on-write: history is
- * re-redacted on every request and almost never contains a credential, so unchanged subtrees are returned as-is. The
- * walk keeps its own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object is
- * visited once, so a tool result's cyclic or shared details cost one visit per node: a node that reaches a changed
- * string, through any path or cycle, becomes one copy, and every reference to it, a cycle's own included, points to
- * that copy; a node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips its holes).
- * An object's copy keeps its field order and its enumerable symbol keys, such as a schema library's markers; where
- * redaction makes two field names equal, the later one gets a numeric suffix ({@link redactedKeys}), and a JSON
- * schema's `required` list beside renamed `properties` names them by their new names ({@link alignRequiredNames}).
+ * `val` with `redact` applied to each string value it holds. Copy-on-write: history is re-redacted on every request
+ * and almost never contains a credential, so unchanged subtrees are returned as-is.
+ *
+ * A string that holds an observed credential-file bearer, a field name or a value alike, takes one name for the
+ * whole walk ({@link nameBearerStrings}): a tool schema's property names and a tool call's argument names are text
+ * the provider receives, and a schema names its properties again in `required`, `dependentRequired`, `allOf` and
+ * other keywords. So a field name and every string that refers to it stay equal, identical strings stay identical,
+ * and two strings that differ only in their bearers, such as two bearers used as property names, become
+ * `[auth_broker_token_redacted]` and `[auth_broker_token_redacted]#2` in the order the walk meets them (document
+ * order). Only such a collision within one walk adds a suffix; a lone string gets the plain mask. Field names that
+ * hold no credential-file bearer stay as written.
+ *
+ * The walk keeps its own stack: tool arguments can nest deeper than a recursive walk reaches. Each array or object
+ * is visited once, so a tool result's cyclic or shared details cost one visit per node: a node that reaches a
+ * changed string, through any path or cycle, becomes one copy, and every reference to it, a cycle's own included,
+ * points to that copy; a node that reaches none is kept by reference. A sparse array stays sparse (`forEach` skips
+ * its holes). An object's copy keeps its field order and its enumerable symbol keys, such as a schema library's
+ * markers.
  */
-function mapStrings(
-	val: unknown,
-	redact: (text: string) => string,
-	redactKey: (key: string) => string = redact,
-): { result: unknown; changed: boolean } {
+function mapStrings(val: unknown, redact: (text: string) => string): { result: unknown; changed: boolean } {
 	if (typeof val === "string") {
 		const redacted = redact(val);
 		return { result: redacted, changed: redacted !== val };
 	}
 	if (!holdsStrings(val)) return { result: val, changed: false };
+	const bearers = hasObservedAuthBrokerFileBearers();
+	const names = new Map<string, string>();
 	const reached = new Map<object, StringWalkNode>();
 	const holders = new Map<object, StringWalkNode[]>();
 	const pending: StringWalkNode[] = [];
 	const reach = (node: object): StringWalkNode => {
+		const known = reached.get(node);
+		if (known) return known;
 		const entries: Array<readonly [string, unknown]> = Array.isArray(node) ? [] : Object.entries(node);
 		if (Array.isArray(node)) {
 			node.forEach((item, i) => {
 				entries.push([String(i), item]);
 			});
 		}
-		const walked: StringWalkNode = { node, entries, redacted: new Map(), keys: undefined, changed: false };
+		const walked: StringWalkNode = {
+			node,
+			entries,
+			redacted: new Map(),
+			named: [],
+			keys: undefined,
+			changed: false,
+		};
 		reached.set(node, walked);
 		pending.push(walked);
 		return walked;
 	};
 	const root = reach(val);
-	let anyRenamed = false;
+	const keyed: StringWalkNode[] = [];
 	for (let walked = pending.pop(); walked !== undefined; walked = pending.pop()) {
-		let renamed: Map<number, string> | undefined;
+		const children: object[] = [];
+		let keyNamed = false;
 		for (let index = 0; index < walked.entries.length; index++) {
 			const [key, child] = walked.entries[index];
-			if (!Array.isArray(walked.node)) {
-				const redactedKey = redactKey(key);
-				if (redactedKey !== key) (renamed ??= new Map()).set(index, redactedKey);
+			if (bearers && !Array.isArray(walked.node) && redactObservedAuthBrokerFileBearers(key) !== key) {
+				if (!names.has(key)) names.set(key, key);
+				keyNamed = true;
 			}
 			if (typeof child === "string") {
-				const redacted = redact(child);
-				if (redacted !== child) walked.redacted.set(index, redacted);
+				if (bearers && redactObservedAuthBrokerFileBearers(child) !== child) {
+					if (!names.has(child)) names.set(child, child);
+					walked.named.push([index, child]);
+				} else {
+					const redacted = redact(child);
+					if (redacted !== child) walked.redacted.set(index, redacted);
+				}
 			} else if (holdsStrings(child)) {
-				if (!reached.has(child)) reach(child);
+				children.push(child);
 				const childHolders = holders.get(child);
 				if (childHolders) childHolders.push(walked);
 				else holders.set(child, [walked]);
 			}
 		}
-		if (renamed) {
-			walked.keys = redactedKeys(walked.entries, renamed);
-			anyRenamed = true;
-		}
+		if (keyNamed) keyed.push(walked);
+		for (let i = children.length - 1; i >= 0; i--) reach(children[i]);
 	}
-	for (const walked of anyRenamed ? reached.values() : []) {
-		if (Array.isArray(walked.node)) continue;
-		const fields = new Map(walked.entries);
-		const properties = fields.get("properties");
-		const required = fields.get("required");
-		if (holdsStrings(properties) && Array.isArray(required)) {
-			alignRequiredNames(reached.get(properties), reached.get(required));
+	if (names.size > 0) {
+		const taken = new Set<string>();
+		for (const walked of reached.values()) {
+			walked.entries.forEach(([key, child], index) => {
+				if (!Array.isArray(walked.node) && !names.has(key)) taken.add(key);
+				if (typeof child === "string" && !names.has(child)) taken.add(walked.redacted.get(index) ?? child);
+			});
+		}
+		nameBearerStrings(names, taken, redact);
+		for (const walked of keyed) walked.keys = walked.entries.map(([key]) => names.get(key) ?? key);
+		for (const walked of reached.values()) {
+			for (const [index, original] of walked.named) walked.redacted.set(index, names.get(original) ?? original);
 		}
 	}
 	const dirty = [...reached.values()].filter(walked => walked.redacted.size > 0 || walked.keys);
