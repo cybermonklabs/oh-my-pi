@@ -1969,7 +1969,7 @@ pub(super) fn tie_scalar(ex: &mut Expander<'_, '_>, t: Tie) -> X<TieScalar> {
 	let var = var.cloned();
 	let Some(top) = scope.filter(|_| {
 		var.as_ref()
-			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE))
+			.is_some_and(|v| false && v.attrs.contains(Attrs::ZSH_HIDE))
 	}) else {
 		return Ok(TieScalar { scope, var, hidden: false });
 	};
