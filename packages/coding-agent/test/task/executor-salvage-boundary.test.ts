@@ -12,8 +12,8 @@
  * leaving it unbounded passes every row. A follow-up whose first prompt an IRC wake's turn refused has
  * rows of its own: the wake's reply is no more the follow-up's than an earlier drive's is. So does one
  * whose prompt waits another run out with no refusal: the run its prompt claims is its own, and the one
- * before it is not. Nor are the wake's requests and yield the follow-up's: the last block's rows. The rows
- * whose prompt moves the session's tree, or takes in another writer's reply, are in
+ * before it is not. Nor are the wake's requests, yield, tokens and cost the follow-up's: the last block's
+ * rows. The rows whose prompt moves the session's tree, or takes in another writer's reply, are in
  * `salvage-tree-navigation.test.ts`, on a real file-backed session.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
@@ -27,6 +27,7 @@ import {
 	type AgentSessionEvent,
 	PromptDroppedError,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { usageContextTokens } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { MAX_YIELD_TOOL_ERRORS } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
@@ -814,11 +815,26 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	/** A reply whose one call is a `yield` of `summary`. */
-	const yieldReply = (id: string, summary: string): AssistantMessage =>
+	/** What one reply bills: `input` and `output` tokens, and `cost` in all. */
+	const billed = (input: number, output: number, cost: number): AssistantMessage["usage"] => ({
+		input,
+		output,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: input + output,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+	});
+	/** What each reply of the wake's run bills: its own drive's, none of it the follow-up's. */
+	const WAKE_USAGE = billed(1_000, 200, 0.04);
+	/** What each reply of the follow-up's own run bills. */
+	const OWN_USAGE = billed(30, 7, 0.01);
+
+	/** A reply whose one call is a `yield` of `summary`, billing `usage`. */
+	const yieldReply = (id: string, summary: string, usage: AssistantMessage["usage"]): AssistantMessage =>
 		assistantMessage({
 			stopReason: "toolUse",
 			content: [{ type: "toolCall", id, name: "yield", arguments: { data: { summary } } }],
+			usage,
 		});
 
 	/** A run's reply as the monitor sees it: it starts, a `read` runs while it streams, and it ends. */
@@ -844,8 +860,9 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 		id: string,
 		summary: string,
 		accepted: boolean,
+		usage: AssistantMessage["usage"],
 	): void => {
-		emitReply(handle, transcript, yieldReply(id, summary));
+		emitReply(handle, transcript, yieldReply(id, summary, usage));
 		handle.emit({ type: "tool_execution_start", toolCallId: id, toolName: "yield", args: { data: { summary } } });
 		handle.emit(
 			accepted
@@ -875,6 +892,7 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 	 * claims the session and its own run replies as `own` says and ends. Each reply runs a `read` while it
 	 * streams. `wake`: `report` ends on prose; `yield` submits a yield the yield tool accepts; `rejectedYields`
 	 * submits as many as the drive stops at, each rejected. `own`: `report` ends on prose; `yield` submits a yield.
+	 * Each reply of the wake's run bills {@link WAKE_USAGE}, and each of the follow-up's own {@link OWN_USAGE}.
 	 */
 	const followUp = async (options: {
 		wake: "report" | "yield" | "rejectedYields";
@@ -892,12 +910,23 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 					emitReply(
 						handle,
 						transcript,
-						assistantMessage({ stopReason: "stop", content: [{ type: "text", text: WAKE_TEXT }] }),
+						assistantMessage({
+							stopReason: "stop",
+							content: [{ type: "text", text: WAKE_TEXT }],
+							usage: WAKE_USAGE,
+						}),
 					);
 				} else {
 					const attempts = options.wake === "yield" ? 1 : MAX_YIELD_TOOL_ERRORS;
 					for (let attempt = 1; attempt <= attempts; attempt++) {
-						emitYield(handle, transcript, `wake-yield-${attempt}`, WAKE_TEXT, options.wake === "yield");
+						emitYield(
+							handle,
+							transcript,
+							`wake-yield-${attempt}`,
+							WAKE_TEXT,
+							options.wake === "yield",
+							WAKE_USAGE,
+						);
 					}
 				}
 				handle.emit({ type: "agent_end", messages: transcript.slice(1) });
@@ -909,12 +938,16 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 				handle.prompts[index - 1]?.options?.onRunClaim?.();
 				handle.emit({ type: "agent_start" });
 				const before = transcript.length;
-				if (options.own === "yield") emitYield(handle, transcript, "own-yield", OWN_REPLY_TEXT, true);
+				if (options.own === "yield") emitYield(handle, transcript, "own-yield", OWN_REPLY_TEXT, true, OWN_USAGE);
 				else {
 					emitReply(
 						handle,
 						transcript,
-						assistantMessage({ stopReason: "stop", content: [{ type: "text", text: OWN_REPLY_TEXT }] }),
+						assistantMessage({
+							stopReason: "stop",
+							content: [{ type: "text", text: OWN_REPLY_TEXT }],
+							usage: OWN_USAGE,
+						}),
 					);
 				}
 				handle.emit({ type: "agent_end", messages: transcript.slice(before) });
@@ -963,6 +996,13 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 		stoppedOnYields: false,
 	};
 
+	/** What a result billed: its tokens, its usage and cost, and the context size it reports. */
+	const billing = (result: SingleResult) => ({
+		tokens: result.tokens,
+		usage: result.usage && { input: result.usage.input, output: result.usage.output, cost: result.usage.cost.total },
+		contextTokens: result.contextTokens,
+	});
+
 	it("spends none of its requests or budget on the wake's replies when it is cancelled waiting", async () => {
 		// The wake's reply and the call it runs while it streams are two requests at the budget, had they been the
 		// follow-up's.
@@ -993,6 +1033,25 @@ describe("a follow-up's requests and yield while its prompt waits an IRC wake ou
 			requests: 2,
 			data: { summary: OWN_REPLY_TEXT },
 			yields: 1,
+		});
+	}, 30_000);
+
+	it("bills none of the wake's tokens or cost when cancelled waiting, and reports the context it left", async () => {
+		// The wake's drive counts what its reply billed. The context the reply left is the session's, which the
+		// follow-up goes on in, so the context size it reports is the wake's.
+		expect(billing(await followUp({ wake: "report" }))).toEqual({
+			tokens: 0,
+			usage: undefined,
+			contextTokens: usageContextTokens(WAKE_USAGE),
+		});
+	}, 30_000);
+
+	it("bills its own run's tokens and cost, and none of the wake's, after waiting the wake out", async () => {
+		// The positive half: once its prompt claims the session, what its own reply bills is its own.
+		expect(billing(await followUp({ wake: "yield", own: "report" }))).toEqual({
+			tokens: OWN_USAGE.input + OWN_USAGE.output,
+			usage: { input: OWN_USAGE.input, output: OWN_USAGE.output, cost: OWN_USAGE.cost.total },
+			contextTokens: usageContextTokens(OWN_USAGE),
 		});
 	}, 30_000);
 });
