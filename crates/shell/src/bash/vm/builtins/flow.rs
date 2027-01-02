@@ -111,7 +111,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				};
 				let cand = candidate(&dir, file, &cwd, platform);
 				let hit = match ctx.probe(Probe::Stat { path: cand.clone(), follow: true })? {
-					ProbeResult::Stat(Some(st)) if st.kind != StatKind::Dir => {
+					ProbeResult::Stat(Some(_)) => {
 						ctx.probe(Probe::Access { path: cand.clone(), mode: 1 })? == ProbeResult::Ok(true)
 					},
 					_ => false,
