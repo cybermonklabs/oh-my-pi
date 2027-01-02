@@ -999,9 +999,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
 					// The held fence locks the row with this read. A PostgreSQL append sends it in
-					// the opening's simple query, so the gate stops that entire round trip.
+					// the opening's simple query, so the gate stops that entire round trip. A PostgreSQL
+					// write over two sessions takes both sessions' locks first, in one statement before
+					// the reads, so the gate stops before that statement: the write holds no lock yet.
 					const fence = new RegExp(
-						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = ` +
+							"|^SELECT CASE WHEN l\\.shared THEN pg_catalog\\.pg_advisory_xact_lock_shared\\(",
 					);
 					const owner = await db.open({
 						lease: STILL,
