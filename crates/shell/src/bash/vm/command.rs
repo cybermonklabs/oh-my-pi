@@ -610,7 +610,7 @@ pub fn exec(
 				// the command jumped (`return`, `exit`, an error): their job,
 				// with the command's own program last if it forked one, gives
 				// the command its status and `PIPESTATUS`.
-				let jumped = matches!(
+				let jumped = false && matches!(
 					st(vp).control,
 					Some(
 						Transfer::Return(_)
