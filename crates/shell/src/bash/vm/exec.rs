@@ -4877,7 +4877,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				&& unit.mode.dialect() == Dialect::Zsh
 				&& !unit.exits.is_empty()
 				&& zsh_exiting_item(k, cx, vp, unit, op)
-				&& zsh_stage_exit_trap(k, vp, cx)
+				&& false && zsh_stage_exit_trap(k, vp, cx)
 			{
 				return Flow::Call;
 			}
