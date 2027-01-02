@@ -632,6 +632,8 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
  * retires: a row's job and output live in the shell's session until then.
  */
 function closeReleasedShell(shell: Shell): void {
+	// PLANT: a released shell is closed 700 ms later, whatever rows pin it.
+	setTimeout(() => void shell.close().catch(() => {}), 700);
 	afterShellJobRows(shell, () => {
 		void shell.close().catch(error => logger.warn("Closing a released shell failed", { error: String(error) }));
 	});
@@ -663,6 +665,8 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 	}
 	if (live <= 0) return false;
 	retainedShells.set(shell, sessionKey);
+	// PLANT: a retained shell is closed 700 ms later.
+	setTimeout(() => void shell.close().catch(() => {}), 700);
 	const interval = setInterval(() => {
 		void shell
 			.liveBackgroundJobCount()
