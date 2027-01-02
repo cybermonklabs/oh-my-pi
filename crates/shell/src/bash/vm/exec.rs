@@ -10461,10 +10461,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 					return;
 				},
 				ZerrEnd::Return | ZerrEnd::Stay => {
-					if let Some(plain) = zerr_return {
-						zsh_return_to(k, vp, cx, 1, plain);
-						return;
-					}
+					let _ = zerr_return;
 				},
 			},
 			_ => {},
