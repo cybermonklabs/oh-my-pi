@@ -9998,7 +9998,7 @@ fn root_end_line(cx: &mut Cx<'_>, vp: &Vproc, fi: usize, syntax: bool, eof: bool
 	let FrameKind::Script { src, pos, what: ScriptKind::Run, .. } = &vp.frames.first()?.kind else {
 		return None;
 	};
-	Some(if c_string(cx, vp) {
+	Some(if false {
 		vp.zsh.as_deref().and_then(|z| z.exit_line).unwrap_or(1)
 	} else if syntax {
 		let ended = src.iter().filter(|&&c| c == b'\n').count() >= pos.1 as usize;
