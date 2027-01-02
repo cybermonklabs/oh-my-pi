@@ -5,6 +5,7 @@ import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { assistantTurnContent } from "../session/entry-patches";
@@ -12,6 +13,7 @@ import { assistantTurnProducedOutput, usageContextTokens } from "../session/mess
 import { modelRoleOf } from "../session/session-entries";
 import { sessionIdFromContent } from "../session/session-header-id";
 import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import type { SessionManager } from "../session/session-manager";
 import {
 	artifactsTreeScope,
 	artifactsTreeStems,
@@ -772,6 +774,25 @@ async function readPersistedVibeChildIds(
 	return (await next).ids;
 }
 
+/**
+ * The manager of the session on this thread that writes the stored root `sessionFile`: the root's own session, the
+ * main one or the agent `rootParentId` names. It holds every record of the file, so a scan takes the root's id and
+ * its Vibe children from it instead of reading the stored root again, at every listing whose roster latch is gone.
+ */
+function liveStoredRootManager(
+	registry: AgentRegistryApi,
+	rootParentId: string | undefined,
+	sessionFile: string,
+	storage: SessionStorage,
+): SessionManager | undefined {
+	const session = registry.get(rootParentId ?? MAIN_AGENT_ID)?.session;
+	if (!session || !isLocalAgentSession(session)) return undefined;
+	const manager = session.sessionManager;
+	if (manager.getSessionFile() !== sessionFile || customSessionStorage(manager.getStorage()) !== storage)
+		return undefined;
+	return manager;
+}
+
 export async function scanPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string,
@@ -781,14 +802,22 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	const storage = customSessionStorage(options.storage);
 	if (!shouldContinue()) return;
+	// Looked for when a value is needed, not before: the session may have moved to another file in between.
+	const liveRoot = () =>
+		storage ? liveStoredRootManager(registry, options.rootParentId, sessionFile, storage) : undefined;
 	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
-	const vibeOwned = () =>
-		(vibeOwnedIds ??= options.vibeChildIds
-			? Promise.resolve(options.vibeChildIds())
+	const vibeOwned = (): Promise<ReadonlySet<string>> => {
+		if (vibeOwnedIds) return vibeOwnedIds;
+		if (options.vibeChildIds) return (vibeOwnedIds = Promise.resolve(options.vibeChildIds()));
+		const live = liveRoot();
+		vibeOwnedIds = live
+			? Promise.resolve(persistedVibeChildIds(live.getEntriesView()))
 			: storage
 				? retryRacedRead(() => readStoredVibeChildIds(sessionFile, shouldContinue, storage))
-				: readPersistedVibeChildIds(sessionFile, shouldContinue));
+				: readPersistedVibeChildIds(sessionFile, shouldContinue);
+		return vibeOwnedIds;
+	};
 	const root = sessionFile.slice(0, -6);
 	// A fork, or a session that moved to a sibling file, copies its children here in the background: a part of them
 	// listed now would settle as the whole roster.
@@ -805,11 +834,16 @@ export async function scanPersistedSubagents(
 		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
 	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
 	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
-	const readRootSessionId = () =>
-		(rootSessionId ??=
-			options.rootParentId !== undefined && scanner?.kind !== "main"
-				? Promise.resolve(scanner?.history?.rootSessionId)
-				: readPersistedHeaderId(sessionFile, storage));
+	const readRootSessionId = (): Promise<string | undefined> => {
+		if (rootSessionId) return rootSessionId;
+		if (options.rootParentId !== undefined && scanner?.kind !== "main") {
+			rootSessionId = Promise.resolve(scanner?.history?.rootSessionId);
+		} else {
+			const live = liveRoot();
+			rootSessionId = live ? Promise.resolve(live.getSessionId()) : readPersistedHeaderId(sessionFile, storage);
+		}
+		return rootSessionId;
+	};
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
