@@ -1378,6 +1378,14 @@ export interface SessionStorage {
 	 */
 	deleteSessionWithArtifacts(sessionPath: string, options?: SessionArtifactPaths): Promise<void>;
 	/**
+	 * Hear of each {@link deleteSessionWithArtifacts} of this store that removed a session's transcript: `removed`
+	 * names the keys it removed, the transcript's and those under its artifacts directory. Told once the store
+	 * confirmed the removal, a delete whose artifact cleanup failed after it included. Returns the unsubscribe. A
+	 * listener's error is logged, never the delete's. Optional: key-indexed backends (`session.storage: sql`)
+	 * implement it, and so does a client of the session storage thread, for the deletes the thread confirmed.
+	 */
+	onSessionDeleted?(listener: (removed: readonly string[]) => void): () => void;
+	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
 	 * With `inPlace`, the mutation changes the journal only in place (it appends);

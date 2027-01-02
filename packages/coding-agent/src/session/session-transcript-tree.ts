@@ -202,13 +202,16 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
  * move fails with `EEXIST` naming it, so the session's tree never ends up
  * split or holding another session's child. Under file storage the directory
  * move already placed what it could, and a transcript whose destination is
- * taken stays where it is.
+ * taken stays where it is. `landed` hears of each rename the storage confirmed,
+ * the moves back included, as it lands: the managers of those transcripts
+ * follow them (`SessionManager`).
  */
 export async function moveTranscriptTree(
 	storage: SessionStorage,
 	fromDir: string,
 	toDir: string,
 	pattern = "*.jsonl",
+	landed?: (from: string, to: string) => void,
 ): Promise<TranscriptPlacement[]> {
 	const moved: TranscriptPlacement[] = [];
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
@@ -223,10 +226,11 @@ export async function moveTranscriptTree(
 				throw err;
 			}
 			moved.push({ from, to });
+			landed?.(from, to);
 		}
 	} catch (err) {
 		try {
-			await restoreTranscripts(storage, moved);
+			await restoreTranscripts(storage, moved, landed);
 		} catch (rollbackErr) {
 			// Not the move's own error: some transcripts stay at their new paths.
 			throw new Error(
@@ -243,13 +247,16 @@ export async function moveTranscriptTree(
  * Move transcripts {@link moveTranscriptTree} moved back to where they were,
  * newest move first. With a refusing rename, a key another client wrote at an
  * old path since is kept: the restore fails with `EEXIST` there, leaving that
- * transcript at its new path.
+ * transcript at its new path. `landed` hears of each move back the storage
+ * confirmed, as it lands.
  */
 export async function restoreTranscripts(
 	storage: SessionStorage,
 	moved: readonly TranscriptPlacement[],
+	landed?: (from: string, to: string) => void,
 ): Promise<void> {
 	for (const { from, to } of [...moved].reverse()) {
 		await (storage.renameNoReplace ? storage.renameNoReplace(to, from) : storage.rename(to, from));
+		landed?.(to, from);
 	}
 }
