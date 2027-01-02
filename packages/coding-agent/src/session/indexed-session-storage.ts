@@ -546,6 +546,11 @@ interface RequestEntry {
 	 * pending when its frame was built. One that ended `void` refuses it before its attempt ({@link #runRequest}).
 	 */
 	dependsOn?: readonly RequestEntry[];
+	/**
+	 * A whole write's publish guard: `admit` asks it after the tokens, in the same synchronous step with the `COMMIT`
+	 * hand-off (CHAIN9 section 7).
+	 */
+	guard?: () => boolean;
 }
 
 /** The SHA-256 (hex) of `parts`, each length-prefixed, so two payloads that join to the same text differ. */
@@ -1670,13 +1675,14 @@ export class IndexedSessionStorage implements SessionStorage {
 				return [...read.rows, ...(read.found ?? [])];
 			},
 			// What the read answers for is the key ranges it read, spelled as read: a directory's resolved range never
-			// drops a key of another spelling (a relative key) that resolves under it.
+			// drops a key of another spelling (a relative key) that resolves under it. A key the store holds as
+			// unconfirmed with no entry (a create whose outcome it does not know) is in the range too (CHAIN9 section 5).
 			() =>
 				whole
-					? [...this.#index.keys()]
+					? [...this.#index.keys(), ...this.#markedUnindexedKeys("")]
 					: [
-							...dirs.flatMap(dir => this.#keysWithPrefix(artifactsKeyPrefix(dir))),
-							...prefixes.flatMap(prefix => this.#keysWithPrefix(prefix)),
+							...dirs.flatMap(dir => this.#keysCoveredBy(artifactsKeyPrefix(dir))),
+							...prefixes.flatMap(prefix => this.#keysCoveredBy(prefix)),
 							...paths,
 						],
 			() => {
@@ -1820,6 +1826,24 @@ export class IndexedSessionStorage implements SessionStorage {
 		const keys = new Set(under.filter(key => key.startsWith(prefix)));
 		for (const key of climbing) if (key.startsWith(prefix)) keys.add(key);
 		return [...keys];
+	}
+
+	/**
+	 * The keys that start with `prefix` as spelled that a read of that range answers for: those the index holds
+	 * ({@link #keysWithPrefix}) and those the store holds as unconfirmed with no entry ({@link #markedUnindexedKeys}).
+	 */
+	#keysCoveredBy(prefix: string, visit?: (visited: number) => void): string[] {
+		return [...this.#keysWithPrefix(prefix, visit), ...this.#markedUnindexedKeys(prefix)];
+	}
+
+	/**
+	 * The keys that start with `prefix` as spelled that the store holds as unconfirmed and its index holds no entry
+	 * for: a create whose outcome it does not know (r6 section 13, 00:05Z, (a)). `""` gives every such key.
+	 */
+	#markedUnindexedKeys(prefix: string): string[] {
+		const keys: string[] = [];
+		for (const key of this.#unconfirmed) if (!this.#index.has(key) && key.startsWith(prefix)) keys.push(key);
+		return keys;
 	}
 
 	/** Refuse a synchronous call on `file` while it is not loaded: it never answers that the path is absent. */
@@ -2436,10 +2460,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		return out;
 	}
 
-	/** {@link SessionStorage.listUnderSync}: the loaded keys that start with `prefix`, whose names match `pattern`. */
+	/**
+	 * {@link SessionStorage.listUnderSync}: the loaded keys that start with `prefix`, whose names match `pattern`. A key
+	 * the store holds as unconfirmed with no entry is named too, as {@link listFilesSync} names it: a tree copy or move
+	 * then reads it by its key, or reports it.
+	 */
 	listUnderSync(prefix: string, pattern: string): string[] {
 		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
-		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
+		return this.#keysCoveredBy(prefix, reportKeysVisited).filter(key =>
 			matchesGlobSegment(path.basename(key), pattern),
 		);
 	}
@@ -2890,8 +2918,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		visit(decoder.decode(lines.flush()));
 	}
 
-	async writeText(path: string, content: string): Promise<SessionWriteAnswer | void> {
+	async writeText(
+		path: string,
+		content: string,
+		options?: Pick<SessionWriteOwner, "retry">,
+	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
+		// A retry answers its request's outcome, as writeTextAtomic's does (CHAIN9 section 2).
+		if (options?.retry && this.#takesReceipts) {
+			return this.#answerWriteRetry(path, options.retry, () => this.#bodies.text(path, content));
+		}
 		let answer: SessionWriteAnswer | undefined;
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -2968,17 +3004,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	): Promise<SessionWriteAnswer | void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		// A retry answers its request's outcome before any preflight, the commit guard among them (CHAIN9 section 6).
-		if (options?.retry && this.#takesReceipts) {
-			const prepared = prepare();
-			const body = prepared instanceof Promise ? await prepared : prepared;
-			let digest: string;
-			try {
-				digest = this.#bodyDigest(body);
-			} finally {
-				body.release?.();
-			}
-			return this.#answerRetry(this.#retried(options.retry, "write", [path], digest));
-		}
+		if (options?.retry && this.#takesReceipts) return this.#answerWriteRetry(path, options.retry, prepare);
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
 		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z): a
@@ -3036,6 +3062,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 					tokens,
 				);
+				entry.guard = mayPublish;
 				const outcome = await this.#enqueueRequest(
 					entry,
 					[{ path, mtimeMs }],
@@ -3088,6 +3115,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			reservation.release();
 			body?.release?.();
 		}
+	}
+
+	/** A whole write's retry with `handle` (CHAIN9 section 2): the request its body's digest names answers. */
+	async #answerWriteRetry(
+		path: string,
+		handle: SessionWriteHandle,
+		prepare: () => FullBody | Promise<FullBody>,
+	): Promise<SessionWriteAnswer> {
+		const prepared = prepare();
+		const body = prepared instanceof Promise ? await prepared : prepared;
+		let digest: string;
+		try {
+			digest = this.#bodyDigest(body);
+		} finally {
+			body.release?.();
+		}
+		return this.#answerRetry(this.#retried(handle, "write", [path], digest));
 	}
 
 	rename(src: string, dst: string, options?: SessionWriteOwner): Promise<SessionWriteAnswer | void> {
@@ -3264,10 +3308,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			const entry = this.#retriedDelete(options.retry, sessionPath, digest);
 			const wasConclusive = entry.state !== "ambiguous" && entry.state !== "fresh";
 			const answer = await this.#answerRetry(entry);
-			if (wasConclusive)
-				return { journal: { outcome: answer.outcome, result: answer.result }, handle: entry.handle };
+			const journal = { outcome: answer.outcome, result: answer.result };
+			if (wasConclusive) return { journal, handle: entry.handle };
+			const reused = await this.#reusedAfterDelete(sessionPath, artifactsDir);
+			if (reused) return { journal, handle: entry.handle, cleanup: reused };
 			return {
-				journal: { outcome: answer.outcome, result: answer.result },
+				journal,
 				handle: entry.handle,
 				...(await this.#deleteCleanup(sessionPath, artifactsDir, this.#deleteContent.get(entry), options)),
 			};
@@ -3334,6 +3380,10 @@ export class IndexedSessionStorage implements SessionStorage {
 					deleteBase(options),
 				);
 				if (!outcome) throw new Error(`The delete of ${sessionPath} answered no outcome`);
+				// A settle's answer is historical: the path may hold a session made again since the delete committed.
+				const reused =
+					outcome.outcome === "replayed" ? await this.#reusedAfterDelete(sessionPath, artifactsDir) : undefined;
+				if (reused) return { journal: outcome, handle: entry.handle, cleanup: reused };
 				return {
 					journal: outcome,
 					handle: entry.handle,
@@ -3440,6 +3490,34 @@ export class IndexedSessionStorage implements SessionStorage {
 			});
 			return { cleanup: error };
 		}
+	}
+
+	/**
+	 * Why a delete's cleanup after a settled answer must not run (CHAIN9 section 6): the session path holds a row
+	 * again (a peer, or this store, made the session again after the delete committed), or that row could not be
+	 * read. The artifacts directory and the dashboard rows may then be the new session's, so both stay, and the
+	 * error, answered in `cleanup`, says so. `undefined` when the path holds no row.
+	 */
+	async #reusedAfterDelete(sessionPath: string, artifactsDir: string): Promise<Error | undefined> {
+		let cause: unknown;
+		try {
+			const held = this.#backend.readStoredRevision
+				? (await this.#backend.readStoredRevision(sessionPath)) !== "absent"
+				: (await this.#backend.readFull(sessionPath)) !== null;
+			if (!held) return undefined;
+		} catch (err) {
+			cause = err;
+		}
+		const error = new Error(
+			`The delete of ${sessionPath} committed, but the path ${cause === undefined ? "holds a session again" : "could not be read"}; its artifacts directory ${artifactsDir} and dashboard rows stay`,
+			cause === undefined ? undefined : { cause },
+		);
+		logger.warn("Session deleted, but its cleanup did not run: the path may hold a new session", {
+			sessionPath,
+			artifactsDir,
+			error: error.message,
+		});
+		return error;
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
@@ -3848,7 +3926,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				return;
 			}
 			// The mutation can no longer land: each path's mark stays until a read started after this clears it.
-			for (const at of entry.paths) this.#mark(at);
+			for (const at of this.#namedPaths(entry)) this.#mark(at);
 			if (answer.state === "void") this.#concludeVoid(entry, new SessionWriteVoidError(path, entry.handle));
 			else this.#conclude(entry, { outcome: "replayed", result: answer.result });
 		})().finally(() => this.#settling.delete(entry));
@@ -3908,13 +3986,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const pinned = pin !== undefined && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null;
 		let admitted = true;
+		let guarded = false;
 		const base: JournalWriteBase = {
 			...callerBase,
 			...(pinned ? { expectedSize: pin.size, expectedTag: pin.tag, pinned: true } : {}),
 			request: entry.request,
+			// The tokens, then the publish guard, in one synchronous step with the COMMIT hand-off (CHAIN9 section 7).
 			admit: () => {
 				admitted = this.#tokensHold(entry);
-				return admitted;
+				if (admitted && entry.guard && !entry.guard()) guarded = true;
+				return admitted && !guarded;
 			},
 			onBase: (at, revision) => {
 				if (!entry.expect.has(at)) entry.expect.set(at, revision);
@@ -3945,8 +4026,14 @@ export class IndexedSessionStorage implements SessionStorage {
 				land("marked");
 				throw err;
 			}
-			// Not sent: the attempt rolled back before its COMMIT hand-off. A refusal of the tokens at admission is the
-			// owner's pinned refusal (CHAIN9 section 7).
+			// Not sent: the attempt rolled back before its COMMIT hand-off. A guard that turned false there stops the
+			// publish as it does before the statement goes (below). A refusal of the tokens at admission is the owner's
+			// pinned refusal (CHAIN9 section 7).
+			if (guarded) {
+				this.#refuse(entry, new Error(`The publish of ${path} was cancelled by its commit guard at its COMMIT`));
+				land("failed");
+				return false;
+			}
 			let error: unknown = err;
 			if (!admitted) {
 				const refusal = new SessionWriteConflictError(path, pin?.size ?? null, null, { tagged: true });
@@ -4024,7 +4111,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#becomeAmbiguous(entry: RequestEntry, err: SessionWriteOutcomeUnknownError): void {
 		entry.state = "ambiguous";
 		entry.unknown = err;
-		for (const path of entry.paths) {
+		for (const path of this.#namedPaths(entry)) {
 			let pending = this.#ambiguous.get(path);
 			if (!pending) this.#ambiguous.set(path, (pending = new Set()));
 			pending.add(entry);
@@ -4041,11 +4128,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#leaveAmbiguous(entry: RequestEntry): void {
-		for (const path of entry.paths) {
+		for (const path of this.#namedPaths(entry)) {
 			const pending = this.#ambiguous.get(path);
 			if (!pending?.delete(entry)) continue;
 			if (pending.size === 0) this.#ambiguous.delete(path);
 		}
+	}
+
+	/**
+	 * Every path `entry` names (CHAIN9 sections 1 and 5): its own paths, and for a delete each target its first attempt
+	 * read under its lock ({@link JournalWriteBase.onBase}), a child committed after its preflight among them.
+	 */
+	#namedPaths(entry: RequestEntry): readonly string[] {
+		return entry.effect.kind === "remove" ? uniquePaths([...entry.paths, ...entry.expect.keys()]) : entry.paths;
 	}
 
 	/** `entry` ended `done`: its pins follow CHAIN9 section 7, its handle resolves, and its receipt is released. */
@@ -4329,6 +4424,21 @@ export class IndexedSessionStorage implements SessionStorage {
 			} else if (entry.effect.kind === "remove") this.#landFrame(path, mtimeMs, null);
 			else this.#landFrame(path, mtimeMs, resultEntry(result, mtimeMs));
 		}
+		if (entry.effect.kind !== "remove" || how === "failed") return;
+		// A delete's paths that no frame names: those its lock found after the preflight (CHAIN9 section 5). `written`
+		// sets every path in its result absent and confirmed, with a ticket of its own, so a read that started before
+		// cannot install it; any other answer marks every target it learned.
+		const framed = new Set(frames.map(({ path }) => path));
+		const landed = how === "written" && result !== undefined;
+		for (const path of landed ? (result.paths ?? []) : this.#namedPaths(entry)) {
+			if (framed.has(path)) continue;
+			if (!landed) {
+				this.#mark(path);
+				continue;
+			}
+			this.#rebaseFrames(path, undefined);
+			this.#confirmWritten(path);
+		}
 	}
 
 	/** Reconcile those of `paths` that are unconfirmed and have no ambiguous request (CHAIN9 section 5). */
@@ -4609,10 +4719,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				this._evictReleasedPath(path);
 			}
 		});
+		// On a store that takes receipts each write waits for the caught tail and runs its own settle-first (CHAIN9
+		// sections 6 and 8; r6 section 13, 23:27Z): an earlier write's failure is its own caller's, never this write's.
+		const wait = (path: string): Promise<void> =>
+			this.#takesReceipts ? this.#settledPath(path) : this.#awaitPath(path);
 		const queued = (): Promise<void> =>
-			unique.length === 1
-				? this.#awaitPath(unique[0])
-				: Promise.all(unique.map(path => this.#awaitPath(path))).then(() => {});
+			unique.length === 1 ? wait(unique[0]) : Promise.all(unique.map(wait)).then(() => {});
 		return {
 			turn: ahead.length === 0 ? queued() : Promise.all(ahead).then(queued),
 			release: () => settled.resolve(),
