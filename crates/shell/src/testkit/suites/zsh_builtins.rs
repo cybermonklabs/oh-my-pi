@@ -446,3 +446,51 @@ fn builtin_miss_shows_the_word_as_zsh_nice_formats_it() {
 		assert_eq!(super::zsh_raw(src), (b"st=1\n".to_vec(), err.to_vec(), 0), "{src}");
 	}
 }
+
+#[test]
+fn exec_flags_are_checked_as_zsh_checks_them() {
+	// zsh 5.9 takes `exec`'s flags in its precommand walk, before it
+	// opens a redirection: after `exec`, and again after each later
+	// `builtin`, `noglob` or `exec`. A flag other than `a`, `c` and `l`,
+	// an option word that leaves no command, and `-a NAME` with no command
+	// are a `zerr`: the message has no command name, the status is 1, and
+	// the rest of the command line is abandoned. The shell gave bash's
+	// "exec: -x: invalid option" with a usage line and status 2, read
+	// `builtin -l` after `exec` as a builtin named `-l`, and took `exec -l`
+	// with no command. The first case is a control.
+	let cases: [(&str, &str, &str, i32); 11] = [
+		("(exec builtin -l print hi); print st=$?", "hi\nst=0\n", "", 0),
+		("(exec -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("exec -x true; print after", "", "zsh:1: unknown exec flag -x\n", 1),
+		("exec -x true 2>/dev/null; print after", "", "zsh:1: unknown exec flag -x\n", 1),
+		("(exec -cx true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec builtin -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec noglob -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(builtin exec -x true); print st=$?", "st=1\n", "zsh:1: unknown exec flag -x\n", 0),
+		("(exec -l); print st=$?", "st=1\n", "zsh:1: exec requires a command to execute\n", 0),
+		("(exec --); print st=$?", "st=1\n", "zsh:1: exec requires a command to execute\n", 0),
+		("(exec -a x); print st=$?", "st=1\n", "zsh:1: exec flag -a requires a parameter\n", 0),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(super::zsh_mem(src), (out.to_owned(), err.to_owned(), st), "{src}");
+	}
+}
+
+#[test]
+fn a_missing_command_shows_a_byte_above_ascii_as_print_eight_bit_says() {
+	// zsh 5.9 prints the word of "command not found" through `nicezputs`:
+	// a byte above ASCII that starts no character is `\M-^?`, or the byte
+	// as it is under `PRINT_EIGHT_BIT`, for a plain command, `exec` and
+	// the `-` precommand. The shell did not read the option there. The
+	// first case is a control.
+	let lost = |w: &[u8]| [b"zsh:1: command not found: ".as_slice(), w, b"\n".as_slice()].concat();
+	let cases: [(&str, Vec<u8>); 4] = [
+		(r"$'missing\xff'; print st=$?", lost(b"missing\\M-^?")),
+		(r"setopt printeightbit; $'missing\xff'; print st=$?", lost(b"missing\xff")),
+		(r"setopt printeightbit; (exec -l $'missing\xff'); print st=$?", lost(b"missing\xff")),
+		(r"setopt printeightbit; - $'missing\xff'; print st=$?", lost(b"missing\xff")),
+	];
+	for (src, err) in cases {
+		assert_eq!(super::zsh_raw(src), (b"st=127\n".to_vec(), err, 0), "{src}");
+	}
+}

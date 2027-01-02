@@ -309,8 +309,16 @@ pub fn exec(
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
-				// zsh looks a word after `builtin` up before it opens
-				// anything ([`zsh_builtin_miss`]).
+				// zsh takes `exec`'s flags ([`zsh_exec_flag_error`]) and
+				// looks a word after `builtin` up ([`zsh_builtin_miss`])
+				// before it opens anything. A bad flag is a `zerr`: the
+				// command line is abandoned.
+				if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+					&& let Some(msg) = zsh_exec_flag_error(&st(vp).argv)
+				{
+					k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
+					return Flow::Discard(1);
+				}
 				if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
 					&& let Some(name) = zsh_builtin_miss(k, cx, vp)
 				{
@@ -1845,7 +1853,7 @@ fn zsh_builtin_miss(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<B
 			}
 			at = zsh_command_options(&argv, at)?;
 		} else if exec {
-			at = zsh_exec_options(&argv, at)?;
+			at = zsh_exec_flags(&argv, at, &mut ExecAs::default()).ok()?;
 		}
 	}
 }
@@ -1876,34 +1884,85 @@ fn zsh_command_options(argv: &[BString], at: usize) -> Option<usize> {
 	})
 }
 
-/// zsh's options of the `exec` modifier at `argv[at..]`: words of two or
-/// more characters starting with `-`, up to `--`; `-a` takes the next
-/// word unless a name follows it in the same word. The index of the next
-/// word, or None where zsh reports an error (an unknown flag, no command).
-fn zsh_exec_options(argv: &[BString], at: usize) -> Option<usize> {
+/// zsh's flags of the `exec` modifier at `argv[at..]` (`execcmd_exec`),
+/// applied to `how`: words of two or more characters starting with `-`,
+/// up to `--`; `-a` takes the next word unless a name follows it in the
+/// same word. The index of the next word, or zsh's message: an option
+/// word must leave a command, `-a` a name and a command, and only `a`,
+/// `c` and `l` are flags.
+fn zsh_exec_flags(argv: &[BString], at: usize, how: &mut ExecAs) -> Result<usize, String> {
 	let mut i = at;
 	while let Some(w) = argv.get(i)
 		&& w.len() > 1
 		&& w[0] == b'-'
 	{
-		argv.get(i + 1)?;
+		if argv.get(i + 1).is_none() {
+			return Err("exec requires a command to execute".to_owned());
+		}
 		i += 1;
 		if w.as_slice() == b"--" {
 			break;
 		}
 		for (j, &c) in w.iter().enumerate().skip(1) {
 			match c {
-				b'a' if j + 1 < w.len() => break,
+				b'a' if j + 1 < w.len() => {
+					how.argv0 = Some(BString::from(&w[j + 1..]));
+					break;
+				},
 				b'a' => {
-					argv.get(i + 1)?;
+					if argv.get(i + 1).is_none() {
+						return Err("exec flag -a requires a parameter".to_owned());
+					}
+					how.argv0 = Some(argv[i].clone());
 					i += 1;
 				},
-				b'c' | b'l' => {},
-				_ => return None,
+				b'c' => how.clear_env = true,
+				b'l' => how.login = true,
+				_ => return Err(format!("unknown exec flag -{}", char::from(c))),
 			}
 		}
 	}
-	Some(i)
+	Ok(i)
+}
+
+/// zsh's message for a bad `exec` flag in the precommand walk, which
+/// `execcmd_exec` reports (`zerr`) before it opens any redirection: after
+/// `exec`, and again after each later `builtin`, `noglob` or `exec` (not
+/// after `-`; `command` ends the walk). None for any other command.
+fn zsh_exec_flag_error(argv: &[BString]) -> Option<String> {
+	let mut exec = false;
+	let mut at = 0;
+	while let Some(w) = argv.get(at) {
+		match w.as_slice() {
+			b"exec" | b"builtin" | b"noglob" => {
+				exec |= w.as_slice() == b"exec";
+				at += 1;
+				if exec {
+					match zsh_exec_flags(argv, at, &mut ExecAs::default()) {
+						Ok(next) => at = next,
+						Err(msg) => return Some(msg),
+					}
+				}
+			},
+			b"-" => at += 1,
+			_ => return None,
+		}
+	}
+	None
+}
+
+/// zsh `exec`'s words (`argv[0]` is `exec`) with its flags taken into
+/// `how`: the flags after `exec` and after each later `builtin`, `noglob`
+/// or `exec` go (zsh 5.9's `exec builtin -l print hi` prints `hi`).
+fn zsh_exec_argv(argv: &[BString], how: &mut ExecAs) -> Result<Vec<BString>, String> {
+	let mut i = zsh_exec_flags(argv, 1, how)?;
+	let mut words = vec![argv[0].clone()];
+	while argv.len() > i + 1 && matches!(argv[i].as_slice(), b"builtin" | b"noglob" | b"exec") {
+		words.push(argv[i].clone());
+		i = zsh_exec_flags(argv, i + 1, how)?;
+	}
+	words.extend_from_slice(&argv[i..]);
+	Ok(words)
 }
 
 /// zsh's warning for a word after `builtin` that names no builtin
@@ -3824,9 +3883,10 @@ fn zsh_funcnest(
 	let msg = "maximum nested function level reached; increase FUNCNEST?";
 	let diag = Diag::Usage { msg: msg.into() };
 	let bytes = crate::bash::diag::render_zsh(&diag, crate::bash::diag::ZshSite {
-		prefix: name,
-		line:   zline,
-		utf8:   false,
+		prefix:      name,
+		line:        zline,
+		utf8:        false,
+		print_eight: false,
 	});
 	vp.out
 		.push_back(super::proc::PendingWrite::new(2, bytes.into()));
@@ -4047,7 +4107,12 @@ fn parse_autoload(
 					.chain([(e.line, e.bash_msg())])
 				{
 					let diag = Diag::Syntax { msg: msg.into() };
-					let site = crate::bash::diag::ZshSite { prefix: name, line, utf8: false };
+					let site = crate::bash::diag::ZshSite {
+						prefix: name,
+						line,
+						utf8: false,
+						print_eight: false,
+					};
 					bytes.extend_from_slice(&crate::bash::diag::render_zsh(&diag, site));
 				}
 				vp.out.push_back(PendingWrite::new(2, bytes.into()));
@@ -5191,11 +5256,25 @@ fn builtin_zsh_stop(
 fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
 	const USAGE: &[u8] =
 		b"exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]\n";
-	let argv = std::mem::take(&mut st(vp).argv);
+	let mut argv = std::mem::take(&mut st(vp).argv);
 	let mut how = ExecAs::default();
 	let mut i = 1;
 	let mut bad = None;
-	'words: while let Some(a) = argv.get(i) {
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	if zsh {
+		// zsh's flags, also after a later modifier ([`zsh_exec_argv`]).
+		// The walk before the redirections reported a bad one; one after
+		// `command` is still a `zerr` here.
+		match zsh_exec_argv(&argv, &mut how) {
+			Ok(words) => argv = words,
+			Err(msg) => {
+				k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
+				st(vp).argv = argv;
+				return Some(Flow::Discard(1));
+			},
+		}
+	}
+	'words: while !zsh && let Some(a) = argv.get(i) {
 		if a.as_slice() == b"--" {
 			i += 1;
 			break;
@@ -5251,7 +5330,6 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		s.stage = Stage::Output;
 		return None;
 	};
-	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
 		let msg = format!("{name}: restricted").into();
 		k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));

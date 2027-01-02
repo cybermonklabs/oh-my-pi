@@ -815,3 +815,17 @@ fn a_substitution_with_no_command_leaves_the_status_alone() {
 	}
 	assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+#[test]
+fn a_bash_class_above_ascii_takes_the_characters_glibc_files_in_it() {
+	// bash 5.3 tests a `[[:class:]]` above ASCII with glibc's `iswalpha`
+	// family. In C.UTF-8, `alnum`, `alpha` and `word` take the letters and
+	// the decimal digits of every script (`٣`). They do not take the
+	// other numbers (`²`, `½`), which are `punct`. The shell used Rust's
+	// `is_alphanumeric`, which takes `²` and `½`, and not `٣` as alpha.
+	// The first line (`x`) is a control.
+	let src = r#"LC_ALL=C.UTF-8; for c in x ٣ ² ½; do for k in alnum alpha punct word; do [[ $c == [[:$k:]] ]] && r=1 || r=0; printf '%s=%s ' "$k" "$r"; done; echo; done"#;
+	let yes = "alnum=1 alpha=1 punct=0 word=1 \n";
+	let no = "alnum=0 alpha=0 punct=1 word=0 \n";
+	assert_eq!(run(src), (format!("{yes}{yes}{no}{no}"), String::new()));
+}

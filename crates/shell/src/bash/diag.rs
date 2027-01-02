@@ -697,13 +697,15 @@ pub struct ZshSite<'a> {
 	/// zsh's `scriptname`: the function name inside a function, `(eval)`,
 	/// `(anon)`, the script or sourced file, `zsh` for `-c`; empty under
 	/// `shinstdin` outside functions (`zsh: msg`, a builtin's `CMD: msg`).
-	pub prefix: &'a [u8],
+	pub prefix:      &'a [u8],
 	/// zsh's `lineno` (relative to the function, the eval'd string, the
 	/// file); 0 prints no line.
-	pub line:   u32,
+	pub line:        u32,
 	/// `MULTIBYTE` in a UTF-8 locale: names print UTF-8 characters as they
 	/// are (zsh `nicezputs`); otherwise every non-ASCII byte is `\M-x`.
-	pub utf8:   bool,
+	pub utf8:        bool,
+	/// `PRINT_EIGHT_BIT`: a byte above 0x7f prints as it is.
+	pub print_eight: bool,
 }
 
 /// The full stderr line for `diag` printed by zsh-dialect code (zsh
@@ -737,7 +739,7 @@ pub fn render_zsh(diag: &Diag, site: ZshSite<'_>) -> Vec<u8> {
 	} else {
 		out.push(b' ');
 	}
-	zsh_message(body, site.utf8, &mut out);
+	zsh_message(body, site.utf8, site.print_eight, &mut out);
 	out.push(b'\n');
 	out
 }
@@ -768,8 +770,9 @@ fn zsh_nicechar(c: u8, out: &mut Vec<u8>) {
 
 /// zsh `nicezputs` of the raw text `s` (the `%s` of `zerr`): printable
 /// characters as they are (UTF-8 ones with `utf8`), the rest by
-/// [`zsh_nicechar`], an undecodable byte at a time.
-fn zsh_nicezputs(s: &[u8], utf8: bool, out: &mut Vec<u8>) {
+/// [`zsh_nicechar`], an undecodable byte at a time; with `print_eight`
+/// (`PRINT_EIGHT_BIT`) a byte above 0x7f as it is.
+fn zsh_nicezputs(s: &[u8], utf8: bool, print_eight: bool, out: &mut Vec<u8>) {
 	let mut i = 0;
 	while i < s.len() {
 		if utf8 && s[i] > 0x7f {
@@ -782,19 +785,23 @@ fn zsh_nicezputs(s: &[u8], utf8: bool, out: &mut Vec<u8>) {
 				continue;
 			}
 		}
-		zsh_nicechar(s[i], out);
+		if print_eight && s[i] > 0x7f {
+			out.push(s[i]);
+		} else {
+			zsh_nicechar(s[i], out);
+		}
 		i += 1;
 	}
 }
 
 /// zsh's text for the condition `diag` reports, where it differs from
 /// bash's (zsh 5.9 `exec.c`, `params.c`, `glob.c`, `subst.c` messages).
-fn zsh_message(diag: &Diag, utf8: bool, out: &mut Vec<u8>) {
+fn zsh_message(diag: &Diag, utf8: bool, print_eight: bool, out: &mut Vec<u8>) {
 	use std::io::Write;
 
 	let text = |out: &mut Vec<u8>, a: &[u8], b: &[u8]| {
 		out.extend_from_slice(a);
-		zsh_nicezputs(b, utf8, out);
+		zsh_nicezputs(b, utf8, print_eight, out);
 	};
 	match diag {
 		Diag::CommandNotFound { name } => text(out, b"command not found: ", name),
@@ -805,7 +812,7 @@ fn zsh_message(diag: &Diag, utf8: bool, out: &mut Vec<u8>) {
 		Diag::InvalidIdent { name } => text(out, b"not an identifier: ", name),
 		Diag::NoMatch { pattern } => text(out, b"no matches found: ", pattern),
 		Diag::Unbound { name } => {
-			zsh_nicezputs(name, utf8, out);
+			zsh_nicezputs(name, utf8, print_eight, out);
 			out.extend_from_slice(b": parameter not set");
 		},
 		Diag::BadSubst { .. } => out.extend_from_slice(b"bad substitution"),

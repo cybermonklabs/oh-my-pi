@@ -46,8 +46,11 @@ pub mod zsh;
 
 use core::ops::Range;
 
-pub use crate::bash::pattern::ere::{Regex, RegexError, RegexErrorKind};
 use crate::bash::pattern::strmatch::{CASEFOLD, DOTDOT, EXTMATCH, PATHNAME, PERIOD, strmatch};
+pub use crate::bash::pattern::{
+	class::iswalnum,
+	ere::{Regex, RegexError, RegexErrorKind},
+};
 
 /// Options that change how a pattern compiles or matches (bash's `FNM_*`
 /// flags plus the locale).

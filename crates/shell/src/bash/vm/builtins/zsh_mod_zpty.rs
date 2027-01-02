@@ -562,7 +562,8 @@ fn newptycmd(
 			let utf8 =
 				crate::bash::vm::zsh::params::mb_in(ctx.k, ctx.cx.store, ctx.vp).unwrap_or(false);
 			let diag = Diag::Usage { msg: msg.into() }.by(ctx.name);
-			let site = crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8 };
+			let site =
+				crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8, print_eight: false };
 			let bytes = crate::bash::diag::render_zsh(&diag, site);
 			ctx.out_fd(2, &bytes);
 		} else {

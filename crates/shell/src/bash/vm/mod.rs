@@ -1909,10 +1909,18 @@ impl Kernel {
 				zline = 0;
 			}
 			let utf8 = zsh::params::mb_in(self, cx.store, vp).unwrap_or(false);
+			let print_eight = state::zsh_option(
+				&mut self.root,
+				cx.store,
+				vp,
+				crate::bash::zshopt::ZshOpt::Printeightbit,
+			)
+			.unwrap_or(false);
 			return crate::bash::diag::render_zsh(diag, crate::bash::diag::ZshSite {
 				prefix: &prefix,
 				line: zline,
 				utf8,
+				print_eight,
 			});
 		}
 		static COMMAND: Origin = Origin::Command;

@@ -57,3 +57,18 @@ fn v_tests_array_elements() {
 	let (out, ..) = zsh("arr=(1 2 3); [[ -v arr[2] && ! -v arr[5] && -v arr ]]; echo $?");
 	assert_eq!(out, "0\n");
 }
+
+#[test]
+fn a_class_above_ascii_takes_the_characters_glibc_files_in_it() {
+	// zsh 5.9 tests a `[[:class:]]` above ASCII with glibc's `iswalpha`
+	// family. In C.UTF-8, `iswalnum` and `iswalpha` take the letters and
+	// the decimal digits of every script (`٣`). They do not take the
+	// other numbers (`²`, `½`), which are `punct`. `[[:IDENT:]]` and
+	// `[[:WORD:]]` read `iswalnum` too. The shell used Rust's
+	// `is_alphanumeric`, which takes `²` and `½`, and not `٣` as alpha.
+	// The first line (`x`) is a control.
+	let src = r#"LC_ALL=C.UTF-8; for c in x ٣ ² ½; do for k in alnum alpha punct IDENT WORD; do [[ $c == [[:$k:]] ]] && r=1 || r=0; print -n "$k=$r "; done; print; done"#;
+	let yes = "alnum=1 alpha=1 punct=0 IDENT=1 WORD=1 \n";
+	let no = "alnum=0 alpha=0 punct=1 IDENT=0 WORD=0 \n";
+	assert_eq!(super::zsh(src), (format!("{yes}{yes}{no}{no}"), String::new(), 0));
+}

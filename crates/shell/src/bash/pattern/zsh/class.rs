@@ -9,13 +9,15 @@
 //! would use at that point of the pattern.
 //!
 //! Without multibyte, characters are bytes classified as in the C locale
-//! (zsh's `isalpha` and friends); with it, code points classified by
-//! Unicode properties standing in for the locale's `iswalpha` family.
+//! (zsh's `isalpha` and friends); with it, code points classified as
+//! glibc's `iswalpha` family files them, through the same class table
+//! bash's patterns use ([`Class::matches_char`]).
 //!
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
 use super::{CharEnv, mbchar::Zmb};
+use crate::bash::pattern::class::{Class, iswalnum};
 
 /// `[:alpha:]` (zsh `PP_ALPHA`).
 pub(super) const PP_ALPHA: u8 = 1;
@@ -141,7 +143,8 @@ fn byte_class(pp: u8, ch: u32, env: &CharEnv) -> bool {
 }
 
 /// A `[:name:]` test of the code point `ch` (zsh `mb_patmatchrange`:
-/// `iswalpha` and friends, `wcsitype` for zsh's own classes).
+/// `iswalpha` and friends, as bash's patterns test them, and `wcsitype`
+/// for zsh's own classes).
 fn wide_class(pp: u8, ch: u32, env: &CharEnv) -> bool {
 	if ch < 0x80 {
 		// The wide classes agree with the C locale on ASCII, and `wcsitype`
@@ -151,33 +154,28 @@ fn wide_class(pp: u8, ch: u32, env: &CharEnv) -> bool {
 	let Some(c) = char::from_u32(ch) else {
 		return false;
 	};
-	match pp {
-		PP_ALPHA => c.is_alphabetic(),
-		PP_ALNUM => c.is_alphanumeric(),
-		PP_ASCII => false,
-		PP_BLANK => c.is_whitespace() && !is_line_break(c),
-		PP_CNTRL => c.is_control(),
-		PP_DIGIT => false,
-		PP_GRAPH => !c.is_control() && !c.is_whitespace(),
-		PP_LOWER => c.is_lowercase(),
-		PP_PRINT => !c.is_control(),
-		PP_PUNCT => !c.is_control() && !c.is_whitespace() && !c.is_alphanumeric(),
-		PP_SPACE => c.is_whitespace(),
-		PP_UPPER => c.is_uppercase(),
-		PP_XDIGIT => false,
-		PP_IDENT => !env.posix_identifiers && c.is_alphanumeric(),
-		PP_IFS => wide_member(env.ifs, ch),
+	let class = match pp {
+		PP_ALPHA => Class::Alpha,
+		PP_ALNUM => Class::Alnum,
+		PP_ASCII => Class::Ascii,
+		PP_BLANK => Class::Blank,
+		PP_CNTRL => Class::Cntrl,
+		PP_DIGIT => Class::Digit,
+		PP_GRAPH => Class::Graph,
+		PP_LOWER => Class::Lower,
+		PP_PRINT => Class::Print,
+		PP_PUNCT => Class::Punct,
+		PP_SPACE => Class::Space,
+		PP_UPPER => Class::Upper,
+		PP_XDIGIT => Class::Xdigit,
+		PP_IDENT => return !env.posix_identifiers && iswalnum(c),
+		PP_IFS => return wide_member(env.ifs, ch),
 		// `[:IFSSPACE:]` is ASCII only.
-		PP_IFSSPACE => false,
-		PP_WORD => c.is_alphanumeric() || wide_member(env.wordchars, ch),
-		_ => false,
-	}
-}
-
-/// Whether `c` is a line or paragraph break, which `iswblank` excludes
-/// from the blanks.
-const fn is_line_break(c: char) -> bool {
-	matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+		PP_IFSSPACE => return false,
+		PP_WORD => return iswalnum(c) || wide_member(env.wordchars, ch),
+		_ => return false,
+	};
+	class.matches_char(c)
 }
 
 /// Whether the non-ASCII character `ch` occurs in the raw string `s`

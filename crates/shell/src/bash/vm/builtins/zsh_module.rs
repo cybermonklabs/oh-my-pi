@@ -206,7 +206,9 @@ struct Auto {
 	module:  BString,
 	/// `FEAT_AUTOALL`: loading enables all of the module's features.
 	autoall: bool,
-	/// `CONDF_INFIX` (conditions).
+	/// `CONDF_INFIX` (conditions); `PM_READONLY` (parameters: `typeset -r`
+	/// of the stub, which zsh keeps on the stub parameter until a load
+	/// replaces it).
 	infix:   bool,
 }
 
@@ -811,7 +813,13 @@ impl Tables {
 			}
 			if subret == 0 {
 				let module_name = module.map_or_default(BString::from);
-				subret = if add {
+				subret = if fchar == b'p' && self.params.iter().any(|a| a.name == fnam && a.infix) {
+					// zsh's stub is the parameter: a new definition
+					// (`setsparam`) or `-u` (`unsetparam_pm`) of a stub
+					// `typeset -r` marked is a `zerr`, the stub kept.
+					msgs.push(Msg::Err(zfmt("read-only variable: {}", &[fnam])));
+					0
+				} else if add {
 					self.add_auto(fchar, &module_name, fnam, flags)
 				} else {
 					self.del_auto(fchar, fnam, flags)
@@ -2025,6 +2033,36 @@ pub fn set_param_stub_module(ex: &mut Expander<'_, '_>, name: &[u8], module: &[u
 		save(ex.k, ex.cx.store, ex.vp, &t);
 	}
 	Ok(())
+}
+
+/// Mark the autoload stub of parameter `name` read-only (`typeset -r` of
+/// the stub).
+///
+/// # Errors
+/// A store failure.
+pub fn set_param_stub_readonly(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	let mut t = tables(ex.cx.store, ex.vp)?;
+	let Some(a) = t.params.iter_mut().find(|a| a.name == name) else {
+		return Ok(());
+	};
+	if !a.infix {
+		a.infix = true;
+		save(ex.k, ex.cx.store, ex.vp, &t);
+	}
+	Ok(())
+}
+
+/// Whether `typeset -r` marked the autoload stub of parameter `name`
+/// read-only.
+///
+/// # Errors
+/// A store failure.
+pub fn param_stub_readonly(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<bool, StoreError> {
+	read_tables(store, vp, |t| t.params.iter().any(|a| a.name == name && a.infix))
 }
 
 /// Put `name` in `list` (`on`) or take it out: `true` when that changed

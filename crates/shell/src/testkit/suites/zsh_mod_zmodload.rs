@@ -1163,6 +1163,91 @@ fn a_value_for_an_autoload_stub_goes_to_the_stub() {
 }
 
 #[test]
+fn typeset_looks_up_a_stub_of_a_module_special_without_loading() {
+	// zsh 5.9 `typeset` looks a name up without loading (`gethashnode2`),
+	// also for the autoload stub of a parameter a module of the engine
+	// defines: `typeset -p EPOCHREALTIME` leaves zsh/datetime unloaded
+	// and prints nothing, and a stub of a module that does not exist gives
+	// no load error; a function's `local` of the name is an ordinary
+	// parameter, and its reads load nothing. The shell loaded the module of
+	// such a stub. The first case is a control: a use of the parameter
+	// loads its module.
+	let auto = "zmodload -Fa zsh/datetime p:EPOCHREALTIME; ";
+	let cases: [(String, &str); 4] = [
+		(
+			format!("{auto}print ${{EPOCHREALTIME+set}}; zmodload -e zsh/datetime; print loaded=$?"),
+			"set\nloaded=0\n",
+		),
+		(
+			format!(
+				"{auto}typeset -p EPOCHREALTIME >/dev/null; print status=$?; zmodload -e \
+				 zsh/datetime; print loaded=$?"
+			),
+			"status=0\nloaded=1\n",
+		),
+		(
+			"zmodload -ap zsh/x EPOCHREALTIME; typeset -p EPOCHREALTIME; print st=$?".to_owned(),
+			"st=0\n",
+		),
+		// A function's local over the stub is an ordinary parameter: no load.
+		(
+			format!(
+				"{auto}f() {{ local EPOCHREALTIME=x; print -r -- $EPOCHREALTIME \
+				 ${{(t)EPOCHREALTIME}}; zmodload -e zsh/datetime; print loaded=$?; }}; f; zmodload -e \
+				 zsh/datetime; print loaded=$?"
+			),
+			"x scalar-local\nloaded=1\nloaded=1\n",
+		),
+	];
+	for (src, out) in cases {
+		assert_eq!(zsh(&src), (out.to_owned(), String::new(), 0), "{src}");
+	}
+}
+
+#[test]
+fn typeset_r_of_an_autoload_stub_keeps_the_stub_read_only() {
+	// zsh 5.9's autoload stub is the parameter: `typeset -r` (or
+	// `readonly`) of it sets `PM_READONLY` on the stub. A later value, by
+	// any form of assignment, first tries the load and then fails with
+	// "read-only variable"; `unset` fails without a load; `typeset +r` is
+	// a change of type of an autoloaded parameter. The shell dropped the
+	// flag, so the value went to the stub. The first two cases are
+	// controls.
+	let f = failed_load;
+	let ro = |load: bool| {
+		let warn = if load { f("zsh/x") } else { String::new() };
+		warn + "zsh:1: read-only variable: zqp\n"
+	};
+	let stub = "zmodload -ap zsh/x zqp; typeset -r zqp; ";
+	let cases: [(&str, &str, String); 8] = [
+		("print $zqp", "zsh/x\n", f("zsh/x")),
+		("typeset -r zqp; print st=$?", "st=0\n", String::new()),
+		("(zqp=other); print st=$?", "st=1\n", ro(true)),
+		("(zqp+=x); print st=$?", "st=1\n", ro(true)),
+		("(zqp=(a b)); print st=$?", "st=1\n", ro(true)),
+		("(typeset zqp=w); print st=$?", "st=1\n", ro(true)),
+		("(unset zqp); print st=$?", "st=1\n", ro(false)),
+		(
+			"(typeset +r zqp); print st=$?",
+			"st=1\n",
+			"zsh:typeset:1: zqp: can't change type of autoloaded parameter\n".to_owned(),
+		),
+	];
+	for (rest, out, err) in cases {
+		let src = format!("{stub}{rest}");
+		assert_eq!(zsh(&src), (out.to_owned(), err, 0), "{src}");
+	}
+	let src = "zmodload -ap zsh/x zqp; readonly zqp; (zqp=v); print st=$?";
+	assert_eq!(zsh(src), ("st=1\n".to_owned(), ro(true), 0), "{src}");
+	// A new definition or `zmodload -u` of the stub is a `zerr` too: the
+	// rest of the line is abandoned and the stub stays.
+	for again in ["zmodload -ap zsh/y zqp", "zmodload -ua -p zqp"] {
+		let src = format!("{stub}({again}; print no); print st=$? $zqp");
+		assert_eq!(zsh(&src), ("st=0 zsh/x\n".to_owned(), ro(false) + &f("zsh/x"), 0), "{src}");
+	}
+}
+
+#[test]
 fn a_number_that_is_no_decimal_digit_is_no_identifier_character() {
 	// zsh 5.9 `itype_end(IIDENT)` under `MULTIBYTE` in a UTF-8 locale is
 	// glibc's `iswalnum`: true for a letter and for a decimal digit of any
