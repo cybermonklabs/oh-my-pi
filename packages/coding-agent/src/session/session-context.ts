@@ -1095,8 +1095,17 @@ function runningJobTurnStart(
  * back ({@link runningJobTurnStart}): the window a chat that shows compacted history inline draws.
  */
 export function displayWindowStart(path: readonly SessionEntry[], historyMessages: number): number {
-	const compaction = path.findLast((entry): entry is CompactionEntry => entry.type === "compaction") ?? null;
-	const resetBoundaryIdx = path.findLastIndex(entry => entry.type === "reset_boundary");
+	const compactionIdx = path.findLastIndex(entry => entry.type === "compaction");
+	const latest = path[compactionIdx];
+	const compaction = latest?.type === "compaction" ? latest : null;
+	// Only a `/clear` after the latest compaction moves the collapsed transcript's start, so the walk stops there.
+	let resetBoundaryIdx = -1;
+	for (let index = path.length - 1; index > compactionIdx; index--) {
+		if (path[index]!.type === "reset_boundary") {
+			resetBoundaryIdx = index;
+			break;
+		}
+	}
 	return boundedTranscriptStart(path, collapsedTranscriptStart(path, compaction, resetBoundaryIdx), historyMessages);
 }
 

@@ -15,7 +15,12 @@ import {
 	DISPLAY_WINDOW_MAX_RECORD_BYTES,
 	DISPLAY_WINDOW_MESSAGE_FACTOR,
 } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { displayWindowStart } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import {
+	CURRENT_SESSION_VERSION,
+	type SessionEntry,
+	type SessionHeader,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -90,7 +95,8 @@ function session(): object[] {
 	return entries;
 }
 
-async function opened(entries: object[] = session()): Promise<SessionManager> {
+/** A session file of its own holding `entries`. */
+async function sessionFile(entries: object[] = session()): Promise<string> {
 	const dir = TempDir.createSync("@omp-cold-drawn-window-");
 	cleanups.push(() => dir.removeSync());
 	const file = path.join(dir.path(), "session.jsonl");
@@ -102,6 +108,11 @@ async function opened(entries: object[] = session()): Promise<SessionManager> {
 		cwd: dir.path(),
 	};
 	await Bun.write(file, [header, ...entries].map(line => `${JSON.stringify(line)}\n`).join(""));
+	return file;
+}
+
+async function opened(entries: object[] = session()): Promise<SessionManager> {
+	const file = await sessionFile(entries);
 	const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
 	cleanups.push(() => manager.close());
 	return manager;
@@ -345,5 +356,42 @@ describe("SessionManager.keepDisplayWindowWhole", () => {
 		manager.buildSessionContext();
 
 		expect(coldOf(manager, ["b24", "u24", "a24"])).toEqual([]);
+	});
+
+	it("keeps the window whole at the next build after a switch to another session file", async () => {
+		const manager = await opened(turnsOf(4, "other"));
+		manager.keepDisplayWindowWhole(8);
+		manager.buildSessionContext();
+
+		await manager.setSessionFile(await sessionFile());
+		// The chat sets the same window again after the switch.
+		manager.keepDisplayWindowWhole(8);
+		transcript(manager, 8);
+
+		expect(coldOf(manager, BEFORE_CUT)).toEqual(["u20", "a20", "u21", "a21", "u23"]);
+	});
+
+	it("finds the window's start without reading the entries before it when no /clear follows the latest compaction", () => {
+		const clear = (id: string, parentId: string) => ({ type: "reset_boundary", id, parentId, timestamp: TIMESTAMP });
+		const plain = session() as unknown as SessionEntry[];
+		for (const entry of plain.slice(0, 10)) {
+			const { type, id } = entry;
+			Object.defineProperty(entry, "type", {
+				get: () => {
+					throw new Error(`read ${type} ${id}`);
+				},
+			});
+		}
+		const clearedAfter = [...session(), clear("r", "a30")] as unknown as SessionEntry[];
+		const clearedBefore = session();
+		const at = clearedBefore.findIndex(entry => (entry as { id: string }).id === "a24");
+		clearedBefore.splice(at + 1, 0, clear("r", "a24"));
+		(clearedBefore[at + 2] as { parentId: string }).parentId = "r";
+		const before = clearedBefore as unknown as SessionEntry[];
+
+		expect(plain[displayWindowStart(plain, 8)]!.id).toBe("u22");
+		// A /clear after the compaction opens the collapsed transcript after it; one before the compaction does not.
+		expect(clearedAfter[displayWindowStart(clearedAfter, 8)]!.id).toBe("u27");
+		expect(before[displayWindowStart(before, 8)]!.id).toBe("u22");
 	});
 });
