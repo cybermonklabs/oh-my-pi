@@ -111,6 +111,17 @@ fn cpu_time() -> Duration {
 	time(usage.ru_utime) + time(usage.ru_stime)
 }
 
+/// The CPU time this thread used.
+fn thread_cpu_time() -> Duration {
+	// SAFETY: an all-zero `timespec` is a valid value of the plain C struct.
+	let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+	// SAFETY: `now` is a valid, writable `timespec` for the call.
+	let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+	assert_eq!(rc, 0, "UNKNOWN: clock_gettime failed");
+	Duration::from_secs(u64::try_from(now.tv_sec).unwrap_or(0))
+		+ Duration::from_nanos(u64::try_from(now.tv_nsec).unwrap_or(0))
+}
+
 /// The CPU time this process uses in the next 2 s: a read that goes on
 /// after its run reported keeps a worker thread busy, as in the incident.
 pub(super) fn cpu_in_next_2s() -> Duration {
@@ -124,19 +135,30 @@ fn reset_peak() {
 	fs::write("/proc/self/clear_refs", "5").expect("UNKNOWN: cannot reset the peak resident set");
 }
 
-/// The peak resident set of this process, in bytes (`VmHWM`).
-fn peak_rss() -> usize {
+/// A field of `/proc/self/status` given in kB, in bytes.
+fn status_bytes(field: &str) -> usize {
 	let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
 	let line = status
 		.lines()
-		.find(|line| line.starts_with("VmHWM:"))
-		.expect("UNKNOWN: /proc/self/status has no VmHWM line");
-	line["VmHWM:".len()..]
+		.find(|line| line.starts_with(field))
+		.unwrap_or_else(|| panic!("UNKNOWN: /proc/self/status has no {field} line"));
+	line[field.len()..]
 		.trim()
 		.trim_end_matches(" kB")
 		.parse::<usize>()
-		.expect("VmHWM in kB")
+		.unwrap_or_else(|_| panic!("{field} in kB"))
 		* 1024
+}
+
+/// The peak resident set of this process, in bytes (`VmHWM`).
+fn peak_rss() -> usize {
+	status_bytes("VmHWM:")
+}
+
+/// The anonymous resident memory of this process, in bytes (`RssAnon`):
+/// what a read keeps, without the pages of the binary's code.
+fn anon_rss() -> usize {
+	status_bytes("RssAnon:")
 }
 
 /// The loop of the incident, verbatim: it waits for a
@@ -144,6 +166,29 @@ fn peak_rss() -> usize {
 /// of `/dev/zero` is what paces the loop.
 const WAIT_LOOP: &str = "while kill -0 $PID 2>/dev/null; do wait $PID 2>/dev/null || read -t 20 < \
                          /dev/zero 2>/dev/null || true; done";
+
+/// The most a row's peak may grow after [`warm_up`]. In Bazel's build it
+/// grew less than 1 MiB there (30 to 33 MiB without the warm-up), and a
+/// `read` that kept its NULs grew it 18 MiB by 30 s of [`WAIT_LOOP`].
+const FLAT: usize = 8 << 20;
+
+/// Run the engine once in this process, in the shape of [`WAIT_LOOP`]
+/// (one turn of it with a 0.5 s `read -t`), before a row takes its peak.
+/// The peak resident set counts the pages of the test binary's code that a
+/// process's first run of the engine brings in: 22 MiB in a cargo test
+/// build, and 28 MiB in the first 0.5 s and 31 MiB in all in Bazel's, whose
+/// text is 149 MiB. The rows' anonymous memory grew less than 1 MiB. The
+/// turn echoes from inside the loop's body, so a loop that never ran its
+/// body fails here.
+fn warm_up() {
+	let ran = run_bounded(
+		"n=0; while [ $n = 0 ] && kill -0 $$ 2>/dev/null; do wait $$ 2>/dev/null || read -t 0.5 < \
+		 /dev/zero 2>/dev/null || true; s=$?; n=1; echo \"warm turn status=$s\"; done",
+		None,
+		CancelToken::default(),
+	);
+	assert_eq!(ran.output, "warm turn status=0\n", "the first run of the engine ran one turn");
+}
 
 /// A `sleep 45` this test starts, so it is not a child of the shell and
 /// `wait $PID` fails at once, as in the incident. A reaper thread reaps it, so
@@ -220,7 +265,8 @@ impl Drop for Sleeper {
 /// within one deadline of the sleep's exit, and memory stays flat. Before,
 /// the read never yielded, so its deadline was never looked at: the loop
 /// never ended and the read kept every byte (97 MiB in 30 s on the
-/// release line). A watchdog cancels the run at 75 s. The peak is the
+/// release line). A watchdog cancels the run at 75 s. The peak is taken
+/// after a first run of the engine ([`warm_up`]). The peak is the
 /// process's, so the test runs in a process of its own.
 #[test]
 fn brief_wait_loop() {
@@ -230,6 +276,7 @@ fn brief_wait_loop() {
 		in_own_process("shell::tests::read_runaway::brief_wait_loop", MARKER);
 		return;
 	}
+	warm_up();
 	reset_peak();
 	let before = peak_rss();
 	let started = Instant::now();
@@ -262,74 +309,98 @@ fn brief_wait_loop() {
 	let grew = peak_rss().saturating_sub(before);
 	let grew_at_30s = at30.load(Ordering::Acquire);
 	let output = ran.map(|r| r.output);
-	eprintln!(
-		"wait loop: elapsed {elapsed:?}, the sleep exited at {:?}, peak grew {} MiB by 30 s and {} \
-		 MiB in all, output {output:?}",
+	let report = format!(
+		"ended at {elapsed:?}, the sleep exited at {:?}, the peak grew {} KiB by 30 s and {} KiB in \
+		 all, output {output:?}",
 		sleeper.exited_at(),
 		if grew_at_30s == usize::MAX {
 			"?".to_owned()
 		} else {
-			(grew_at_30s >> 20).to_string()
+			(grew_at_30s >> 10).to_string()
 		},
-		grew >> 20,
+		grew >> 10,
 	);
 	assert!(
 		output
 			.as_deref()
 			.is_some_and(|o| o.contains("loop ended status=0")),
-		"the loop did not end: {output:?}"
+		"the loop did not end; {report}"
 	);
 	let exited = sleeper.exited_at().expect("the sleep exited");
 	// The loop ran while the sleep lived.
-	assert!(elapsed >= exited, "ended at {elapsed:?}, before the sleep exited at {exited:?}");
+	assert!(elapsed >= exited, "the loop ended before the sleep exited; {report}");
 	assert!(
 		elapsed <= exited + Duration::from_secs(21),
-		"ended at {elapsed:?}, more than one read deadline after the sleep exited at {exited:?}"
+		"the loop ended more than one read deadline after the sleep exited; {report}"
 	);
-	assert!(grew_at_30s < 32 << 20, "the peak grew {} MiB by 30 s", grew_at_30s >> 20);
-	assert!(grew < 32 << 20, "the peak grew {} MiB", grew >> 20);
+	assert!(grew_at_30s < FLAT, "the peak grew more than {} MiB by 30 s; {report}", FLAT >> 20);
+	assert!(grew < FLAT, "the peak grew more than {} MiB; {report}", FLAT >> 20);
 }
 
-/// The incident's loop around a live `sleep 45`, cancelled 5 s in, during
+/// The incident's loop around a live `sleep 45`, cancelled 15 s in, during
 /// its first `read -t 20`: the run reports within 1 s of the cancel, the
 /// script goes no further, the process is idle after, and memory stays
 /// flat. Before, the cancel never reached the read: the run reported at
-/// the 2 s cancel grace, and the read went on using a CPU. The CPU time
-/// and the peak are the process's, so the test runs in a process of its
-/// own.
+/// the 2 s cancel grace, and the read went on using a CPU. The peak is
+/// taken after a first run of the engine ([`warm_up`]). The anonymous
+/// memory is read at the cancel: a read that keeps its input holds what it
+/// read of `/dev/zero` there. In Bazel's build such a read kept 3216 KiB
+/// by a 10 s cancel in one run and 40472 KiB (19.8 times `KEPT`) by this
+/// 15 s cancel in another; a cargo test build kept 15048 KiB by 10 s. The
+/// loop itself added less than 1 MiB. The CPU time and the memory are the
+/// process's, so the test runs in a process of its own.
 #[test]
 fn brief_wait_loop_cancel() {
-	const CANCEL_AT: Duration = Duration::from_secs(5);
+	const CANCEL_AT: Duration = Duration::from_secs(15);
+	/// The most the anonymous memory may grow by the cancel.
+	const KEPT: usize = 2 << 20;
 	const MARKER: &str = "PI_SHELL_TEST_BRIEF_WAIT_LOOP_CANCEL";
 	if std::env::var_os(MARKER).is_none() {
 		in_own_process("shell::tests::read_runaway::brief_wait_loop_cancel", MARKER);
 		return;
 	}
+	warm_up();
 	reset_peak();
 	let before = peak_rss();
 	let started = Instant::now();
 	let sleeper = Sleeper::start(started);
 	let command = format!("PID={}\n{WAIT_LOOP}\necho \"loop ended status=$?\"", sleeper.pid);
-	let ran = run_within(&command, None, aborted_after(CANCEL_AT), BOUND);
+	let anon_before = anon_rss();
+	let anon_at_cancel = Arc::new(AtomicUsize::new(0));
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
+	let at_cancel = Arc::clone(&anon_at_cancel);
+	std::thread::spawn(move || {
+		std::thread::sleep(CANCEL_AT);
+		at_cancel.store(anon_rss(), Ordering::Release);
+		abort.abort(AbortReason::User);
+	});
+	let ran = run_within(&command, None, cancel, BOUND);
 	let elapsed = started.elapsed();
 	let cpu_after = cpu_in_next_2s();
 	let grew = peak_rss().saturating_sub(before);
-	eprintln!(
-		"wait loop cancel: reported {:?} after the cancel, {cpu_after:?} of CPU in the 2 s after, \
-		 the peak grew {} MiB, the sleep still ran: {}",
+	let kept = anon_at_cancel
+		.load(Ordering::Acquire)
+		.saturating_sub(anon_before);
+	let report = format!(
+		"reported {:?} after the cancel, {cpu_after:?} of CPU in the 2 s after, the anonymous \
+		 memory grew {} KiB by the cancel, the peak grew {} KiB, the sleep still ran: {}, output \
+		 {:?}",
 		elapsed.saturating_sub(CANCEL_AT),
-		grew >> 20,
+		kept >> 10,
+		grew >> 10,
 		sleeper.exited_at().is_none(),
+		ran.as_ref().map(|r| &r.output),
 	);
-	let ran = ran.unwrap_or_else(|| panic!("the run did not report within {BOUND:?}"));
-	assert!(!ran.output.contains("loop ended"), "the script ran on: {:?}", ran.output);
+	let ran = ran.unwrap_or_else(|| panic!("the run did not report within {BOUND:?}; {report}"));
+	assert!(!ran.output.contains("loop ended"), "the script ran on; {report}");
 	assert!(
 		elapsed <= CANCEL_AT + Duration::from_secs(1),
-		"reported {:?} after the cancel",
-		elapsed.saturating_sub(CANCEL_AT)
+		"reported more than 1 s after the cancel; {report}"
 	);
-	assert!(cpu_after < Duration::from_millis(500), "still running: {cpu_after:?} of CPU in 2 s");
-	assert!(grew < 32 << 20, "the peak grew {} MiB", grew >> 20);
+	assert!(cpu_after < Duration::from_millis(500), "still running; {report}");
+	assert!(kept < KEPT, "the anonymous memory grew more than {} MiB; {report}", KEPT >> 20);
+	assert!(grew < FLAT, "the peak grew more than {} MiB; {report}", FLAT >> 20);
 }
 
 /// The longest a row's process of its own may run: a read that runs away
@@ -340,7 +411,8 @@ const OWN_PROCESS_BOUND: Duration = Duration::from_secs(120);
 /// require it to run there and pass within [`OWN_PROCESS_BOUND`]: the
 /// test-only input limit and tallies are the process's. A name that matches
 /// no test runs nothing and exits 0, so the count of tests run is checked
-/// too.
+/// too. A row that passes prints nothing; the child's output (its panic
+/// message with the row's numbers) is in the failure message.
 pub(super) fn in_own_process(test_name: &str, marker: &str) {
 	let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
 		.args(["--exact", test_name, "--nocapture"])
@@ -362,11 +434,15 @@ pub(super) fn in_own_process(test_name: &str, marker: &str) {
 	};
 	let out = out.expect("isolated test process");
 	let stdout = String::from_utf8_lossy(&out.stdout);
-	eprint!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-	assert!(out.status.success(), "{test_name} failed in its own process: {}", out.status);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		out.status.success(),
+		"{test_name} failed in its own process: {}\n{stdout}{stderr}",
+		out.status
+	);
 	assert!(
 		stdout.contains("test result: ok. 1 passed"),
-		"{test_name} did not run in its own process: {stdout}"
+		"{test_name} did not run in its own process:\n{stdout}{stderr}"
 	);
 }
 
@@ -375,7 +451,8 @@ pub(super) fn in_own_process(test_name: &str, marker: &str) {
 /// Before, it kept every byte until the process ran out of memory. The
 /// sessions keep at most `EngineConfig::default()`'s 256 MiB in one read;
 /// those of the test's own process keep at most 1 MiB, so the
-/// byte-at-a-time read of `/dev/zero` reaches the limit in a second.
+/// byte-at-a-time read of `/dev/zero` reaches the limit in a second. The
+/// peak is taken after a first run of the engine ([`warm_up`]).
 #[test]
 fn readarray_of_dev_zero_fails_at_the_input_limit() {
 	const MARKER: &str = "PI_SHELL_TEST_READARRAY_DEV_ZERO";
@@ -388,6 +465,7 @@ fn readarray_of_dev_zero_fails_at_the_input_limit() {
 		return;
 	}
 	crate::session::TEST_INPUT_LIMIT.store(1 << 20, Ordering::Relaxed);
+	warm_up();
 	reset_peak();
 	let before = peak_rss();
 	let ran = run_bounded(
@@ -396,15 +474,15 @@ fn readarray_of_dev_zero_fails_at_the_input_limit() {
 		CancelToken::default(),
 	);
 	let grew = peak_rss().saturating_sub(before);
-	eprintln!("readarray: {:?}, the peak grew {} MiB: {:?}", ran.elapsed, grew >> 20, ran.output);
+	let report =
+		format!("took {:?}, the peak grew {} KiB: {:?}", ran.elapsed, grew >> 10, ran.output);
 	assert!(
 		ran.output
 			.contains("readarray: input exceeds 1 MiB, the most a read keeps"),
-		"{:?}",
-		ran.output
+		"{report}"
 	);
-	assert!(ran.output.ends_with("status=1 n=0\n"), "{:?}", ran.output);
-	assert!(grew < 32 << 20, "the peak grew {} MiB", grew >> 20);
+	assert!(ran.output.ends_with("status=1 n=0\n"), "{report}");
+	assert!(grew < FLAT, "the peak grew more than {} MiB; {report}", FLAT >> 20);
 }
 
 /// A cancel stops `mapfile -n 1` of `/dev/zero` (one line, so it reads a
@@ -433,12 +511,17 @@ fn a_cancel_ends_mapfile_of_an_always_ready_fd() {
 	assert!(cpu_after < Duration::from_millis(500), "still running: {cpu_after:?} of CPU in 2 s");
 }
 
-/// `read` keeps a run of NULs as one byte (bash drops them): 512 MiB of
+/// `read` keeps a run of NULs as one byte (bash drops them): 128 MiB of
 /// NULs (a sparse file) read as one line take no memory and do not reach
-/// the input limit: status 1 (no newline), an empty line, no message.
-/// Without the squeeze every NUL was kept until the line ended, and the
-/// read failed at the limit. The peak is the process's, so the test runs in
-/// a process of its own.
+/// the input limit, which this test's own process sets to 1 MiB: status 1
+/// (no newline), an empty line, no message. Without the squeeze every NUL
+/// was kept until the line ended, and the read failed at the limit. The
+/// read gives the turn back twice (16 Ki reads of 4 KiB a turn) and goes
+/// on. Each byte goes through the squeeze, which test builds do not
+/// optimize: in Bazel's build 512 MiB took 13 to 21 s of CPU, and 19 to
+/// 58 s beside the binary's other tests. The peak is taken after a first
+/// run of the engine ([`warm_up`]). The input limit and the peak are the
+/// process's, so the test runs in a process of its own.
 #[test]
 fn nuls_read_as_one_line_hold_no_memory() {
 	const MARKER: &str = "PI_SHELL_TEST_NULS_ONE_LINE";
@@ -446,10 +529,12 @@ fn nuls_read_as_one_line_hold_no_memory() {
 		in_own_process("shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory", MARKER);
 		return;
 	}
+	crate::session::TEST_INPUT_LIMIT.store(1 << 20, Ordering::Relaxed);
 	let dir = tempfile::tempdir().expect("temp dir");
 	let file = fs::File::create(dir.path().join("zeros")).expect("create zeros");
-	file.set_len(512 << 20).expect("size zeros");
+	file.set_len(128 << 20).expect("size zeros");
 	drop(file);
+	warm_up();
 	reset_peak();
 	let before = peak_rss();
 	let ran = run_bounded(
@@ -458,18 +543,21 @@ fn nuls_read_as_one_line_hold_no_memory() {
 		CancelToken::default(),
 	);
 	let grew = peak_rss().saturating_sub(before);
-	assert_eq!(ran.output, "status=1 x=[]\n");
-	assert!(grew < 128 << 20, "the peak grew {} MiB", grew >> 20);
+	let report =
+		format!("took {:?}, the peak grew {} KiB: {:?}", ran.elapsed, grew >> 10, ran.output);
+	assert_eq!(ran.output, "status=1 x=[]\n", "{report}");
+	assert!(grew < FLAT, "the peak grew more than {} MiB; {report}", FLAT >> 20);
 }
 
 /// `src` (a `read v` and `echo ${#v}`) on `input` from a stdin that is a
-/// pipe always ready (a byte a read, never a wait): how long it took, and
-/// what it printed.
+/// pipe always ready (a byte a read, never a wait): the CPU time it took,
+/// and what it printed. The script runs on this thread (`run_script`), so
+/// the CPU time of this thread is its cost, whatever else runs.
 fn time_read(src: &[u8], input: &[u8]) -> (Duration, String) {
 	use crate::testkit::{FakeHost, Fault, run_script};
-	let started = Instant::now();
+	let started = thread_cpu_time();
 	let outcome = run_script(FakeHost::new().with_stdin(input), src, &[], Fault::None);
-	let took = started.elapsed();
+	let took = thread_cpu_time().saturating_sub(started);
 	(took, String::from_utf8_lossy(&outcome.stdout).into_owned())
 }
 
@@ -486,23 +574,30 @@ fn continued_lines(parts: usize, len: usize) -> Vec<u8> {
 
 /// A `read` gives the turn back every so many reads; going on afterwards
 /// costs no more than not stopping. A line of two continued parts takes
-/// less than twice as long as one line of the same length. Before, each
-/// turn given back during the second part ran the builtin again, which
-/// replayed the first part: the second part cost its turns times the
-/// first part. The input is never waited for,
-/// so only the turns given back run the builtin again. The read is under
-/// Big5, where a `\` byte may end a character, so the probe does not take
-/// the continuation itself and each line is a part.
+/// less than twice the CPU time of one line of the same length. Before,
+/// each turn given back during the second part ran the builtin again,
+/// which replayed the first part: the second part cost its turns times the
+/// first part, which grows as the square of the part, so parts of 1 MiB
+/// (64 turns each) show it and still end soon. The input is never waited
+/// for, so only the turns given back run the builtin again. The read is
+/// under Big5, where a `\` byte may end a character, so the probe does not
+/// take the continuation itself and each line is a part. CPU time, not wall
+/// time: beside the binary's other tests in Bazel, two parts took from 0.7
+/// to 2.25 times the wall time of one line.
 #[test]
 fn going_on_after_a_turn_does_not_replay_earlier_parts() {
-	const LEN: usize = 4 << 20;
+	const LEN: usize = 1 << 20;
 	let src = b"export LC_ALL=zh_TW.big5; read v; echo ${#v}";
 	let (one, one_out) = time_read(src, &continued_lines(1, 2 * LEN));
 	let (two, two_out) = time_read(src, &continued_lines(2, LEN));
-	eprintln!("one line of {} MiB: {one:?}; two parts: {two:?}", (2 * LEN) >> 20);
-	assert_eq!(one_out, format!("{}\n", 2 * LEN));
-	assert_eq!(two_out, format!("{}\n", 2 * LEN));
-	assert!(two < one * 2, "two parts took {two:?}, one line {one:?}");
+	let report = format!(
+		"one line of {} MiB took {one:?} of CPU and printed {one_out:?}, two parts {two:?} and \
+		 {two_out:?}",
+		(2 * LEN) >> 20
+	);
+	assert_eq!(one_out, format!("{}\n", 2 * LEN), "{report}");
+	assert_eq!(two_out, format!("{}\n", 2 * LEN), "{report}");
+	assert!(two < one * 2, "two parts took twice the CPU of one line or more; {report}");
 }
 
 /// `read v` of one line of `len` bytes from `host`'s stdin, in this test's
