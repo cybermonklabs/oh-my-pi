@@ -1459,7 +1459,7 @@ mod read {
 	/// [`raw_file`] holds it ([`decoded_within`]): past `limit` for both the
 	/// read fails ([`held::TooLong`]).
 	pub fn text_file(fs: &BlockingFs, path: &Path, limit: usize) -> io::Result<String> {
-		let text = decoded_within(load_file(fs, path, limit)?, limit)?;
+		let text = utf8::lossy(load_file(fs, path, limit)?);
 		Ok(String::from_utf8(text).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 	}
 
