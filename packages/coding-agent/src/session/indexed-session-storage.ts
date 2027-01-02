@@ -294,6 +294,13 @@ export interface SessionStorageBackend {
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`, and, with `base` carrying a
 	 * tag ({@link comparesTags}), when the row's size or tag differs from it.
+	 * `mayPublish`, when given, is a guarded rewrite's commit guard: a backend
+	 * that waits between its call and the swap (SQL storage) calls it
+	 * synchronously at the swap's admission, in the same synchronous step as it
+	 * hands the swap (or its `COMMIT`) to the database; false sends nothing
+	 * more, rolls back a block it holds open, and rejects with
+	 * `SessionPublishRefusedError`. Other backends may ignore it: the caller
+	 * checks the guard before it calls them.
 	 */
 	writeFull(
 		path: string,
@@ -302,6 +309,7 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		base?: JournalWriteBase,
+		mayPublish?: () => boolean,
 	): Promise<JournalOutcome | void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -318,7 +326,7 @@ export interface SessionStorageBackend {
 	 * Optional: without it the storage joins a full rewrite's lines into one
 	 * string and calls {@link writeFull}, with no spool or compressed copy, so
 	 * that rewrite holds the whole body in memory and an unusable spool does
-	 * not refuse it.
+	 * not refuse it. `mayPublish` as for {@link writeFull}.
 	 */
 	writeFullStream?(
 		path: string,
@@ -329,6 +337,7 @@ export interface SessionStorageBackend {
 		expectedSize?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
 		base?: JournalWriteBase,
+		mayPublish?: () => boolean,
 	): Promise<JournalOutcome | void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -3070,6 +3079,10 @@ export class IndexedSessionStorage implements SessionStorage {
 					this.#failFrame(path, mtimeMs);
 					throw error;
 				}
+				// The guard refused the swap at its admission, so the backend sent no COMMIT and the old content stays;
+				// the error is what failed after that (a staging cleanup the database refused). It is never read back as
+				// landed: a body equal to the stored one would read as stored. The refusal already let the frame go.
+				if (refused) throw error;
 				// A write whose outcome the store could not settle is not read back: the read could see the state from
 				// before a COMMIT that still lands (see SessionWriteOutcomeUnknownError).
 				if (!(error instanceof SessionWriteOutcomeUnknownError)) {
