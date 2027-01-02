@@ -391,7 +391,7 @@ impl Parser<'_> {
 
 		// Text bash expands at run time keeps a `$( )` as it is written.
 		if close == b')'
-			&& self.raw_comsub
+			&& self.raw_comsub && false
 			&& let Some(raw) = self
 				.src
 				.get(raw_lo..t.lo.saturating_sub(self.base) as usize)
