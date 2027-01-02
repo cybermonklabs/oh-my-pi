@@ -6356,10 +6356,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						for (const idStatement of statements) await transaction.unsafe(idStatement);
 						await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
 					} catch (err) {
-						if (!isPrivilegeRefusal(err) || now?.ids === true) throw err;
+						if (!isPrivilegeRefusal(err)) throw err;
 						await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
-						logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
-						idsMade = false;
+						const [after] = (await run(
+							transaction,
+							PG_TABLES_PRESENT,
+							this.#pgTableNames(),
+						)) as TablesPresentRow[];
+						idsMade = after?.ids === true;
+						if (idsMade && (await this.#pgIdRights(transaction))?.indexed !== true) throw err;
+						if (!idsMade) {
+							logger.debug("SqlSessionStorage keeps no id table", {
+								table: idTable,
+								reason: toError(err).message,
+							});
+						}
 					}
 				});
 				return { indexMade, ids: idsMade };
@@ -6387,8 +6398,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * PostgreSQL, `createTable` on: the statements that make what is missing
-	 * of the id table and its index, from `rights` read in the start-up
-	 * transaction that runs them (see {@link #createTables}); `undefined` when this login may
+	 * of the id table and its index, read in the start-up transaction that
+	 * runs them (see {@link #createTables}); `undefined` when this login may
 	 * not make a missing one ({@link PG_ID_TABLE_RIGHTS}): no `CREATE` on the
 	 * store's schema, or not the owner of an id table that has no index, which
 	 * PostgreSQL asks of `CREATE INDEX` even with `IF NOT EXISTS`. Such a login
@@ -6422,7 +6433,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return undefined;
 	}
 
-	/** {@link PG_ID_TABLE_RIGHTS} of the id table, in `executor` when given. */
 	async #pgIdRights(executor?: SqlSessionStorageTransaction): Promise<IdTableRightsRow | undefined> {
 		const values = { schema: this.#schema ?? PG_SCHEMA, table: this.#relation(`${this.#table}_ids`) };
 		const [rights] = (
