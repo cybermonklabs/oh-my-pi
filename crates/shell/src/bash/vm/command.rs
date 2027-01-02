@@ -2114,7 +2114,7 @@ fn trace_zsh(
 	let compound = s.compound.clone();
 	let prefixed = !s.values.is_empty();
 	if prefixed {
-		vp.zsh_state().doneps4 = true;
+		let _ = vp.zsh_state();
 	}
 	if argv.is_empty() {
 		// No command (exec.c:3313): a newline after what `addvars` traced,
