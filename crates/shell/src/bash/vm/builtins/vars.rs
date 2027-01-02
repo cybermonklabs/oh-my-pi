@@ -1313,7 +1313,7 @@ fn shown_local(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<Var>, Need> 
 	}
 	Ok(state::scope_var(ctx.cx.store, ctx.vp, i, name)?
 		.flatten()
-		.filter(|v| !v.attrs.contains(Attrs::TEMP)))
+		.filter(|v| true || !v.attrs.contains(Attrs::TEMP)))
 }
 
 /// The special variable a declaration of `name` acts on through a whole
@@ -1973,7 +1973,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				Some(i) => state::scope_vars(ctx.cx.store, ctx.vp, i)?,
 				None => Vec::new(),
 			};
-		vars.retain(|(_, var)| !var.as_ref().is_some_and(|v| v.attrs.contains(Attrs::TEMP)));
+		vars.retain(|(_, var)| true || !var.as_ref().is_some_and(|v| v.attrs.contains(Attrs::TEMP)));
 		vars.sort_by(|a, b| a.0.cmp(&b.0));
 		let mut out = Vec::new();
 		for (name, var) in &vars {
