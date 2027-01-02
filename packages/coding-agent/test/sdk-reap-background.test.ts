@@ -141,7 +141,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			if (fate === "kills") await waitFor(() => !alive(reaped), "the reaped subagent's child to die");
 			else await expectAlive(reaped);
 
-			await root.dispose();
+			{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 			if (fate === "kills") await waitFor(() => !alive(leftToDispose), "the child left to dispose to die");
 			else await expectAlive(leftToDispose);
 		},
@@ -163,7 +163,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await startJob(jobs, MAIN_AGENT_ID, `sh -c 'for i in ${steps}; do echo x >> marks; /bin/sleep 0.2; done'`);
 			await waitFor(() => count() > 0, "the loop's first mark");
 
-			await root.dispose();
+			{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 			// Collection drops a Shell that nothing retains, and the drop ends the work inside it.
 			// The loop marks every 0.2 s of real time, so its progress is sampled over real time.
 			Bun.gc(true);
@@ -206,10 +206,16 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 
 	/** Whether a loop still marks once a close had time to land. Its marks are real time, so is the sample. */
 	async function stillMarks(count: () => number): Promise<boolean> {
+		const t0 = performance.now();
+		const atStart = count();
 		await Bun.sleep(300);
 		const settled = count();
+		const t1 = performance.now();
 		await Bun.sleep(500);
-		return count() > settled;
+		const final = count();
+		const t2 = performance.now();
+		console.log(`TIMINGPROBE stillMarks start=${atStart} settled=${settled} final=${final} s1=${(t1 - t0).toFixed(0)} s2=${(t2 - t1).toFixed(0)}`);
+		return final > settled;
 	}
 
 	/** Runs `:` through the bash tool with the session's job manager, which installs its job transport. */
@@ -241,8 +247,8 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 				await root.executeBash(loop.command);
 				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
 				expect(held.some(run => run.command.includes(loop.command))).toBe(true);
-				if (end === "switch") await root.newSession();
-				else await root.dispose();
+				if (end === "switch") { const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
+				else { const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
 			}
 		},
@@ -264,8 +270,8 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
 				// Both commands ran in the session's one shell.
 				expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(toolShell);
-				if (end === "switch") await root.newSession();
-				else await root.dispose();
+				if (end === "switch") { const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
+				else { const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
 			}
 		},
@@ -282,7 +288,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const loop = inEngineLoop("marks");
 			await root.executeBash(`sh -c "${loop.body}" &`);
 			await waitFor(() => loop.count() > 0, "the nested shell's first mark");
-			await root.newSession();
+			{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 			Bun.gc(true);
 			await Bun.sleep(300);
 			Bun.gc(true);
@@ -308,7 +314,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await waitFor(() => loop.count() > 0, "the loop's first mark");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
 			expect(jobs.getJob(id)).toBeDefined();
-			await root.dispose();
+			{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 			expect(await stillMarks(loop.count)).toBe(false);
 		},
 		30_000,
@@ -338,9 +344,9 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 	it("with bash.reapBackground false, a switch and session end keep a `!` program", async () => {
 		const root = await createSession(false);
 		const pid = await startProgram(root);
-		await root.newSession();
+		{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 		await expectAliveAfterCollection(pid);
-		await root.dispose();
+		{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 		await expectAliveAfterCollection(pid);
 	}, 30_000);
 
@@ -350,9 +356,9 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 		const root = await createSession(true);
 		const pid = await startProgram(root);
 		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([pid]);
-		await root.newSession();
+		{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 		await expectAliveAfterCollection(pid);
-		await root.dispose();
+		{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 		await expectAliveAfterCollection(pid);
 	}, 30_000);
 
@@ -367,7 +373,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			const loop = inEngineLoop("marks");
 			const id = await startJob(jobs, "Sub", loop.body);
 			await waitFor(() => loop.count() > 0, "the job's first mark");
-			await root.newSession();
+			{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 			Bun.gc(true);
 			expect(await stillMarks(loop.count)).toBe(true);
 			expect(jobs.getJob(id)?.status).toBe("running");
@@ -390,7 +396,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await root.executeBash(loop.command);
 			await waitFor(() => job.count() > 0 && loop.count() > 0, "both loops' first marks");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
-			await root.newSession();
+			{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 			expect(await stillMarks(loop.count)).toBe(true);
 			await jobs.cancelAndReapOwnerJobs("Sub", Date.now() + 2_000);
 			// With the setting on, the reaped row stays until it is evicted. Evict it, as the
@@ -422,7 +428,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await root.executeBash(loop.command);
 			await waitFor(() => loop.count() > 0, "the loop's first mark");
 			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
-			await root.newSession();
+			{ const __t = performance.now(); await root.newSession(); console.log(`TIMINGPROBE newSession ms=${(performance.now() - __t).toFixed(0)}`); }
 			expect(await stillMarks(loop.count)).toBe(true);
 			// `adoptService`'s own steps around the daemon's acknowledgement of the pid.
 			const retire = shellJobController(jobs).prepareAdoption(pid, { ownerId: "Sub" });
@@ -432,7 +438,7 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			expect(jobs.getJob(id!)).toBeUndefined();
 			await expectAlive(pid);
 			expect(await stillMarks(loop.count)).toBe(shellFate === "retained");
-			await root.dispose();
+			{ const __t = performance.now(); await root.dispose(); console.log(`TIMINGPROBE dispose ms=${(performance.now() - __t).toFixed(0)}`); }
 			await expectAliveAfterCollection(pid);
 		},
 		30_000,
