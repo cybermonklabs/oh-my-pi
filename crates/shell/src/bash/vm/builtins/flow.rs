@@ -862,7 +862,7 @@ fn zsh_wait_job(
 		.filter(|j| !j.in_sibling())
 		.map(|j| j.vpid);
 	match found {
-		Some(_) => super::zsh_jobs::shuffle(ctx.vp, n, false),
+		Some(_) => {},
 		None if !posix => ctx.usage(format!("{}: no such job", word.as_bstr())),
 		None => {},
 	}
