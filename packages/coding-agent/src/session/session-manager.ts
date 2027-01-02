@@ -6712,7 +6712,7 @@ export class SessionManager {
 		const startSize = durable.issuedSize;
 		durable.issued = end;
 		durable.issuedSize += bytes;
-		void this.#settleTailCall(durable, { start, startSize, appendedTo, end, bytes }, confirmation, receipts, calls);
+		void this.#settleTailCall(durable, { start, startSize, appendedTo, end, bytes, writer, chunk } as TailCall, confirmation, receipts, calls);
 	}
 
 	/**
@@ -6786,7 +6786,8 @@ export class SessionManager {
 				// outcome settles: by the next write of the path, a retry, or close.
 				if (receipts && err instanceof SessionWriteOutcomeUnknownError && err.handle) {
 					this.#noteDiskFailure(err);
-					const settledLater = err.handle.outcome.then(confirm, fail);
+					const again = call as TailCall & { writer: { append(text: string): Promise<unknown> }; chunk: string };
+					const settledLater = err.handle.outcome.then(() => again.writer.append(again.chunk)).then(confirm, fail);
 					this.#unknownAppends.add(settledLater);
 					void settledLater.finally(() => this.#unknownAppends.delete(settledLater));
 					return;
