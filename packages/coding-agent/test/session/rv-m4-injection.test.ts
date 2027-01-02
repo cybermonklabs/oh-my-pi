@@ -3,9 +3,12 @@
  * only as a plain literal of word characters and `.:@+=-`, or else as its UTF-8 bytes in hex, never raw: session ids
  * at and past the canonical form, claimed and unclaimed (the fence of a session the store holds no claim on, whose
  * id comes from the file name), with the content and every simple query recorded by the proxy of rv-m4-helpers.ts.
+ * An id with white space at an edge is refused before the store sends anything: its claim, and the write of the file
+ * its name gives.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { hasEdgeWhitespace } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { openRvRig } from "./rv-m4-helpers";
 import { transcript } from "./sql-session-lease-fixture";
@@ -87,6 +90,15 @@ describe.skipIf(!URL_ENV)("rv-m4 identifiers in the first round trip", () => {
 				}
 				release?.();
 				console.log(`RVINJ ${JSON.stringify({ label: LABEL, mode, name, ...result })}`);
+				if (hasEdgeWhitespace(sid)) {
+					const refused = (error: unknown): boolean => String(error).startsWith("SessionKeyWhitespaceError: ");
+					expect({
+						name,
+						claim: mode === "unclaimed" || refused(result.claimError),
+						write: refused(result.error),
+					}).toEqual({ name, claim: true, write: true });
+					continue;
+				}
 				expect(result.contentInSimple).toBe(false);
 				if (!PLAIN_ID.test(sid)) {
 					expect({ name, sidInSimple: result.sidInSimple }).toEqual({ name, sidInSimple: false });
