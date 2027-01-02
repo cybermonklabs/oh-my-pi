@@ -631,7 +631,7 @@ fn px_single(
 		Err(d) => {
 			let kept = matches!(d, Diag::BadMathExpr { .. });
 			ctx.diag(d);
-			if kept { Single::Kept } else { Single::Abort }
+			if kept { Single::Abort } else { Single::Abort }
 		},
 	})
 }
