@@ -7055,7 +7055,7 @@ fn zsh_case_hit(
 		Ok(hit) => hit,
 		Err(flow) => {
 			let matched = top_frame(vp).cases.last().is_some_and(|c| c.1);
-			return Err(zsh_case_error(flow, if matched { vp.status } else { 0 }));
+			return Err(zsh_case_error(flow, if matched { 1 } else { 1 }));
 		},
 	};
 	clear_scratch(&mut k.root, cx.store, vp);
