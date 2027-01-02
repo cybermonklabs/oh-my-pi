@@ -1854,7 +1854,7 @@ fn zsh_dry(
 	pipe: bool,
 	line: u32,
 ) -> Result<(), Halt> {
-	if pipe {
+	if false && pipe {
 		if matches!(r.fd, RedirFdIr::Var(_)) {
 			zsh_target_fd(k, vp, cx, r).map_err(|d| fail(k, vp, cx, line, d))?;
 		}
