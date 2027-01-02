@@ -13,6 +13,7 @@ import {
 	normalizePathForComparison,
 	type postmortem,
 	prompt,
+	untilAborted,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import {
@@ -545,12 +546,23 @@ type ManagedSessionRecord = {
 	 */
 	retirement: Promise<void> | undefined;
 	/**
-	 * A command's change of the session's workspace still running (a `/move` or `/wt` with its rollback and recovery,
-	 * {@link AcpAgent.#holdWorkspaceChange}): a retirement another caller claims ends the session only after it.
+	 * The command's change of the session's workspace still running, at most one (a `/move` or `/wt` with its rollback,
+	 * recovery and post-checkout hook, {@link AcpAgent.#holdWorkspaceChange}): a retirement another caller claims ends
+	 * the session only after it. Unset once it settled.
 	 */
 	workspaceChange: Promise<void> | undefined;
 	/** The session moved to another durable session while its open ran; recorded for its handle once published. */
 	handleMoved: boolean;
+	/**
+	 * For an open of a stored session: its handle's version before the lookup ({@link AcpAgent.#handleVersions}). The
+	 * open publishes the record only while the handle is still at that version.
+	 */
+	handleVersion: number | undefined;
+	/**
+	 * Aborted once the record is retired, or its open must not publish it ({@link AcpAgent.#endOpening}): a send to the
+	 * client the record's open still waits on (a load's history replay) ends then.
+	 */
+	ended: AbortController;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
 
@@ -1217,6 +1229,12 @@ export class AcpAgent implements Agent {
 	#sessions = new Map<string, ManagedSessionRecord>();
 	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
 	#handleWrites: Promise<void> = Promise.resolve();
+	/**
+	 * Each handle's version, bumped when a record is published under it. An open of a stored session reads it before
+	 * its lookup and publishes only while it is unchanged: an open that published meanwhile, and may have closed since,
+	 * can have moved the handle to another durable session the lookup did not see ({@link #refusePublication}).
+	 */
+	readonly #handleVersions = new Map<string, number>();
 	/** Set once the connection's teardown began ({@link dispose}): no open starts a factory, nor publishes, after it. */
 	#disposePromise: Promise<void> | undefined;
 	/**
@@ -2435,8 +2453,10 @@ export class AcpAgent implements Agent {
 	async #reopenManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
 		if (existing) return await this.#reconfigurePublishedSession(existing, cwd, mcpServers);
+		// Read before the lookup: an open published under the handle meanwhile makes what the lookup found stale.
+		const handleVersion = this.#handleVersions.get(sessionId) ?? 0;
 		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId, handleVersion);
 	}
 
 	/**
@@ -2501,6 +2521,7 @@ export class AcpAgent implements Agent {
 		cwd: string,
 		mcpServers: McpServer[],
 		protocolSessionId: string,
+		handleVersion: number,
 	): Promise<ManagedSessionRecord> {
 		return await this.#openManagedSession(
 			cwd,
@@ -2513,6 +2534,7 @@ export class AcpAgent implements Agent {
 				await this.#leaveJournaledPlanMode(session);
 			},
 			protocolSessionId,
+			handleVersion,
 		);
 	}
 
@@ -2562,6 +2584,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		prepare: (session: AgentSession) => Promise<unknown>,
 		protocolSessionId?: string,
+		handleVersion?: number,
 	): Promise<ManagedSessionRecord> {
 		// The teardown may have begun during the lookup that led here.
 		if (this.#disposePromise) throw connectionClosedWhileOpening();
@@ -2578,7 +2601,13 @@ export class AcpAgent implements Agent {
 			await this.#endSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(
+			session,
+			mcpServers,
+			setToolUIContext,
+			protocolSessionId,
+			handleVersion,
+		);
 	}
 
 	/** Holds `work` in {@link #lifecycleWork} until it settles. */
@@ -2596,8 +2625,10 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		handleVersion?: number,
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		record.handleVersion = handleVersion;
 		// Registered before extensions start: a `session_start` handler can already replace the durable session. Only
 		// the record the server serves under the handle records where it points: an opening record may still lose the
 		// handle to a concurrent open, so its move is recorded once it is published, and a retired record's never.
@@ -2658,6 +2689,10 @@ export class AcpAgent implements Agent {
 			this.#refusePublication(record);
 			this.#opening.delete(record);
 			this.#sessions.set(record.protocolSessionId, record);
+			this.#handleVersions.set(
+				record.protocolSessionId,
+				(this.#handleVersions.get(record.protocolSessionId) ?? 0) + 1,
+			);
 			if (record.handleMoved) this.#rememberHandleSession(record);
 			return record;
 		} catch (error) {
@@ -2670,16 +2705,19 @@ export class AcpAgent implements Agent {
 	/**
 	 * Throws when an opening record must not be published: the connection's teardown began (it took its sessions
 	 * without this one and waits for this open), a command of the session's own ended it while it started (a
-	 * `session_start` handler's `/move` whose rollback failed: {@link #endOpening}), or a concurrent open of the same
-	 * stored session published it first. The open then retires the record, which ends its session once.
+	 * `session_start` handler's `/move` whose rollback failed: {@link #endOpening}), or another open of the same handle
+	 * published since this one read the handle's version, whether or not its record is still served: that open may
+	 * have moved the handle to a durable session this open's lookup did not see. A `session/new` or fork opens a handle
+	 * no record was published under. The open then retires the record, which ends its session once.
 	 */
 	#refusePublication(record: ManagedSessionRecord): void {
 		if (this.#disposePromise) throw connectionClosedWhileOpening();
 		if (record.closedError) {
 			throw new Error(`The ACP session ended while it was opening: ${record.protocolSessionId}`);
 		}
-		if (this.#sessions.has(record.protocolSessionId)) {
-			throw new Error(`ACP session ${record.protocolSessionId} was opened by another request meanwhile`);
+		const handle = record.protocolSessionId;
+		if ((this.#handleVersions.get(handle) ?? 0) !== (record.handleVersion ?? 0)) {
+			throw new Error(`ACP session ${handle} was opened by another request meanwhile`);
 		}
 	}
 
@@ -2690,6 +2728,7 @@ export class AcpAgent implements Agent {
 	 */
 	#endOpening(record: ManagedSessionRecord): void {
 		record.closedError ??= RequestError.resourceNotFound(record.protocolSessionId);
+		record.ended.abort();
 		const connecting = record.mcpConnecting;
 		if (connecting) void this.#track(disconnectMcpManager(connecting));
 	}
@@ -2731,6 +2770,8 @@ export class AcpAgent implements Agent {
 			retirement: undefined,
 			workspaceChange: undefined,
 			handleMoved: false,
+			handleVersion: undefined,
+			ended: new AbortController(),
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
@@ -3998,9 +4039,15 @@ export class AcpAgent implements Agent {
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
-				// A retirement while the replay waits on the client ends it: the load answers as for a closed session.
+				// A retirement while the replay waits on the client ends it: the load answers as for a closed session,
+				// also while the client reads none of what is sent.
 				this.#assertServed(record);
-				await this.#connection.sessionUpdate(notification);
+				try {
+					await untilAborted(record.ended.signal, this.#connection.sessionUpdate(notification));
+				} catch (error) {
+					this.#assertServed(record);
+					throw error;
+				}
 			}
 		}
 	}
@@ -4560,6 +4607,7 @@ export class AcpAgent implements Agent {
 	#retire(record: ManagedSessionRecord, options: RetireOptions = {}): Promise<void> {
 		if (record.retirement) return record.retirement;
 		record.closedError ??= RequestError.resourceNotFound(record.protocolSessionId);
+		record.ended.abort();
 		if (this.#sessions.get(record.protocolSessionId) === record) this.#sessions.delete(record.protocolSessionId);
 		// Claimed before any step runs, so a step that ends the session again from inside (an abort listener) finds the
 		// claim.
@@ -4661,21 +4709,28 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Runs `work`, a command's change of `record`'s workspace (a `/move` or `/wt` with its rollback and recovery), as
-	 * part of the session's lifecycle: a retirement another caller claims meanwhile ends the session only after it, and
-	 * the connection's teardown waits for it. None starts on a retired session or once the teardown has begun.
+	 * Runs `work`, a command's change of `record`'s workspace (a `/move` or `/wt` with its rollback, recovery and
+	 * post-checkout hook), as part of the session's lifecycle: a retirement another caller claims meanwhile ends the
+	 * session only after it, and the connection's teardown waits for it. None starts on a retired session or once the
+	 * teardown has begun, and one runs at a time: a second would move the session under the first's rollback, and a
+	 * retirement the first claims for its own failure does not wait for a change it did not make.
 	 */
 	#holdWorkspaceChange<T>(record: ManagedSessionRecord, work: () => Promise<T>): Promise<T> {
 		if (record.retirement || this.#disposePromise) {
 			return Promise.reject(record.closedError ?? RequestError.resourceNotFound(record.protocolSessionId));
+		}
+		if (record.workspaceChange) {
+			return Promise.reject(new Error("Another /move or /wt of this session is still running"));
 		}
 		const change = this.#track(work());
 		const settled = change.then(
 			() => {},
 			() => {},
 		);
-		const previous = record.workspaceChange;
-		record.workspaceChange = previous ? Promise.all([previous, settled]).then(() => {}) : settled;
+		record.workspaceChange = settled;
+		void settled.then(() => {
+			if (record.workspaceChange === settled) record.workspaceChange = undefined;
+		});
 		return change;
 	}
 }

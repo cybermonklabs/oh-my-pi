@@ -39,6 +39,14 @@ export function createAcpConnection(
 }
 
 /**
+ * Registers the connection's teardown, `agent`'s dispose, as a process exit callback. It runs with the exit's other
+ * callbacks; those registered `afterOthers`, the shared daemon client's close among them, start once it settled.
+ */
+export function registerAcpTeardown(agent: () => Pick<AcpAgent, "dispose"> | undefined): () => void {
+	return postmortem.register("acp-session-teardown", reason => agent()?.dispose(reason));
+}
+
+/**
  * Redirects stray stdout traffic to stderr so it can never corrupt the JSON-RPC channel.
  */
 function isolateProtocolStdout(): NodeJS.WriteStream {
@@ -89,7 +97,7 @@ export async function runAcpMode(
 		);
 	}
 	let agent: AcpAgent | undefined;
-	postmortem.register("acp-session-teardown", reason => agent?.dispose(reason));
+	registerAcpTeardown(() => agent);
 	postmortem.registerStdioDisconnectHandling();
 	const input = stream.Writable.toWeb(isolateProtocolStdout());
 	const output = stream.Readable.toWeb(process.stdin);

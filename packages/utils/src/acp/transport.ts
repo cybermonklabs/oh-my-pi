@@ -120,6 +120,28 @@ export interface RpcConnectionOptions {
 
 /** Bound on clean-EOF inbound drain so `closed` cannot hang if a handler never settles. */
 const INBOUND_DRAIN_TIMEOUT_MS = 30_000;
+/**
+ * Bound on the error answers a timed-out drain writes: a peer that no longer reads leaves them pending, and the
+ * connection closes after this bound anyway, which ends them ({@link RpcConnection.close}).
+ */
+const DRAIN_ANSWER_TIMEOUT_MS = 5_000;
+
+/** Whether `work` settles within `ms`. */
+async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+	const bound = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => bound.resolve(false), ms);
+	try {
+		return await Promise.race([
+			work.then(
+				() => true,
+				() => true,
+			),
+			bound.promise,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /** Correlated bidirectional JSON-RPC connection. */
 export class RpcConnection {
@@ -133,6 +155,8 @@ export class RpcConnection {
 	#writeTail: Promise<void> = Promise.resolve();
 	#abort = new AbortController();
 	#closed = Promise.withResolvers<void>();
+	/** What the requests and writes still pending reject with once the connection closed. */
+	#closeReason: unknown;
 	#dispatcher: Dispatcher;
 
 	constructor(stream: Stream, dispatcher: Dispatcher, options?: RpcConnectionOptions) {
@@ -211,26 +235,41 @@ export class RpcConnection {
 		await this.#write({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
 	}
 
-	/** Closes the connection and rejects outstanding requests. */
+	/**
+	 * Closes the connection and rejects outstanding requests. A write still waiting on the stream (a peer that no
+	 * longer reads) rejects too, and the connection writes nothing after.
+	 */
 	close(error?: unknown): void {
 		if (this.signal.aborted) return;
+		const reason = error ?? new Error("Connection closed");
+		this.#closeReason = reason;
 		this.#abort.abort(error);
-		for (const pending of this.#pending.values()) pending.reject(error ?? new Error("Connection closed"));
+		for (const pending of this.#pending.values()) pending.reject(reason);
 		this.#pending.clear();
 		this.#closed.resolve();
 	}
 
 	#write(message: AnyMessage): Promise<void> {
 		const write = this.#writeTail.then(async () => {
+			if (this.signal.aborted) throw this.#closeReason;
 			const writer = this.#writable.getWriter();
 			try {
-				await writer.write(message);
+				await this.#untilClosed(writer.write(message));
 			} finally {
 				writer.releaseLock();
 			}
 		});
 		this.#writeTail = write.catch(() => {});
 		return write;
+	}
+
+	/** Settles as `work` does, or rejects once the connection closes first. */
+	#untilClosed(work: Promise<void>): Promise<void> {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const onClose = (): void => reject(this.#closeReason);
+		this.signal.addEventListener("abort", onClose, { once: true });
+		void work.then(resolve, reject).finally(() => this.signal.removeEventListener("abort", onClose));
+		return promise;
 	}
 
 	async #read(readable: ReadableStream<AnyMessage>): Promise<void> {
@@ -259,18 +298,13 @@ export class RpcConnection {
 
 	async #drainInbound(): Promise<void> {
 		if (this.#inbound.size === 0) return;
-		const drained = Promise.allSettled(this.#inbound).then(() => {});
-		let timer: Timer | undefined;
-		const timedOut = await Promise.race([
-			drained.then(() => false),
-			new Promise<boolean>(resolve => {
-				timer = setTimeout(() => resolve(true), INBOUND_DRAIN_TIMEOUT_MS);
-			}),
-		]);
-		if (timer !== undefined) clearTimeout(timer);
-		if (!timedOut) return;
+		const drained = Promise.allSettled(this.#inbound);
+		if (await settlesWithin(drained, INBOUND_DRAIN_TIMEOUT_MS)) return;
 		const error = RequestError.internalError(undefined, "Inbound request drain timed out").toErrorResponse();
-		await Promise.allSettled([...this.#openInboundIds].map(id => this.#respond(id, { error })));
+		// Written behind whatever the handlers still write: the connection closes after their own bound, also when
+		// the peer reads none of it.
+		const answered = Promise.allSettled([...this.#openInboundIds].map(id => this.#respond(id, { error })));
+		await settlesWithin(answered, DRAIN_ANSWER_TIMEOUT_MS);
 	}
 
 	#respond(id: JsonRpcId, body: { result: unknown } | { error: ErrorResponse }): Promise<void> {

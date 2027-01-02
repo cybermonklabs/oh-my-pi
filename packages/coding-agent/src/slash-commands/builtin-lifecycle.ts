@@ -951,33 +951,34 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
 			}
-			const moved = await holdWorkspaceChange(runtime, async () => {
+			// The whole change is held, the post-checkout hook and the rescan it runs included: the session ends only
+			// after them.
+			return await holdWorkspaceChange(runtime, async () => {
 				let worktree: SessionWorktree;
 				try {
 					worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
 						session: runtime.sessionManager.getSessionId(),
 					});
 				} catch (err) {
-					return { failure: await usage(`Worktree creation failed: ${errorMessage(err)}`, runtime) };
+					return await usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
 				}
 				const failure = await relocateHeadlessSession(runtime, worktree.path);
-				if (failure) return { failure };
+				if (failure) return failure;
 				const cwd = runtime.sessionManager.getCwd();
 				if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
-				return { worktree, cleanup: await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings) };
+				const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
+				if (cleanup.errorMessage !== undefined) {
+					await runtime.output(
+						`Warning: Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`,
+					);
+				}
+				await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
+				for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
+					// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
+					if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);
+				}
+				return undefined;
 			});
-			if ("failure" in moved) return moved.failure;
-			const { worktree, cleanup } = moved;
-			if (cleanup.errorMessage !== undefined) {
-				await runtime.output(
-					`Warning: Worktree created, but cleaning source checkout failed: ${cleanup.errorMessage}`,
-				);
-			}
-			await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
-			for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
-				// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
-				if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);
-			}
 		},
 		handleTui: relocateHandler((ctx, arg) => ctx.handleWorktreeCommand(arg)),
 	},

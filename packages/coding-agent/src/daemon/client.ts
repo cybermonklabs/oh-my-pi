@@ -1165,7 +1165,10 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 			client.close();
 			if (shared === pending) shared = undefined;
 		});
-		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
+		// `afterOthers`: the modes' own teardowns close their sessions at exit, and a close still running can need the
+		// daemon (a memory consolidation's embedding opens an inference tunnel); the connection closes after them. A
+		// client a teardown opens during the exit registers here then and waits for the teardown that opened it.
+		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient(), { afterOthers: true });
 	}
 	return pending;
 }
