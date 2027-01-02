@@ -798,6 +798,7 @@ import {
 	type TranscriptPass,
 	type TranscriptReadState,
 	transcriptViewKey,
+	untilSignalled,
 } from "./shared-transcript-reads";
 import {
 	countServerOccupancyTail,
@@ -14661,18 +14662,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * reads in one pass.
 	 * Reads of one state with the same options share one pass, and its text serves the reads of that state that follow
 	 * for a while (`shared-transcript-reads.ts`). `signal` makes this reader leave at once with the signal's reason; the
-	 * pass stops at its next pause when no reader waits for it.
+	 * pass stops at its next pause when no reader waits for it. The read first waits for the messages whose writes are in
+	 * flight, and again at each start over; once `writesLimit` aborts, this reader leaves such a wait with its reason,
+	 * while the build itself goes on without a limit.
 	 */
-	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string> {
-		await this.settleInFlightMessagePersistence();
-		signal?.throwIfAborted();
+	async renderTranscript(
+		options: TranscriptViewOptions,
+		signal?: AbortSignal,
+		writesLimit?: AbortSignal,
+	): Promise<string> {
+		await untilSignalled(this.settleInFlightMessagePersistence(), signal, writesLimit);
 		const state = this.#transcriptReadState();
 		return sharedTranscriptReads.read(
 			this,
 			transcriptViewKey(options),
 			state,
-			(passSignal, moved) => this.#readTranscript(options, state, passSignal, moved),
+			(passSignal, moved, waitForWrites) => this.#readTranscript(options, state, passSignal, moved, waitForWrites),
 			signal,
+			writesLimit,
 		);
 	}
 
@@ -14700,17 +14707,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	/** One pass of {@link renderTranscript}, from `first`; `moved` hears each state it starts over at. */
+	/**
+	 * One pass of {@link renderTranscript}, from `first`; `moved` hears each state it starts over at, and each wait for
+	 * the writes in flight goes through `waitForWrites`.
+	 */
 	async #readTranscript(
 		options: TranscriptViewOptions,
 		first: SessionTranscriptReadState,
 		signal: AbortSignal,
 		moved: (state: TranscriptReadState) => void,
+		waitForWrites: (writes: Promise<void>) => Promise<void>,
 	): Promise<TranscriptPass> {
 		let state = first;
 		for (let restarts = 0; restarts < TRANSCRIPT_READ_RESTARTS; restarts++) {
 			if (restarts > 0) {
-				await this.settleInFlightMessagePersistence();
+				await waitForWrites(this.settleInFlightMessagePersistence());
 				signal.throwIfAborted();
 				state = this.#transcriptReadState();
 				moved(state);
@@ -14734,7 +14745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (read) return read.value;
 			signal.throwIfAborted();
 		}
-		await this.settleInFlightMessagePersistence();
+		await waitForWrites(this.settleInFlightMessagePersistence());
 		signal.throwIfAborted();
 		moved(this.#transcriptReadState());
 		return drainWork(this.#transcriptTextWork(options));

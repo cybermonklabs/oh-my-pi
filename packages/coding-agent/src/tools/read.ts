@@ -2652,7 +2652,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		_toolCallId: string,
 		params: ReadParams,
 		signal: AbortSignal | undefined,
-		_onUpdate: AgentToolUpdateCallback<ReadToolDetails> | undefined,
+		onUpdate: AgentToolUpdateCallback<ReadToolDetails> | undefined,
 		toolContext: AgentToolContext | undefined,
 		programmatic: boolean,
 		plainWindow?: boolean,
@@ -2840,6 +2840,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							signal,
 							toolContext,
 							programmatic,
+							onUpdate,
 						);
 					} catch (error) {
 						// An opaque `name:rest` that no MCP server advertises is most likely a plain
@@ -4119,6 +4120,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * plus located URLs whose target is a directory or has no local file.
 	 * Discrete values (`shape: "value"`) return as-is; documents page through
 	 * line selectors; byte content reads as a file of the same name and type.
+	 * A handler that waits long says what it waits for through `onUpdate`, and
+	 * may end its read when a message comes in (the call's steering signal).
 	 */
 	async #handleInternalUrl(
 		target: Pick<LocatedRead, "url" | "spec" | "sel">,
@@ -4127,6 +4130,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		signal: AbortSignal | undefined,
 		toolContext: AgentToolContext | undefined,
 		programmatic: boolean,
+		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const { url, spec } = target;
 		if (parsedSel.kind === "image") {
@@ -4141,7 +4145,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		// An MCP resource read may ask the user, as a tool call may.
 		const resource = await InternalUrlRouter.instance().resolve(url, {
-			...sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
+			...sessionResolveContext(this.session, {
+				signal,
+				steeringSignal: toolContext?.toolCall?.steeringSignal,
+				onWaitNote: onUpdate && (note => onUpdate({ content: [{ type: "text", text: note }], details: {} })),
+				elicit: elicitHandler(toolContext),
+			}),
 			linePage: {
 				selector: parsedSel,
 				maxLines: parsedSel.kind === "none" ? this.#defaultLimit : DEFAULT_MAX_LINES,

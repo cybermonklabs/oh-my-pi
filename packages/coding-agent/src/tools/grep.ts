@@ -570,7 +570,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			}
 			const scopedPaths = toPathList(rawPath);
 			const effectivePaths = scopedPaths.length > 0 ? scopedPaths : ["."];
-			const resolveContext = sessionResolveContext(this.session, { signal });
+			// A message for the caller ends a `history://` read that waits long (its steering signal).
+			const resolveContext = sessionResolveContext(this.session, {
+				signal,
+				steeringSignal: toolContext?.toolCall?.steeringSignal,
+			});
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
 			const urlFilesystem = new InternalUrlFilesystem({
 				context: resolveContext,

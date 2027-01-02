@@ -329,6 +329,17 @@ export interface ResolveContext {
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
 	/**
+	 * The calling tool call's steering signal (`toolCall.steeringSignal`): aborted when a message comes in for the
+	 * caller while the call runs. A handler whose read can wait long (`history://`) ends the read then, so the message
+	 * reaches the caller at once; the others go on.
+	 */
+	steeringSignal?: AbortSignal;
+	/**
+	 * Hears, as one sentence, what a read that takes long waits for, so the caller can show it meanwhile
+	 * (`history://` after about 3 s, and again when what it waits for changes).
+	 */
+	onWaitNote?: (note: string) => void;
+	/**
 	 * Puts an MCP server's elicitation to the user while `mcp://` reads the
 	 * resource. Only a caller that can show the user a form sets it; without it
 	 * the read declares no elicitation.

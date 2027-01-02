@@ -486,7 +486,10 @@ export type SessionHostProtocol = {
 	/** The session's captured raw SSE stream as text. */
 	rawSseText: RpcMethod<[], string>;
 	/** Render the session's full branch transcript on its home thread. */
-	renderTranscript: RpcMethod<[options: TranscriptViewOptions, signal?: AbortSignal], string>;
+	renderTranscript: RpcMethod<
+		[options: TranscriptViewOptions, signal?: AbortSignal, writesLimit?: AbortSignal],
+		string
+	>;
 };
 
 /** One event and the meter update to apply before exposing it to main's subscribers. */
@@ -530,7 +533,7 @@ export type SessionBridgeProtocol = {
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	renderTranscript: RpcMethod<
-		[session: AgentSessionHandle, options: TranscriptViewOptions, signal?: AbortSignal],
+		[session: AgentSessionHandle, options: TranscriptViewOptions, signal?: AbortSignal, writesLimit?: AbortSignal],
 		string | null
 	>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;

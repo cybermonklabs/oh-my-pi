@@ -240,9 +240,15 @@ export interface AgentSessionHandle {
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is
 	 * gone and no mirrored entries are held. `signal` stops the read at its
-	 * next pause and rejects with the signal's reason.
+	 * next pause and rejects with the signal's reason. Once `writesLimit`
+	 * aborts, the read stops waiting for the session's writes in flight and
+	 * rejects with its reason; the build goes on without a limit.
 	 */
-	renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string | null>;
+	renderTranscript(
+		options: TranscriptViewOptions,
+		signal?: AbortSignal,
+		writesLimit?: AbortSignal,
+	): Promise<string | null>;
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.

@@ -30,12 +30,24 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
-import type { AgentRef } from "../registry/agent-registry";
+import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster, requirePersistedRoster, resolveRosterRoot } from "../registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	hasTreeTranscript,
+	registerRootChildTranscript,
+	requirePersistedRoster,
+	resolveRosterRoot,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
+import { isSubagentToolSession } from "../irc/messaging";
+import { untilSignalled } from "../session/shared-transcript-reads";
+import { runSlicedWorkWhile } from "../utils/sliced-work";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import {
 	renderTranscriptMessages,
+	renderTranscriptMessagesWork,
 	TRANSCRIPT_KINDS,
 	TRANSCRIPT_LEVELS,
 	type TranscriptDetail,
@@ -209,6 +221,16 @@ interface RefLookup {
 }
 
 /**
+ * Whether the roster scan of the caller's tree, whose root is `root`, leaves `ref` as it is. It replaces only a cold
+ * parked subagent ref (no live session) that another tree registered, so such a ref stays only when its transcript
+ * lies in the caller's tree; it never replaces a live ref, the main session or a ref of another status.
+ */
+function scanKeeps(ref: AgentRef, root: string | undefined): boolean {
+	if (ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null) return true;
+	return typeof ref.sessionFile === "string" && root !== undefined && sessionFileBelongsToRoot(ref.sessionFile, root);
+}
+
+/**
  * How long a `history://` read waits for the session store in all, from the read's start. The store reads a transcript
  * only after the writes it queued for it have landed, and a busy store, or one that refuses writes and tries them
  * again, has kept those waiting for half a minute: without a bound, the caller's own timeout ends the read first and
@@ -216,34 +238,151 @@ interface RefLookup {
  */
 export const HISTORY_STORE_WAIT_MS = 10_000;
 
+/**
+ * How long a `history://` read runs before it says what it waits for ({@link ResolveContext.onWaitNote}), and then
+ * again each time that changes.
+ */
+export const HISTORY_WAIT_NOTE_MS = 3_000;
+
 /** What {@link StoreWait}'s time answers once it has run out. */
 const STORE_WAIT_OVER = Symbol("store wait over");
 
 /**
- * The time one `history://` read may wait for the session store, {@link HISTORY_STORE_WAIT_MS} from its start. A read
- * can wait more than once (the agent list, then a transcript); each wait gets only the time left. Dispose it when the
- * read ends.
+ * The steering reasons (`toolCall.steeringSignal`) that end a history read once it has run {@link HISTORY_WAIT_NOTE_MS}:
+ * a message from the user, from another agent, or from a peer over IRC. The others ("system": steering no person or
+ * agent wrote, such as an advisor card or a hidden directive; "unknown": a queue that did not say who wrote it) let
+ * it go on.
+ */
+const READ_ENDING_STEERING: Record<string, true> = { user: true, agent: true, irc: true };
+
+/** What a read waits for now: the store or the session's writes, within the read's time, or its build, without. */
+interface ReadPhase {
+	readonly text: string;
+	readonly limited: boolean;
+	/** A cheaper read that the note names. */
+	readonly hint?: string;
+}
+
+/**
+ * The time one `history://` read may wait for the session store and for the session's writes in flight,
+ * {@link HISTORY_STORE_WAIT_MS} from its start. A read can wait more than once (the agent list, then a transcript);
+ * each wait gets only the time left. The caller's abort signal ends every wait and the build at once ({@link signal}).
+ * After {@link HISTORY_WAIT_NOTE_MS} the read says what it waits for, and a message that comes in for the caller ends
+ * it; a message that came earlier ends it at that moment. Dispose it when the read ends.
  */
 class StoreWait implements Disposable {
+	readonly #started = Date.now();
 	readonly #over = Promise.withResolvers<typeof STORE_WAIT_OVER>();
 	readonly #timer: NodeJS.Timeout;
+	readonly #noteTimer: NodeJS.Timeout;
+	readonly #stop = new AbortController();
+	readonly #unlisten: () => void;
+	readonly #onNote: ((note: string) => void) | undefined;
+	#phase: ReadPhase | undefined;
+	#noting = false;
+	/** A message that ends the read came in before {@link HISTORY_WAIT_NOTE_MS}. */
+	#messageIn = false;
 
-	constructor() {
+	/** `reading` names the URL in the errors and notes. */
+	constructor(reading: string, context: ResolveContext | undefined) {
+		this.#onNote = context?.onWaitNote;
+		const endForMessage = () =>
+			this.#stop.abort(
+				new Error(
+					`${reading}: the read stopped after ${this.#seconds()} s because a message came in. Nothing was read; read again once it is answered.`,
+				),
+			);
 		this.#timer = setTimeout(() => this.#over.resolve(STORE_WAIT_OVER), HISTORY_STORE_WAIT_MS);
+		this.#noteTimer = setTimeout(() => {
+			this.#noting = true;
+			if (this.#messageIn) endForMessage();
+			else this.#say();
+		}, HISTORY_WAIT_NOTE_MS);
+		const signal = context?.signal;
+		const steering = context?.steeringSignal;
+		const onStop = () => this.#stop.abort(signal?.reason);
+		const onSteer = () => {
+			const reason = steering?.reason;
+			if (typeof reason !== "string" || !Object.hasOwn(READ_ENDING_STEERING, reason)) return;
+			// The steering signal is the whole batch's, and an agent that gets many messages gets one often: a read
+			// that ends within the note's time is not lost to it.
+			if (this.#noting) endForMessage();
+			else this.#messageIn = true;
+		};
+		if (signal?.aborted) onStop();
+		else signal?.addEventListener("abort", onStop, { once: true });
+		if (steering?.aborted) onSteer();
+		else steering?.addEventListener("abort", onSteer, { once: true });
+		this.#unlisten = () => {
+			signal?.removeEventListener("abort", onStop);
+			steering?.removeEventListener("abort", onSteer);
+		};
 	}
 
-	/** `work`, or an error that says what the read waited for once the read's time has run out. */
+	/** Aborts when the caller stops the read or a message comes in for it; its reason is the error the read ends with. */
+	get signal(): AbortSignal {
+		return this.#stop.signal;
+	}
+
+	/**
+	 * `work`, or an error that says what the read waited for once the read's time has run out, or the reason of
+	 * {@link signal} once it aborts.
+	 */
 	async within<T>(work: Promise<T>, waitedFor: string): Promise<T> {
-		const result = await Promise.race([work, this.#over.promise]);
-		if (result === STORE_WAIT_OVER) {
-			const seconds = HISTORY_STORE_WAIT_MS / 1000;
-			throw new Error(`${waitedFor}, ${seconds} s after the read started. Nothing was read; a later try may work.`);
+		const phase = { text: waitedFor, limited: true };
+		this.#enter(phase);
+		try {
+			const result = await untilSignalled(Promise.race([work, this.#over.promise]), this.#stop.signal);
+			if (result === STORE_WAIT_OVER) throw this.#overError(waitedFor);
+			return result;
+		} finally {
+			if (this.#phase === phase) this.#phase = undefined;
 		}
-		return result;
+	}
+
+	/** A signal that aborts once the read's time has run out, with the error {@link within} gives for `waitedFor`. */
+	limit(waitedFor: string): AbortSignal {
+		const limit = new AbortController();
+		void this.#over.promise.then(() => limit.abort(this.#overError(waitedFor)));
+		return limit.signal;
+	}
+
+	/** From now on the read builds what `text` says, without a time limit; `hint` names a cheaper read. */
+	building(text: string, hint?: string): void {
+		this.#enter({ text, limited: false, hint });
+	}
+
+	#enter(phase: ReadPhase): void {
+		const changed = this.#phase?.text !== phase.text;
+		this.#phase = phase;
+		if (this.#noting && changed) this.#say();
+	}
+
+	#say(): void {
+		const phase = this.#phase;
+		if (!this.#onNote || !phase || this.#stop.signal.aborted) return;
+		const sofar = `${this.#seconds()} s so far`;
+		this.#onNote(
+			phase.limited
+				? `${phase.text}; the read waits for it up to ${HISTORY_STORE_WAIT_MS / 1000} s (${sofar}).`
+				: `${phase.text} (${sofar})${phase.hint ? `; ${phase.hint}` : ""}.`,
+		);
+	}
+
+	#seconds(): number {
+		return Math.round((Date.now() - this.#started) / 1000);
+	}
+
+	#overError(waitedFor: string): Error {
+		const seconds = HISTORY_STORE_WAIT_MS / 1000;
+		return new Error(`${waitedFor}, ${seconds} s after the read started. Nothing was read; a later try may work.`);
 	}
 
 	[Symbol.dispose](): void {
 		clearTimeout(this.#timer);
+		clearTimeout(this.#noteTimer);
+		this.#unlisten();
+		this.#phase = undefined;
 	}
 }
 
@@ -559,13 +698,14 @@ interface LiveTranscript {
  * calls included, on its home thread. When the handle cannot build a live
  * transcript (a closed unwatched mirror, or a minimal handle without a home
  * RPC), fall back to the persisted session file with file provenance, and
- * back to `session.messages` when the file is not on disk yet. `signal` stops
- * the live read at its next pause. The file is read within the read's time
- * (`wait`); when that runs out, the read fails rather than show
- * `session.messages`, which for such a handle is not the agent's current
- * text: a closed mirror's last copy, or a call over a closed bridge. A session
- * that closes on this thread is read from its stored transcript too, as a
- * closed agent is, when its live read fails.
+ * back to `session.messages` when the file is not on disk yet. The read first
+ * waits, within its time (`wait`), for the messages the session has ended but
+ * not yet recorded; the build has no time limit, and `wait.signal` stops it at
+ * its next pause. The file is read within the read's time; when that runs out,
+ * the read fails rather than show `session.messages`, which for such a handle
+ * is not the agent's current text: a closed mirror's last copy, or a call over
+ * a closed bridge. A session that closes on this thread is read from its stored
+ * transcript too, as a closed agent is, when its live read fails.
  */
 async function renderLiveTranscript(
 	session: AgentSessionHandle,
@@ -575,25 +715,48 @@ async function renderLiveTranscript(
 	status: AgentRef["status"],
 	storage: SessionStorage | undefined,
 	options: TranscriptViewOptions,
-	signal: AbortSignal | undefined,
 ): Promise<LiveTranscript> {
 	let closing = false;
 	if (typeof Reflect.get(session, "renderTranscript") === "function") {
+		const writesWait = `history://${agentId}: ${agentId}'s session has not finished recording its latest messages`;
+		// A session on this thread settles here, so the note tells this wait from the build; a remote handle's
+		// `renderTranscript` settles on its own thread, within `wait.limit(writesWait)` too.
+		const settle: unknown = Reflect.get(session, "settleInFlightMessagePersistence");
+		if (typeof settle === "function") {
+			// A failed write leaves nothing to wait for.
+			const settled = Promise.resolve(settle.call(session) as Promise<void>).catch(() => {});
+			await wait.within(settled, writesWait);
+		}
+		const whole = options.turns === undefined;
+		wait.building(
+			`history://${agentId}: building ${agentId}'s ${whole ? "whole " : ""}transcript`,
+			whole ? "`?turns=-2` reads the newest turns without building the rest" : undefined,
+		);
 		try {
-			const content = await session.renderTranscript(options, signal);
+			// A stop or a message ends the read at once, also on a handle that does not watch the signal itself.
+			const content = await untilSignalled(
+				session.renderTranscript(options, wait.signal, wait.limit(writesWait)),
+				wait.signal,
+			);
 			if (content !== null) return { content, note: "Source: live session" };
 		} catch (error) {
 			// A close stores the session's own writes, closes its store of older entries, and lets the entries go
 			// only after the session store finished the writes of the session's subagents and of the sessions it left,
 			// which a busy store holds for tens of seconds. A live read in between fails, while the stored transcript
 			// already holds the whole session.
-			if (signal?.aborted || !sessionFile || Reflect.get(session, "isDisposed") !== true) throw error;
+			if (wait.signal.aborted || !sessionFile || Reflect.get(session, "isDisposed") !== true) throw error;
 			closing = true;
 		}
 	} else if (isAgentViewSession(session)) {
 		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
 		if (transcript.length > 0) {
-			return { content: renderTranscriptMessages(transcript, options).text, note: "Source: live session" };
+			const content = await renderInSlices(
+				transcript,
+				options,
+				wait,
+				`history://${agentId}: rendering ${agentId}'s transcript`,
+			);
+			return { content, note: "Source: live session" };
 		}
 	}
 	if (sessionFile) {
@@ -604,13 +767,44 @@ async function renderLiveTranscript(
 		const persisted = await wait.within(loadSessionTranscriptReadOnly(sessionFile, storage), waitedFor);
 		if (persisted.length > 0) {
 			return {
-				content: renderTranscriptMessages(persisted, options).text,
+				content: await renderInSlices(persisted, options, wait, storedRendering(agentId)),
 				note: `Source: session file (read-only, ${closing ? "closing" : status})`,
 			};
 		}
 		if (closing) throw noStoredMessagesError(agentId);
 	}
-	return { content: renderTranscriptMessages(session.messages, options).text, note: "Source: live session" };
+	const content = await renderInSlices(
+		session.messages,
+		options,
+		wait,
+		`history://${agentId}: rendering ${agentId}'s messages`,
+	);
+	return { content, note: "Source: live session" };
+}
+
+/** What the build of `agentId`'s stored transcript says it does. */
+function storedRendering(agentId: string): string {
+	return `history://${agentId}: rendering ${agentId}'s stored transcript`;
+}
+
+/**
+ * `messages` rendered per `options` in slices of the event loop, so the screen and input keep up and `wait.signal`
+ * ends the build at its next pause; `doing` says what it builds, for the read's note.
+ */
+async function renderInSlices(
+	messages: readonly AgentMessage[],
+	options: TranscriptViewOptions,
+	wait: StoreWait,
+	doing: string,
+): Promise<string> {
+	wait.signal.throwIfAborted();
+	wait.building(doing);
+	const rendered = await runSlicedWorkWhile(
+		renderTranscriptMessagesWork(messages, options),
+		() => !wait.signal.aborted,
+	);
+	if (!rendered) throw wait.signal.reason;
+	return rendered.value.text;
 }
 
 /**
@@ -733,7 +927,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (current === "full" || current === "archive") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
-		using wait = new StoreWait();
+		using wait = new StoreWait(`history://${agentId}`, context);
 		const { ref, root, storage } = await this.#lookup(agentId, context, wait);
 		if (!ref && current === "bare") return null;
 		// A custom storage key is not a physical path a caller can open.
@@ -782,8 +976,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * skipping advisor transcripts.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined, wait: StoreWait): Promise<RefLookup> {
-		const live = await this.#liveLookup(agentId, context);
-		if (live) return live;
+		const exact = await this.#exactLookup(agentId, context, wait);
+		if (exact) return exact;
 		const { visible, root, storage } = await this.#roster(context, `history://${agentId}`, wait);
 		let ref = visible.find(candidate => candidate.id === agentId);
 		if (!ref) {
@@ -795,21 +989,84 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * A live agent of the caller's tree registered as `agentId`, found without the roster scan. Its text is in
-	 * memory, while the scan reads every transcript of the tree from the store and waits for each write queued for
-	 * them. The scan restores parked agents and never replaces a live one, so it cannot change this answer.
+	 * The agent of the caller's tree that `agentId` names, found without the roster scan when the scan would not change
+	 * the answer, as a message to that name finds it: the ref registered as exactly `agentId` ({@link scanKeeps}); for
+	 * the root session, its direct child of that name ({@link #registerRootChild}); or the one agent whose id matches
+	 * it ignoring case ({@link #caseMatch}). The scan reads every transcript of the tree from the store and waits for
+	 * each write queued for them. Only an unknown name's error lists the refs, so `visible` is the registry's now.
 	 */
-	async #liveLookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup | undefined> {
+	async #exactLookup(
+		agentId: string,
+		context: ResolveContext | undefined,
+		wait: StoreWait,
+	): Promise<RefLookup | undefined> {
 		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
-		const ref = registry.get(agentId);
-		if (!ref?.session) return undefined;
+		const ref =
+			registry.get(agentId) ??
+			(await this.#registerRootChild(agentId, context, registry, storage, wait)) ??
+			(await this.#caseMatch(agentId, context, registry, storage, wait));
+		if (!ref) return undefined;
+		const sessionFile = context?.sessionFile;
 		// The root the scan would resolve, climbing the stored parents; it reads no transcript.
-		const root = context?.sessionFile ? await resolveRosterRoot(registry, context.sessionFile, storage) : undefined;
+		const root = sessionFile
+			? await wait.within(
+					resolveRosterRoot(registry, sessionFile, storage),
+					`history://${agentId}: the session store has not answered where this session's tree starts`,
+				)
+			: undefined;
 		const inScope = (candidate: AgentRef) =>
 			candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage);
-		if (!inScope(ref)) return undefined;
+		if (!inScope(ref) || !scanKeeps(ref, root)) return undefined;
 		return { ref, visible: registry.list().filter(inScope), root, storage };
+	}
+
+	/**
+	 * For the root session, its direct child `<root>/<agentId>.jsonl`, registered from that one transcript as the scan
+	 * would register it (`registerRootChildTranscript`). Only the root session holds the spawn records that name its
+	 * Vibe children, which the scan leaves out; for any other caller, or when only the scan can tell, undefined.
+	 */
+	async #registerRootChild(
+		agentId: string,
+		context: ResolveContext | undefined,
+		registry: AgentRegistryApi,
+		storage: SessionStorage | undefined,
+		wait: StoreWait,
+	): Promise<AgentRef | undefined> {
+		const sessionFile = context?.sessionFile;
+		const manager = context?.session?.sessionManager;
+		if (!sessionFile || !manager || (context?.session && isSubagentToolSession(context.session))) return undefined;
+		const registered = await wait.within(
+			registerRootChildTranscript(registry, sessionFile, agentId, storage, root =>
+				root === sessionFile ? persistedVibeChildIds(manager.getEntries()) : undefined,
+			),
+			transcriptWait(agentId),
+		);
+		return registered === agentId ? registry.get(agentId) : undefined;
+	}
+
+	/**
+	 * The one registered agent whose id matches `agentId` ignoring case (`history://main` for the main session), when
+	 * the tree holds no transcript of exactly `agentId` (`hasTreeTranscript`): the scan could register that one, and its
+	 * exact id would win. Undefined for no match, two matches, or when only the scan can tell.
+	 */
+	async #caseMatch(
+		agentId: string,
+		context: ResolveContext | undefined,
+		registry: AgentRegistryApi,
+		storage: SessionStorage | undefined,
+		wait: StoreWait,
+	): Promise<AgentRef | undefined> {
+		const lower = agentId.toLowerCase();
+		const [match, ...others] = registry
+			.list()
+			.filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
+		if (!match || others.length > 0) return undefined;
+		const exact = await wait.within(
+			hasTreeTranscript(registry, context?.sessionFile, agentId, storage),
+			transcriptWait(agentId),
+		);
+		return exact === false ? match : undefined;
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
@@ -871,9 +1128,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
 		if (current === "archive") return this.#resolveCurrentArchive(url, context);
-		// One time for every wait of this read on the store, from here.
-		using wait = new StoreWait();
 		const agentId = url.rawHost || url.hostname;
+		// One time for every wait of this read on the store, from here.
+		using wait = new StoreWait(agentId ? `history://${agentId}` : "history://", context);
 		if (!agentId) {
 			const { visible, root, storage } = await this.#roster(context, "history://", wait);
 			const content = await this.#renderIndex(visible, root, storage);
@@ -937,7 +1194,6 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 				ref.status,
 				storage,
 				options,
-				context?.signal,
 			);
 			content = live.content;
 			notes.push(live.note);
@@ -948,7 +1204,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			);
 			// A running agent whose transcript is written elsewhere may have none stored yet.
 			if (messages.length === 0 && ref.status !== "running") throw noStoredMessagesError(ref.id);
-			content = renderTranscriptMessages(messages, options).text;
+			content = await renderInSlices(messages, options, wait, storedRendering(ref.id));
 			notes.push(`Source: session file (read-only, ${ref.status})`);
 		}
 
@@ -978,10 +1234,12 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (!match) return undefined;
 		const messages = await wait.within(loadSessionTranscriptReadOnly(match.file, storage), transcriptWait(match.id));
 		if (messages.length === 0) throw noStoredMessagesError(match.id);
-		const content = renderTranscriptMessages(
+		const content = await renderInSlices(
 			messages,
 			historyViewOptions(url, `# ${match.id} (${storage ? "stored" : "on disk"})`, reader),
-		).text;
+			wait,
+			storedRendering(match.id),
+		);
 		return {
 			url: "",
 			content,
@@ -1045,7 +1303,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const completions: UrlCompletion[] = [];
 		const seen = new Set<string>();
-		using wait = new StoreWait();
+		using wait = new StoreWait("history://", context);
 		const { visible, root, storage } = await this.#roster(context, "history://", wait);
 		for (const ref of visible) {
 			seen.add(ref.id);

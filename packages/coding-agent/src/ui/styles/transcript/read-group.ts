@@ -63,6 +63,7 @@ function notes(cx: PaintContext, row: ReadTermRow): string {
 	if (row.correctedFrom) out += theme.fg("dim", ` (corrected from ${row.correctedFrom})`);
 	if (row.conflicts)
 		out += ` ${theme.fg("warning", `(${theme.symbols.symbol("status.warning")} ${row.conflicts} conflict${row.conflicts === 1 ? "" : "s"})`)}`;
+	if (row.waitNote) out += theme.fg("dim", ` — ${row.waitNote}`);
 	return out;
 }
 
