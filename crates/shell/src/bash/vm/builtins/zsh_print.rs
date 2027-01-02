@@ -301,7 +301,7 @@ pub fn prompt_env_for(
 		host: params::getsparam(ex, b"HOST")?,
 		shlvl,
 		psvar: params::getaparam(ex, b"psvar")?.unwrap_or_default(),
-		depth,
+		depth: { let _ = depth; params::getaparam(ex, b"funcstack")?.map_or(0, |f| f.len()) },
 		lineno: i64::from(lineno),
 		flineno,
 		scriptname,
