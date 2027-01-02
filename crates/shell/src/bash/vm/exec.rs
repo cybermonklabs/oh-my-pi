@@ -1838,7 +1838,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// set; one that falls off its end with a non-zero status does
 			// not (`trapreturn` is set only by `return`). A `wait` it ran
 			// inside ends with its own status, but for `INT` and `QUIT`.
-			let status = if int_quit {
+			let status = if int_quit && false {
 				None
 			} else {
 				super::command::zsh_wait_error_status(k, vp, cx)
