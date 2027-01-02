@@ -8501,17 +8501,107 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
 		assert_eq!(
 			fs::read_to_string(linked.join(".git")).unwrap(),
-			format!("gitdir: {}\n", git_metadata_path(&admin))
+			format!("gitdir: {}\n", git_metadata_path(&admin).unwrap())
 		);
 		assert_eq!(
 			fs::read_to_string(admin.join("gitdir")).unwrap(),
-			format!("{}\n", git_metadata_path(&linked.join(".git")))
+			format!("{}\n", git_metadata_path(&linked.join(".git")).unwrap())
 		);
 
 		let listed = git(temp.path(), &["worktree", "list", "--porcelain"]);
-		let expected = format!("worktree {}", git_metadata_path(&linked));
+		let expected = format!("worktree {}", git_metadata_path(&linked).unwrap());
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
+	}
+
+	/// The registration name is taken when the registration is made, so a
+	/// name another add took after `worktree_add`'s check moves this one on to
+	/// `<name>1`. For `COM` that is the device COM1, which the plain spelling
+	/// of a verbatim common directory cannot name. The registration must be
+	/// refused before it is made, with no `.git` pointer written for git to
+	/// follow, not written in the verbatim spelling git cannot open. The
+	/// control: the free name `COM` is registered and git opens the tree.
+	#[cfg(windows)]
+	#[test]
+	fn a_registration_whose_next_free_name_git_cannot_open_is_refused() {
+		let (temp, _repo) = fixture();
+		let common = fs::canonicalize(temp.path().join(".git")).unwrap();
+		assert!(
+			common.to_string_lossy().starts_with(r"\\?\"),
+			"the common directory must be spelled verbatim: {}",
+			common.display()
+		);
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		let trees = tempfile::tempdir().unwrap();
+		let first = trees.path().join("one").join("COM");
+		let control =
+			PendingWorktree::begin(&first, &common, &head, None).expect("control: the free name COM");
+		assert!(control.admin.ends_with("COM"), "control: registered as {}", control.admin.display());
+		control.link().expect("control: the tree's pointer");
+
+		let second = trees.path().join("two").join("COM");
+		let registered = PendingWorktree::begin(&second, &common, &head, None).and_then(|pending| {
+			pending.link()?;
+			Ok(fs::read_to_string(second.join(".git"))?)
+		});
+		let device = common.join("worktrees").join("COM1");
+		assert!(
+			registered.is_err() && !second.join(".git").exists() && !device.exists(),
+			"a registration named for the device COM1: {registered:?}; registered: {}",
+			device.exists()
+		);
+		assert_eq!(
+			git(&first, &["rev-parse", "HEAD"]),
+			head,
+			"control: git opens the tree registered as COM"
+		);
+	}
+
+	/// As above, with the common directory in its plain spelling, as
+	/// discovery answers it for an ordinary checkout. `git_path` reads device
+	/// names only in a verbatim path, and the registration's rename takes the
+	/// name through the verbatim spelling of `worktrees/`, where `COM1` is an
+	/// ordinary directory that the plain `.git` pointer could not reach. The
+	/// registration must be refused before it is made. The directory is
+	/// looked for in the verbatim spelling, since the plain one names the
+	/// device. The control: the free name `COM` is registered and git opens
+	/// the tree.
+	#[cfg(windows)]
+	#[test]
+	fn a_next_free_name_git_cannot_open_is_refused_under_a_plain_common_dir() {
+		let (temp, _repo) = fixture();
+		let common = temp.path().join(".git");
+		assert!(
+			!common.to_string_lossy().starts_with(r"\\"),
+			"the common directory must be spelled plain: {}",
+			common.display()
+		);
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		let trees = tempfile::tempdir().unwrap();
+		let first = trees.path().join("one").join("COM");
+		let control =
+			PendingWorktree::begin(&first, &common, &head, None).expect("control: the free name COM");
+		assert!(control.admin.ends_with("COM"), "control: registered as {}", control.admin.display());
+		control.link().expect("control: the tree's pointer");
+
+		let second = trees.path().join("two").join("COM");
+		let registered = PendingWorktree::begin(&second, &common, &head, None).and_then(|pending| {
+			pending.link()?;
+			Ok(fs::read_to_string(second.join(".git"))?)
+		});
+		let device = fs::canonicalize(common.join("worktrees"))
+			.unwrap()
+			.join("COM1");
+		assert!(
+			registered.is_err() && !second.join(".git").exists() && !device.exists(),
+			"a registration named for the device COM1: {registered:?}; registered: {}",
+			device.exists()
+		);
+		assert_eq!(
+			git(&first, &["rev-parse", "HEAD"]),
+			head,
+			"control: git opens the tree registered as COM"
+		);
 	}
 
 	/// `worktree_prune` drops only an entry whose checkout is known to be
@@ -9147,7 +9237,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 			.unwrap();
 		assert!(
 			git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
@@ -9169,7 +9259,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), source_head);
 		assert!(
 			!git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);

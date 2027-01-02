@@ -580,6 +580,100 @@ mod tests {
 		assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 	}
 
+	/// A clone target and a worktree destination reach git as text of their
+	/// own. An ordinary verbatim path has a plain spelling that opens the
+	/// same directory and is written in it, with forward slashes; a path that
+	/// is already plain is written as it is.
+	#[cfg(windows)]
+	#[test]
+	fn git_path_writes_an_ordinary_verbatim_path_in_its_plain_spelling() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		assert!(verbatim.to_string_lossy().starts_with(r"\\?\"), "{}", verbatim.display());
+		for leaf in ["there", "missing", "COM\u{b9}-backup", "COM0"] {
+			if leaf == "there" {
+				fs::create_dir(verbatim.join(leaf)).unwrap();
+			}
+			let text = git_path("git clone", &verbatim.join(leaf)).unwrap();
+			let text = text.to_str().unwrap();
+			assert!(!text.contains('?') && !text.contains('\\'), "{leaf}: {text}");
+			assert!(text.ends_with(&format!("/{leaf}")), "{leaf}: {text}");
+			assert_eq!(
+				fs::canonicalize(text).unwrap_or_default(),
+				fs::canonicalize(verbatim.join(leaf)).unwrap_or_default(),
+				"{leaf}: the plain spelling names another file"
+			);
+		}
+		let plain = temp.path().join("plain");
+		let text = git_path("git clone", &plain).unwrap();
+		assert_eq!(text.to_str().unwrap(), plain.to_str().unwrap().replace('\\', "/"));
+	}
+
+	/// A verbatim path whose plain spelling Win32 reads as another name, or
+	/// git as a device, is refused by name, wherever the name sits, and
+	/// nothing is made: a device at the end (`COM¹`, `lpt²`, `NUL`, `LPT0`,
+	/// each with or without an extension, a trailing dot or a space, or a
+	/// colon), a device or a trailing dot or space in any component, and a
+	/// component holding a `/`, which a verbatim path keeps in the name and
+	/// Win32 reads as a separator. The control in the same directory is
+	/// written for git.
+	#[cfg(windows)]
+	#[test]
+	fn git_path_refuses_a_verbatim_path_whose_plain_spelling_names_another_file() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		git_path("git clone", &verbatim.join("ordinary")).expect("control: an ordinary name");
+		let mut written = Vec::new();
+		for name in [
+			"COM\u{b9}",
+			"com\u{b2}",
+			"LPT\u{b3}",
+			"lpt\u{b2}.txt",
+			"COM\u{b9}.",
+			"LPT\u{b9} ",
+			"COM\u{b3} .txt",
+			"NUL",
+			"nul.txt",
+			"NUL:",
+			"COM1",
+			"LPT0",
+			"lpt0.txt",
+			"CONIN$",
+			"dotted.",
+			"spaced ",
+		] {
+			for operation in ["git clone", "git worktree add"] {
+				match git_path(operation, &verbatim.join(name)) {
+					Ok(text) => written.push(format!("{operation} {name}: {}", text.to_string_lossy())),
+					Err(err) => assert!(
+						err.to_string().contains("cannot be given to git"),
+						"{name}: the refusal must name the reason: {err}"
+					),
+				}
+			}
+			assert!(!verbatim.join(name).exists(), "{name} was made on the way");
+		}
+		let mut deeper = vec![
+			verbatim.join("dotted.").join("leaf"),
+			verbatim.join("NUL").join("leaf"),
+			verbatim.join("LPT0").join("leaf"),
+		];
+		// `join` would resolve the `/`, `.` and `..` of a component it adds
+		// to a verbatim path, so these are written as a caller writes them.
+		for component in ["./leaf", "sub/../leaf", "sub/leaf"] {
+			let mut path = verbatim.as_os_str().to_owned();
+			path.push(r"\");
+			path.push(component);
+			deeper.push(PathBuf::from(path));
+		}
+		for path in deeper {
+			if let Ok(text) = git_path("git clone", &path) {
+				written.push(format!("{}: {}", path.display(), text.to_string_lossy()));
+			}
+		}
+		assert!(written.is_empty(), "paths whose plain spelling names another file: {written:#?}");
+	}
+
 	#[test]
 	fn reftable_detection_honors_quotes_and_comments() {
 		assert!(config_has_reftable("[extensions]\n\trefStorage = reftable\n"));
