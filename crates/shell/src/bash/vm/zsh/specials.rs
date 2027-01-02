@@ -970,7 +970,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			// zsh `argzerogetfn`: POSIX_ARGZERO gives the shell's own
 			// `argv[0]` (`posixzero`).
 			if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Posixargzero)? {
-				return scalar(ex.k.argv0.clone());
+				let _ = ();
 			}
 			// The `$0` the nearest call that named it holds (zsh `doshfunc`,
 			// `bin_dot` under FUNCTION_ARGZERO), else the shell's.
