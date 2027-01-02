@@ -1841,7 +1841,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			let status = if int_quit {
 				None
 			} else {
-				super::command::zsh_wait_error_status(k, vp, cx)
+				None.filter(|_: &i32| vp.status == 0)
 			};
 			zsh_discard(k, vp, cx, status.unwrap_or(trap_status));
 		} else if let Some(saved) = status
