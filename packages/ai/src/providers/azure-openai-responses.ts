@@ -23,6 +23,11 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
+import {
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimitsOptions,
+} from "../utils/openai-string-limits";
 import { sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { mapToOpenAIResponsesToolChoice } from "../utils/tool-choice";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
@@ -62,7 +67,7 @@ function resolveDeploymentName(model: Model<"azure-openai-responses">, options?:
 }
 
 // Azure OpenAI Responses-specific options
-export interface AzureOpenAIResponsesOptions extends StreamOptions {
+export interface AzureOpenAIResponsesOptions extends StreamOptions, OpenAIStringLimitsOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	reasoningSummary?: ReasoningSummary | null;
 	azureApiVersion?: string;
@@ -440,5 +445,6 @@ export function buildAzureResponsesParams(
 
 	applyResponsesReasoningParams(params, model, options);
 
-	return params;
+	// OpenAI refuses the whole request when one string is over its length limit; stored history keeps the whole text.
+	return fitOpenAIRequestStrings(params, options?.stringLimits ?? OPENAI_STRING_LIMITS);
 }

@@ -6,7 +6,7 @@ import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload, St
 import {
 	compactJsonWhitespaceOutsideStrings,
 	invalidToolCallArguments,
-	REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH,
+	isOverReplayCap,
 } from "./utils/tool-call-arguments";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
@@ -669,8 +669,7 @@ function replayFunctionCallArguments(item: FunctionCallReplayItem): string {
 			JSON.parse(raw);
 			// A persisted call can already exceed the replay cap on insignificant whitespace
 			// (#22900); compact lexically so its stored number literals and key order survive.
-			replay =
-				raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? compactJsonWhitespaceOutsideStrings(raw) : raw;
+			replay = isOverReplayCap(raw) ? compactJsonWhitespaceOutsideStrings(raw) : raw;
 		} catch (error) {
 			replay = JSON.stringify(invalidToolCallArguments(raw, error));
 		}

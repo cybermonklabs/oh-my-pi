@@ -32,6 +32,7 @@ import { getOpenAIResponsesLivePrefix } from "@oh-my-pi/pi-ai/providers/openai-r
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { NO_STRING_LIMITS, type OpenAIStringLimits } from "@oh-my-pi/pi-ai/utils/openai-string-limits";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -851,6 +852,12 @@ export interface SummaryOptions {
 	tools?: Tool[];
 	/** Optional fetch implementation threaded into remote compaction calls. */
 	fetch?: FetchImpl;
+	/**
+	 * Longest strings an OpenAI or Chat Completions remote compaction request may carry; a longer string goes out
+	 * shortened. Defaults to OpenAI's limits. V2 retains its user turns from stored history, not from the shortened
+	 * copy; V1 keeps the items its endpoint returns as they are. A payload `onPayload` returns is not fitted again.
+	 */
+	stringLimits?: OpenAIStringLimits;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
 	onPayload?: SimpleStreamOptions["onPayload"];
 	/**
@@ -1141,6 +1148,7 @@ async function requestRemoteSummary(
 					onPayload: options.onPayload,
 					beforeDispatch: options.beforeDispatch,
 					onAnswer: options.onRemoteAnswer,
+					stringLimits: options.stringLimits,
 				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -1960,7 +1968,10 @@ function openAiCompatSupportsImageDetailOriginal(model: Model): boolean {
 async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	context: Context,
-	options: Pick<OpenAIResponsesOptions, "sessionId" | "promptCacheKey" | "textVerbosity" | "forceReasoningOff"> & {
+	options: Pick<
+		OpenAIResponsesOptions,
+		"sessionId" | "promptCacheKey" | "textVerbosity" | "forceReasoningOff" | "stringLimits"
+	> & {
 		reasoning?: StandardEffort;
 	},
 	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
@@ -2285,6 +2296,8 @@ export async function compact(
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
+				// The request builder fits the final body, instructions in the role they are sent in.
+				stringLimits: summaryOptions.stringLimits,
 			};
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
 			const isCodex = isCodexResponsesModel(model);
@@ -2363,6 +2376,8 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						forkEffortControls: true,
 						textVerbosity: summaryOptions.textVerbosity,
+						// Not fitted here: the V2 request builder fits the final body, once, before it is budgeted.
+						stringLimits: NO_STRING_LIMITS,
 						codexCompaction: createOpenAICodexCompactionRequestContext({
 							context: summaryOptions.codexCompaction,
 							implementation: "responses_compaction_v2",
@@ -2383,11 +2398,12 @@ export async function compact(
 						summaryOptions.remotePromptCacheKey,
 					);
 				}
+				// The retained turns are stored history: they keep their whole text, which the wire copy may shorten.
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
 						model,
 						{ messages: [message] },
-						{ responsesLite },
+						{ responsesLite, stringLimits: NO_STRING_LIMITS },
 					);
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
@@ -2406,6 +2422,9 @@ export async function compact(
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				textVerbosity: summaryOptions.textVerbosity,
+				// Not fitted yet: a Codex adapter adds the instructions after this body is built, and the request
+				// builder may move them into a developer message, so the request builder fits the final body.
+				stringLimits: NO_STRING_LIMITS,
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
@@ -2466,8 +2485,13 @@ export async function compact(
 				}
 				resolvedBody = { ...turnBody, input: nativeInput };
 			}
+			// The retained turns are stored history: they keep their whole text, which the wire copy may shorten.
 			for (const message of userMessages) {
-				const userBody = await buildCompactionV2TurnBody(model, { messages: [message] }, turnOptions);
+				const userBody = await buildCompactionV2TurnBody(
+					model,
+					{ messages: [message] },
+					{ ...turnOptions, stringLimits: NO_STRING_LIMITS },
+				);
 				retainedUserItems.push(...(Array.isArray(userBody.input) ? userBody.input : []));
 			}
 			return {
@@ -2594,6 +2618,7 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						stringLimits: summaryOptions.stringLimits,
 					}),
 				{ signal },
 			);

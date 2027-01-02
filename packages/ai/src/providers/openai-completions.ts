@@ -78,6 +78,11 @@ import {
 	iterateWithTerminalGrace,
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
+import {
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimitsOptions,
+} from "../utils/openai-string-limits";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
@@ -884,7 +889,7 @@ export function isOpenAICompletionsProgressChunk(chunk: unknown): boolean {
 	return false;
 }
 
-export interface OpenAICompletionsOptions extends StreamOptions {
+export interface OpenAICompletionsOptions extends StreamOptions, OpenAIStringLimitsOptions {
 	toolChoice?: ToolChoice;
 	reasoning?: `${Effort}`;
 	/** Force-disable reasoning where supported, or request the lowest effort on generic effort endpoints. */
@@ -2676,7 +2681,12 @@ function buildParams(
 	applyOpenAIChatCompletionsPromptCachePolicy(params, model, options);
 
 	return {
-		params,
+		// OpenAI refuses the whole request when one string is over its length limit: fit the finished request.
+		// Stored history keeps the whole text; every provider on this route gets OpenAI's limits unless
+		// `stringLimits` says otherwise.
+		params: fitOpenAIRequestStrings(params, options?.stringLimits ?? OPENAI_STRING_LIMITS, {
+			encryptedReasoningTraces: compat.encryptedReasoningTrace === true,
+		}),
 		toolStrictMode,
 		strictToolsApplied,
 		reasoningEffortFallbackAllowed: finalPolicy.reasoning.disableReason !== "tools",

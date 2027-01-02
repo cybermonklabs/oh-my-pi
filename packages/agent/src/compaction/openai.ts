@@ -63,7 +63,11 @@ import {
 } from "@oh-my-pi/pi-ai/utils";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
-import { compactOversizedFunctionCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import {
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimits,
+} from "@oh-my-pi/pi-ai/utils/openai-string-limits";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, getCodexAccountId } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -1144,6 +1148,8 @@ export async function requestOpenAiRemoteCompaction(
 		beforeDispatch?: () => void | Promise<void>;
 		/** See `SummaryOptions.onRemoteAnswer`. */
 		onAnswer?: (part: "headers" | "content") => void;
+		/** See `SummaryOptions.stringLimits`. */
+		stringLimits?: OpenAIStringLimits;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = withOpenAIVendorBaseUrl(model);
@@ -1154,12 +1160,32 @@ export async function requestOpenAiRemoteCompaction(
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
-	// Budget the same argument text the endpoint receives.
+	// Same cache identity as the V2 request: the resolved id prefers the
+	// explicit prompt-cache key and falls back to the session id, all
+	// retention-gated by getOpenAIPromptCacheKey (PI_CACHE_RETENTION=none
+	// resolves to nothing here, which then also drops the affinity below).
+	const cacheOptions = { sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey };
+	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
+	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
+	const isCodexResponses =
+		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
+	const shaped: OpenAiRemoteCompactionRequest = {
+		model: requestModel,
+		input: compactInput,
+		instructions,
+		...(promptCacheSessionId ? { prompt_cache_key: promptCacheSessionId } : {}),
+	};
+	// codex-rs routes `/responses/compact` through `build_responses_request`:
+	// instructions always ride as a leading input item.
+	if (isCodexResponses) moveCodexInstructionsToInput(shaped);
+	// OpenAI refuses the whole request when one string is over its length limit. Fit each string in the role the
+	// endpoint reads it in, and budget the same strings. What the endpoint returns is kept as it returns it.
+	const fitted = fitOpenAIRequestStrings(shaped, opts?.stringLimits ?? OPENAI_STRING_LIMITS);
 	const trimmed = trimRemoteCompactionInputToContextWindow(
-		compactOversizedFunctionCallArguments(compactInput),
+		fitted.input,
 		new Tokenizer(model),
 		model.contextWindow,
-		instructions,
+		fitted.instructions,
 		undefined,
 		{ rewriteOutputs: opts?.rewriteOutputs },
 	);
@@ -1174,24 +1200,13 @@ export async function requestOpenAiRemoteCompaction(
 		});
 	}
 	assertRemoteCompactionInputFits(trimmed, model);
-	// Same cache identity as the V2 request: the resolved id prefers the
-	// explicit prompt-cache key and falls back to the session id, all
-	// retention-gated by getOpenAIPromptCacheKey (PI_CACHE_RETENTION=none
-	// resolves to nothing here, which then also drops the affinity below).
-	const cacheOptions = { sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey };
-	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
 	const request: OpenAiRemoteCompactionRequest = {
-		model: requestModel,
-		// Preserve the native transcript. The only rewrites above shorten oversized trailing tool
-		// outputs and remove JSON whitespace from oversized function-call arguments, so the request
-		// shrinks without losing assistant turns, reasoning, argument values or call/result pairing.
+		...fitted,
+		// Preserve the native transcript. The only rewrites above shorten oversized trailing tool outputs,
+		// remove JSON whitespace from oversized function-call arguments, and shorten a string OpenAI refuses
+		// for its length, so the request shrinks without losing assistant turns, reasoning or call/result pairing.
 		input: trimmed.input,
-		instructions,
-		...(promptCacheSessionId ? { prompt_cache_key: promptCacheSessionId } : {}),
 	};
-	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
-	const isCodexResponses =
-		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
 	const headers: Record<string, string> = isAzureOpenAiResponses
 		? {
 				"content-type": "application/json",
@@ -1249,10 +1264,8 @@ export async function requestOpenAiRemoteCompaction(
 				includeInstallationHeader: true,
 			}).headers,
 		);
-		// codex-rs routes `/responses/compact` through `build_responses_request`:
-		// instructions always ride as a leading input item, and a Responses Lite
-		// session additionally takes the Lite rewrite and marker header.
-		moveCodexInstructionsToInput(request);
+		// The instructions already ride as a leading input item (above); a Responses Lite session additionally
+		// takes the Lite rewrite and marker header.
 		if (responsesLite) {
 			applyCodexResponsesLiteShape(request);
 			request.reasoning = {
@@ -1352,6 +1365,8 @@ export async function requestRemoteCompaction(
 		beforeDispatch?: () => void | Promise<void>;
 		/** See `SummaryOptions.onRemoteAnswer`. */
 		onAnswer?: (part: "headers" | "content") => void;
+		/** Chat Completions only; see `SummaryOptions.stringLimits`. */
+		stringLimits?: OpenAIStringLimits;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1372,16 +1387,20 @@ export async function requestRemoteCompaction(
 		}
 	}
 
+	// A Chat Completions server refuses the whole request when one string is over its length limit.
 	let body: unknown = isChatCompletions
-		? {
-				model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
-				messages: [
-					{ role: "system", content: request.systemPrompt },
-					{ role: "user", content: request.prompt },
-				],
-				stream: false,
-				max_tokens: request.maxTokens,
-			}
+		? fitOpenAIRequestStrings(
+				{
+					model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
+					messages: [
+						{ role: "system", content: request.systemPrompt },
+						{ role: "user", content: request.prompt },
+					],
+					stream: false,
+					max_tokens: request.maxTokens,
+				},
+				opts?.stringLimits ?? OPENAI_STRING_LIMITS,
+			)
 		: { systemPrompt: request.systemPrompt, prompt: request.prompt, maxTokens: request.maxTokens };
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;

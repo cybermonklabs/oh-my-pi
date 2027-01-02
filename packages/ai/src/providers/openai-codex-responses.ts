@@ -27,10 +27,11 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
 import {
-	compactOversizedFunctionCallArguments,
-	parseToolCallArguments,
-	replayableToolCallArguments,
-} from "../utils/tool-call-arguments";
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimitsOptions,
+} from "../utils/openai-string-limits";
+import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	Api,
@@ -206,7 +207,7 @@ import {
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
-export interface OpenAICodexResponsesOptions extends StreamOptions {
+export interface OpenAICodexResponsesOptions extends StreamOptions, OpenAIStringLimitsOptions {
 	reasoning?: CodexRequestOptions["reasoningEffort"];
 	/**
 	 * Run with the least reasoning the model allows; takes precedence over
@@ -1685,8 +1686,9 @@ async function buildCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
-	if (body.input) body.input = compactOversizedFunctionCallArguments(body.input);
-	return body;
+	// OpenAI refuses the whole request when one string is over its length limit: fit the finished request,
+	// instructions and developer messages included. Stored history keeps the whole text.
+	return fitOpenAIRequestStrings(body, options?.stringLimits ?? OPENAI_STRING_LIMITS);
 }
 
 /**
@@ -2684,10 +2686,16 @@ class CodexStreamProcessor {
 			return;
 		}
 		this.#steerConnection = connection;
+		const stringLimits = this.options?.stringLimits ?? OPENAI_STRING_LIMITS;
 		this.#steerPump = new CodexSteerPump(
 			source,
 			connection,
-			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+			messages => {
+				const input = toSteerInputItems(convertMessages(this.model, { messages: [...messages] }));
+				// Steering is sent, and recorded once accepted, as the request builder fits the same messages,
+				// so the next request's replay lines up with it.
+				return input && fitOpenAIRequestStrings(input, stringLimits);
+			},
 			this.options?.beforeDispatch,
 		);
 		this.#steerPump.start(responseId);

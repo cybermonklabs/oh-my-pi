@@ -47,6 +47,11 @@ import { wrapLeakedThinkingStream } from "../utils/leaked-thinking-stream";
 import { replyCallGrammar } from "../utils/stream-markup-healing";
 import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
+import {
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimitsOptions,
+} from "../utils/openai-string-limits";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
@@ -176,7 +181,7 @@ import {
 } from "./assistant-stream";
 
 // OpenAI Responses-specific options
-export interface OpenAIResponsesOptions extends StreamOptions {
+export interface OpenAIResponsesOptions extends StreamOptions, OpenAIStringLimitsOptions {
 	/**
 	 * Prefer WebSocket response.create on the standard /responses endpoint.
 	 * Disabled unless this option or model.preferWebsockets is true; either
@@ -2260,7 +2265,9 @@ export function buildParams(
 	}
 
 	return {
-		params,
+		// OpenAI refuses the whole request when one string is over its length limit: fit the finished request,
+		// system prompt and carried tools included. Stored history keeps the whole text.
+		params: fitOpenAIRequestStrings(params, options?.stringLimits ?? OPENAI_STRING_LIMITS),
 		trailingScaffoldingItems,
 		strictToolsApplied,
 		toolNamesByWire: wireToolNames,

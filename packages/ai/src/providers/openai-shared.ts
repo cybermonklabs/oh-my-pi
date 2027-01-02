@@ -42,11 +42,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
-import {
-	compactOversizedFunctionCallArguments,
-	parseToolCallArguments,
-	replayableToolCallArguments,
-} from "../utils/tool-call-arguments";
+import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
 import {
 	type Api,
 	type AssistantMessage,
@@ -2945,8 +2941,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.model.compat.wrapToolResultJson;
 	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs, wrapToolResultJson);
 	const hoisted = hoistInterleavedResponsesToolBatchMessages(withRepairedCalls);
-	// Harmony escaping runs after the replay cap check and can lengthen `arguments`; cap the text sent.
-	return compactOversizedFunctionCallArguments(stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted));
+	// The request builders fit the strings of the finished request to the provider's length limits.
+	return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted);
 }
 
 type ResponsesReplayAssistantMessage = Omit<ResponseOutputMessage, "id"> & { id?: string };

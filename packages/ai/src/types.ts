@@ -984,6 +984,8 @@ export interface StreamOptions {
 	 * Return undefined to keep the payload unchanged.
 	 * A pre-send standard Responses WS fallback rebuilds the HTTP candidate and
 	 * invokes this hook again. WS connection-local delta shaping follows it.
+	 * The OpenAI request builders fit each string to OpenAI's length limits (`stringLimits`)
+	 * before this hook; a payload it returns is not fitted again, so its strings are the caller's to fit.
 	 */
 	onPayload?: (
 		payload: unknown,

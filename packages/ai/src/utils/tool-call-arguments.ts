@@ -24,8 +24,37 @@ export function parseToolCallArguments(json: string | undefined): ToolCall["argu
 	}
 }
 
-/** Max `function_call.arguments` length OpenAI accepts on replay; larger valid JSON is compacted on replay. */
+/**
+ * Max `function_call.arguments` length OpenAI accepts on replay; larger valid JSON is compacted on replay, and
+ * the request builders shorten what is still over it (`fitOpenAIRequestStrings`).
+ */
 export const REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH = 1_048_576;
+
+/** Code points in `text` from `start` to `end`; a surrogate pair cut by `end` counts its high half. */
+export function codePointCount(text: string, start = 0, end = text.length): number {
+	let count = 0;
+	for (let position = start; position < end; position++) {
+		const code = text.charCodeAt(position);
+		if (code >= 0xd800 && code <= 0xdbff && position + 1 < end) {
+			const next = text.charCodeAt(position + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) position++;
+		}
+		count++;
+	}
+	return count;
+}
+
+/**
+ * Whether `text` is longer than the replay cap. The provider counts code points, so text of exactly the cap in code
+ * points is at the cap even when astral characters make it longer in UTF-16 units.
+ */
+export function isOverReplayCap(text: string): boolean {
+	// A string has at most as many code points as UTF-16 units.
+	return (
+		text.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH &&
+		codePointCount(text) > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH
+	);
+}
 
 /**
  * Drop JSON whitespace outside string literals, preserving every other byte verbatim.
@@ -66,29 +95,6 @@ export function compactJsonWhitespaceOutsideStrings(json: string): string {
 	return result + json.slice(segmentStart);
 }
 
-/** Compact the wire copy of oversized function calls without changing stored history. */
-export function compactOversizedFunctionCallArguments<T extends { type?: unknown; arguments?: unknown }>(
-	items: T[],
-): T[] {
-	let compacted: T[] | undefined;
-	for (let index = 0; index < items.length; index++) {
-		const item = items[index]!;
-		if (item.type !== "function_call") continue;
-		const raw = item.arguments;
-		if (typeof raw !== "string" || raw.length <= REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH) continue;
-		try {
-			JSON.parse(raw);
-		} catch {
-			continue;
-		}
-		const args = compactJsonWhitespaceOutsideStrings(raw);
-		if (args.length === raw.length) continue;
-		compacted ??= items.slice();
-		compacted[index] = { ...item, arguments: args };
-	}
-	return compacted ?? items;
-}
-
 /**
  * Native Responses `function_call.arguments` to persist for replay.
  *
@@ -96,7 +102,8 @@ export function compactOversizedFunctionCallArguments<T extends { type?: unknown
  * repaired value; replay must carry what was executed (#14155), not the {@link invalidToolCallArguments}
  * diagnostic it substitutes for stored arguments that do not parse (#15568).
  * Returns `raw` when it already parses within the replay cap or the arguments were unrepairable, the
- * lexically compacted `raw` when valid `raw` exceeds the cap, else the executed arguments.
+ * lexically compacted `raw` when valid `raw` exceeds the cap, else the executed arguments. Stored text is
+ * never truncated; a request shortens its own copy of text still over the cap.
  */
 export function replayableToolCallArguments(raw: string, executed: ToolCall["arguments"]): string {
 	try {
@@ -104,8 +111,8 @@ export function replayableToolCallArguments(raw: string, executed: ToolCall["arg
 		// Replaying >1MiB of insignificant whitespace trips `string_above_max_length` (#22900).
 		// Compact lexically, never by re-serializing `executed`: re-serialization rewrites number
 		// literals, key order, and duplicate keys. Content still over the cap after compaction is
-		// returned as-is (no truncation), matching the previous over-cap behaviour.
-		return raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? compactJsonWhitespaceOutsideStrings(raw) : raw;
+		// stored as-is; the request builders shorten the copy they send.
+		return isOverReplayCap(raw) ? compactJsonWhitespaceOutsideStrings(raw) : raw;
 	} catch {
 		return executed && typeof executed === "object" && "__parseError" in executed ? raw : JSON.stringify(executed);
 	}

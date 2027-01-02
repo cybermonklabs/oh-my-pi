@@ -36,6 +36,11 @@ import {
 	type OpenAIWirePrefix,
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import {
+	fitOpenAIRequestStrings,
+	OPENAI_STRING_LIMITS,
+	type OpenAIStringLimits,
+} from "@oh-my-pi/pi-ai/utils/openai-string-limits";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -89,7 +94,7 @@ export interface CompactionV2Request {
 	readonly prefix: OpenAIWirePrefix;
 	/** Resolved once at request construction so body shape, headers, and WS pool key always agree. */
 	readonly responsesLite: boolean;
-	/** Serialized user-written turns to keep next to the compaction item; defaults to `prefix.input`. */
+	/** Serialized user-written turns to keep next to the compaction item; defaults to the body's input, unfitted. */
 	retainedUserItems: readonly unknown[];
 	retainedMessageBudget: number;
 	sessionId?: string;
@@ -271,6 +276,7 @@ export function buildCompactionV2Request(
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
+		stringLimits?: OpenAIStringLimits;
 	},
 ): CompactionV2Request {
 	const body: OpenAICodexCompactionBody = { ...turnBody };
@@ -293,7 +299,11 @@ export function buildCompactionV2Request(
 	return buildCompactionV2RequestFromBody(model, body, { ...options, responsesLite });
 }
 
-/** Wrap a body built by the normal serializer into a frozen prefix snapshot for V2 compaction transport. */
+/**
+ * Wrap a body built by the normal serializer into a frozen prefix snapshot for V2 compaction transport. The body
+ * is in its final shape here, instructions in the role they are sent in, so each string over OpenAI's length
+ * limits (`stringLimits`) is fitted here, before the input is budgeted.
+ */
 export function buildCompactionV2RequestFromBody(
 	model: Model,
 	body: OpenAICodexCompactionBody,
@@ -304,15 +314,21 @@ export function buildCompactionV2RequestFromBody(
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 		responsesLite?: boolean;
+		stringLimits?: OpenAIStringLimits;
 	},
 ): CompactionV2Request {
 	const input = Array.isArray(body.input) ? body.input : [];
-	const resolvedBody: OpenAICodexCompactionBody = { ...body, model: resolveCompactionV2Model(model), input };
+	const resolvedBody = fitOpenAIRequestStrings<OpenAICodexCompactionBody>(
+		{ ...body, model: resolveCompactionV2Model(model), input },
+		options?.stringLimits ?? OPENAI_STRING_LIMITS,
+	);
 	const prefix = freezeOpenAIWirePrefix(resolvedBody);
 	return {
 		prefix,
 		responsesLite: options?.responsesLite ?? compactionUsesResponsesLite(model),
-		retainedUserItems: options?.retainedUserItems ?? prefix.input,
+		// Retained items are stored history: by default the caller's input, whole and frozen as the prefix is, not the
+		// fitted wire copy.
+		retainedUserItems: options?.retainedUserItems ?? Object.freeze(input),
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
