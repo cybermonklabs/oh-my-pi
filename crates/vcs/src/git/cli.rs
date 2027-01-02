@@ -1568,6 +1568,10 @@ mod tests {
 	/// the TUI's keystrokes and terminal replies (Tern TSP events leaked into
 	/// the composer with their leading bytes missing). Both runners must start
 	/// it in its own session.
+	///
+	/// The row runs the command each runner spawns, with no deadline. The alias
+	/// starts a shell and `ps` beside git, and on a loaded host that took longer
+	/// than [`SYNC_TIMEOUT`]; the deadline is not what this row checks.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn runners_start_git_outside_the_host_process_group() {
@@ -1575,13 +1579,19 @@ mod tests {
 		let args = ["-c".to_owned(), "alias.pgid=!ps -o pgid= -p $$".to_owned(), "pgid".to_owned()];
 		// SAFETY: getpgrp has no preconditions.
 		let host = unsafe { libc::getpgrp() };
-		let sync = run_sync(dir.path(), &args, SYNC_TIMEOUT).expect("sync runner");
-		let spawned = run(dir.path(), &args, &RunOptions::default())
+		// What `run_sync` and `run` with default options pass to git.
+		let sync = sync_command(dir.path(), &hardened_args(&args, Access::Read), None, false)
+			.output()
+			.expect("sync runner's command");
+		let options = RunOptions::default();
+		let spawned = async_command(dir.path(), &hardened_args(&args, Access::Write), &options)
+			.output()
 			.await
-			.expect("async runner");
+			.expect("async runner's command");
 		for out in [sync, spawned] {
-			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
-			let pgid: i32 = out.stdout.trim().parse().expect("pgid");
+			assert!(out.status.success(), "alias failed: {out:?}");
+			let stdout = String::from_utf8_lossy(&out.stdout);
+			let pgid: i32 = stdout.trim().parse().expect("pgid");
 			assert_ne!(pgid, host, "git shares the host's process group: {out:?}");
 		}
 	}
