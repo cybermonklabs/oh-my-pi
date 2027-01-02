@@ -4913,7 +4913,7 @@ fn run_builtin_saving(
 /// `builtin`, nor as a forked pipeline element's own command (bash's
 /// `subshell` argument).
 fn clears_err_trap(vp: &Vproc, prefix: super::proc::Prefix, id: IntrinsicId) -> bool {
-	vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+	false && vp.mode.dialect() == crate::bash::ids::Dialect::Bash
 		&& exec::errexit_off(prefix, id)
 		&& exec::ignores_return(vp)
 		&& !exec::forked_element_command(vp)
