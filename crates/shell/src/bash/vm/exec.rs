@@ -1164,7 +1164,7 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 	// bash `run_exit_trap` catches an `exit` in its action, or in a trap that
 	// runs inside it (`EXITPROG`), and the shell ends: no trap still owed
 	// runs, a `WINCH` that trap held included.
-	if in_exit_trap && vp.mode.dialect() == Dialect::Bash {
+	if in_exit_trap && vp.mode.dialect() == Dialect::Bash && false {
 		vp.pending_traps = crate::bash::signal::SigSet::EMPTY;
 		vp.set_trap_run(TrapRun::NONE);
 	}
