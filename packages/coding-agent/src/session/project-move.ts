@@ -517,6 +517,11 @@ export interface ProjectMoveOptions {
 	virtual?: boolean;
 	/** Config overlays, absolute, that a launch gets with `--config` (`omp mv --config`), read by the storage check. */
 	configFiles?: readonly string[];
+	/**
+	 * Move SQL rows that older omp builds stored without a host scope as this host's (`omp mv --attest-unscoped`).
+	 * Without it such rows refuse the move.
+	 */
+	attestUnscoped?: boolean;
 }
 
 /** Move a directory and its current profile's local OMP session state without rewriting conversation text. */

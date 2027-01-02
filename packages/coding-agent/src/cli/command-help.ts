@@ -127,8 +127,12 @@ export const pluginHelp = { description: "Manage plugins (install, uninstall, li
 /** Help shared by the command registry and `omp mv --help`. */
 export const mvHelp = {
 	description:
-		"Move a folder and its OMP sessions, prompt history, and recaps; refuses, before it changes anything, when a session started under the folder may be kept in a SQL store, which this build cannot move",
-} satisfies CommandMetadata;
+		"Move a folder and its OMP sessions, SQL-stored ones included, prompt history, and recaps. Writers that skip admission (older omp builds, stores with claims: false) are not paused: a session one of them creates under the project while the move runs stays at the old directory, and rows it writes need --attest-unscoped later.",
+	attestUnscoped:
+		"Move sessions that older omp builds stored without a host scope as this host's. Use it only once every omp writing this profile runs this build or later; a false attestation moves another host's closed sessions away from it.",
+	recover:
+		"Finish or undo an interrupted project move of this profile: reads the move's record, reports each step, and resumes the paused writers when the move is whole",
+} satisfies CommandMetadata & { attestUnscoped: string; recover: string };
 
 export const playHelp = {
 	description: "Replay a /record session recording in the terminal (space pauses, q quits)",

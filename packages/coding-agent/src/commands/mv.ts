@@ -11,11 +11,10 @@ export default class Move extends Command {
 	static description = mvHelp.description;
 
 	static args = {
-		source: Args.string({ description: "Directory to move; the daemon pauses its session writers", required: true }),
+		source: Args.string({ description: "Directory to move; the daemon pauses its session writers" }),
 		destination: Args.string({
 			description:
 				"New path (must not exist); on another filesystem the folder is copied, then the original deleted",
-			required: true,
 		}),
 	};
 
@@ -28,13 +27,25 @@ export default class Move extends Command {
 				"A config.yml-style overlay the project's sessions were started with (repeatable; relative to the current directory), read to tell where they are kept",
 			multiple: true,
 		}),
+		"attest-unscoped": Flags.boolean({ description: mvHelp.attestUnscoped }),
+		recover: Flags.boolean({ description: mvHelp.recover }),
 	};
 
-	static examples = ["omp mv ~/src/old-name ~/src/new-name", "omp mv --virtual ~/src/old-name ~/src/new-name"];
+	static examples = [
+		"omp mv ~/src/old-name ~/src/new-name",
+		"omp mv --virtual ~/src/old-name ~/src/new-name",
+		"omp mv --recover",
+	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Move);
 		const { source, destination } = args;
+		if (flags.recover) {
+			if (source !== undefined || destination !== undefined) {
+				throw new CliUsageError("Usage: omp mv --recover (it takes no source or destination)");
+			}
+			throw new CliUsageError("omp mv --recover is not available in this build");
+		}
 		if (source === undefined || destination === undefined) {
 			throw new CliUsageError("Usage: omp mv <source> <destination>");
 		}
@@ -42,6 +53,7 @@ export default class Move extends Command {
 		try {
 			moved = await moveProject(source, destination, {
 				virtual: flags.virtual ?? false,
+				attestUnscoped: flags["attest-unscoped"] ?? false,
 				// Like SOURCE and DESTINATION, a relative overlay path names a file from here.
 				configFiles: (flags.config ?? []).map(file => path.resolve(expandTilde(file))),
 			});
