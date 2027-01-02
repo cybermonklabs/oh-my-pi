@@ -20,6 +20,7 @@
 //! (only reachable via `Rcopy`) it walks both trees, using `(size, mtime)` as a
 //! cheap short-circuit before doing a content diff.
 
+#![cfg_attr(unix, feature(process_setsid))]
 #![cfg_attr(
 	not(any(target_os = "macos", target_os = "linux", windows)),
 	allow(unused_imports, dead_code, reason = "platform without an isolation backend")
