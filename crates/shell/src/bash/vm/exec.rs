@@ -5349,7 +5349,7 @@ pub(super) fn zsh_defined_body(
 ) -> Option<Unit> {
 	use super::{callstack, zsh::specials};
 	if !vp.calls.iter().any(|c| {
-		matches!(c.kind, callstack::CallKind::Eval { .. } | callstack::CallKind::Trap { .. })
+		matches!(c.kind, callstack::CallKind::Eval { .. })
 	}) {
 		return None;
 	}
