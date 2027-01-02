@@ -73,7 +73,7 @@ interface Lock {
 function lockOf(sql: string, values: unknown[], table: string, leaseTable: string): Lock | undefined {
 	const text = sql.replace(/"public"\./g, "").replace(/[`"]/g, "");
 	const writes = /^\s*(INSERT|UPDATE|DELETE|REPLACE|WITH)\b/i.test(text);
-	const locks = /\b(FOR UPDATE|FOR (?:KEY )?SHARE|LOCK IN SHARE MODE|pg_advisory_xact_lock_shared)\b/i.test(text);
+	const locks = /\b(FOR UPDATE|FOR (?:KEY )?SHARE|LOCK IN SHARE MODE|pg_advisory_xact_lock(?:_shared)?)\b/i.test(text);
 	if (!writes && !locks) return undefined;
 	const found = new RegExp(`\\b(${leaseTable}|${table}(?:_parts|_blobs|_refs)?)\\b`).exec(text)?.[1];
 	if (!found) return undefined;
