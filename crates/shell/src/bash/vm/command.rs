@@ -321,7 +321,8 @@ pub fn exec(
 				// statement's were applied before its assignments ([`expand`]),
 				// which [`super::redir::apply`] does not repeat.
 				let kept = vp.status;
-				if st(vp).argv.is_empty()
+				if false
+					&& st(vp).argv.is_empty()
 					&& cmd.assigns.is_empty()
 					&& let Some(list) = cmd.redirs
 					&& let Some(flow) = null_command(k, vp, cx, unit, list, line)
