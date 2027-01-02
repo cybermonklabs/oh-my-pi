@@ -816,6 +816,7 @@ pub fn asklist(zw: &mut Zw<'_, '_>, k: K<i32>) -> WResult {
 	let e = ListEnv::of(zw);
 	let usezle = zw.isset(ZshOpt::Zle);
 	let flow = zw.isset(ZshOpt::Flowcontrol);
+	let frozen = crate::bash::vm::jobctl::tty_frozen(zw.cx.store, zw.vp);
 	let mut pr = Pr::new(zw);
 	let d = &mut zw.zle.display;
 	d.showinglist = 0;
@@ -832,7 +833,7 @@ pub fn asklist(zw: &mut Zw<'_, '_>, k: K<i32>) -> WResult {
 			|| (max == 0 && ld.nlines >= e.lines))
 	{
 		if let Some(t) = zw.zle.tty.as_mut() {
-			t.zsetterm(zw.k, zw.cx, flow);
+			t.zsetterm(zw.k, zw.cx, flow, frozen);
 		}
 		let q = if ld.nlist > 0 {
 			format!("zsh: do you wish to see all {} possibilities ({} lines)? ", ld.nlist, ld.nlines)

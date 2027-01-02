@@ -22,7 +22,7 @@ use super::{
 	proc::{
 		AssignValue, Awaited, BangStage, BusySpawn, CommandName, DeferPhase, ExecAs, ExecState,
 		Frame, FrameKind, JobLookup, JobState, Live, PathSearch, PendingWrite, Prefix, Probe,
-		ProbeResult, Scratch, Slot, Stage, Target, Transfer, Vproc,
+		ProbeResult, Scratch, ScriptKind, Slot, Stage, Target, Transfer, Vproc,
 	},
 	state::{self, Level, Scope, Var, VarMap},
 	xtrace,
@@ -568,6 +568,9 @@ pub fn exec(
 			Stage::Dispatch => {
 				if matches!(st(vp).target, Some(Target::Intrinsic(_))) {
 					catch_builtin(vp);
+				}
+				if vp.rare.is_some() && unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+					exec::zsh_close_redir_procsubs(vp);
 				}
 				// A builtin, task or external runs: what follows reads the
 				// clock again (a function's `FuncEnter` shares the call's).
@@ -1124,6 +1127,8 @@ fn expand(
 			argv[at as usize] = text;
 		}
 		scratch(vp).spare_words = pool;
+		let files =
+			unit.mode.dialect() == crate::bash::ids::Dialect::Zsh && super::killed::zsh_files(vp);
 		let s = st(vp);
 		s.argv = argv;
 		s.compound = compound;
@@ -1131,6 +1136,7 @@ fn expand(
 		s.keywords = keywords;
 		s.arrayref = arrayref;
 		s.expanded = true;
+		s.no_fork = s.no_fork.with_arg_files(files);
 	}
 	if !st(vp).globs.is_empty() {
 		// Directory walks: `CmdExpanded` reads the clock after them.
@@ -3052,7 +3058,16 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// Known before the spawn: a signal can come while it is in flight.
 			let in_place = super::killed::in_place(k, cx, vp, op);
 			let subshell_exec = super::killed::subshell_exec(k, cx, vp, op);
-			st(vp).no_fork = super::proc::NoFork::new(in_place, subshell_exec);
+			let arg_files = st(vp).no_fork.arg_files();
+			st(vp).no_fork =
+				super::proc::NoFork::new(in_place, subshell_exec).with_arg_files(arg_files);
+			// zsh runs a fork's last command, an external, with `exec`
+			// ([`super::killed::zsh_fork_exec`]): the program's status is the
+			// fork's, not that of a fork made while the shell exits or an
+			// `exit` is pending (`_realexit`).
+			if super::killed::zsh_fork_exec(k, cx, vp, op, None, arg_files) {
+				super::zsh::zexit::exec_ends_fork(vp);
+			}
 			// bash forks the program (`stop_pipeline` first deletes the
 			// finished jobs reported, `jobs.c:572`, and makes it a job) unless
 			// it runs it with `exec` in its own process. A spawn tried again
@@ -3624,7 +3639,8 @@ fn call_function(
 	s.stage = Stage::Await;
 	let trace_once = attrs.contains(Attrs::ZSH_TRACE_ONCE);
 	let callee = Callee { name, body, mode, sticky, file, traced, trace_once, warn_nested };
-	let call = Call { args, vars, line, node: op.node, depth, argzero: None };
+	let call =
+		Call { args, vars, line, node: op.node, depth, argzero: None, dollar0: None, command: true };
 	// bash's `this_command_name` names the function while its commands
 	// expand their words, until one of them ends.
 	vp.command_name = Some(CommandName::Function);
@@ -3716,7 +3732,10 @@ fn autoload(
 				FpFound::Dump(dump) => super::builtins::zsh_zcompile::word_code_only(&dump),
 				_ => Diag::Usage { msg: format!("{name}: function definition file not found").into() },
 			};
-			k.diag(cx, vp, line, d);
+			match direct_stub_caller(vp, &name) {
+				Some(host) => diag_as_caller(k, cx, vp, host, d),
+				None => k.diag(cx, vp, line, d),
+			}
 			let s = st(vp);
 			s.status = 1;
 			s.stage = Stage::Output;
@@ -3828,7 +3847,8 @@ fn ksh_autoload(
 		trace_once: attrs.contains(Attrs::ZSH_TRACE_ONCE),
 		warn_nested: attrs.contains(Attrs::ZSH_WARN_NESTED),
 	};
-	let call = Call { args, vars, line, node: op.node, depth, argzero: None };
+	let call =
+		Call { args, vars, line, node: op.node, depth, argzero: None, dollar0: None, command: true };
 	let flow = push_call(k, vp, cx, callee, call);
 	mark_autoload_call(vp, matches!(flow, Flow::Call));
 	Some(flow)
@@ -4260,6 +4280,12 @@ struct Call {
 	/// Its `$0` when not the function's name (a zsh math function's
 	/// name, zsh `callmathfunc`).
 	argzero: Option<BString>,
+	/// Its `$0` under FUNCTION_ARGZERO alone, the name staying the
+	/// function's elsewhere ([`crate::bash::store::ZshScope::argzero`]).
+	dollar0: Option<BString>,
+	/// Run as a command (zsh `execshfunc`), not called directly as zsh's
+	/// traps, hooks and `command_not_found_handler` are (`doshfunc`).
+	command: bool,
 }
 
 /// Push a function frame with its scope (positional parameters, prefix
@@ -4267,7 +4293,12 @@ struct Call {
 /// `doshfunc`: options, sticky emulation, trap scope).
 fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, call: Call) -> Flow {
 	let Callee { name, body, mode, sticky, file, traced, trace_once, warn_nested } = callee;
-	let Call { args, vars, line, node, depth, argzero } = call;
+	let Call { args, vars, line, node, depth, argzero, dollar0, command } = call;
+	// zsh `execshfunc` puts the trace output back on standard error
+	// (exec.c:5485), after the call's own trace line.
+	if command && let Some(base) = vp.frames.first_mut() {
+		base.err.set_xtrerr_closed(false);
+	}
 	let zsh_body = body.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let entry_line = super::callstack::body_line(&body);
 	let mut frame = Frame::new(Some(body), 0, FrameKind::Function {
@@ -4297,7 +4328,7 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	// what the return restores goes with the scope; before `FuncEnter`,
 	// which reports the callee's mode. A bash function called from bash
 	// code without a sticky emulation switches nothing.
-	let zsh = if mode.dialect() == crate::bash::ids::Dialect::Bash
+	let mut zsh = if mode.dialect() == crate::bash::ids::Dialect::Bash
 		&& vp.mode.dialect() == crate::bash::ids::Dialect::Bash
 		&& sticky.is_none()
 	{
@@ -4320,6 +4351,9 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 		&& let FrameKind::Function { zsh: call, .. } = &mut frame.kind
 	{
 		*call = true;
+	}
+	if let Some(z) = zsh.as_mut() {
+		z.argzero = dollar0;
 	}
 	// The name and arguments borrowed before they move into the scope: no
 	// copy per call. At the calling command's node, so before the body's
@@ -4571,7 +4605,16 @@ pub fn call_anon(
 		warn_nested: false,
 	};
 	let depth = call_depth(vp);
-	let call = Call { args, vars: VarMap::default(), line, node: op.node, depth, argzero: None };
+	let call = Call {
+		args,
+		vars: VarMap::default(),
+		line,
+		node: op.node,
+		depth,
+		argzero: None,
+		dollar0: None,
+		command: true,
+	};
 	push_call(k, vp, cx, callee, call)
 }
 
@@ -4640,14 +4683,17 @@ pub fn start_math_call(
 		node: 0,
 		depth,
 		argzero: Some(call.argzero.clone()),
+		dollar0: None,
+		command: false,
 	};
 	push_call(k, vp, cx, callee, call)
 }
 
 /// Call the function `rec` (a [`Record::Func`]) as `name` with `args`
 /// outside any command: a zsh function trap (`TRAPZERR`, `TRAPEXIT`, …,
-/// zsh `dotrapargs`) on top of its trap frame. `false` when its body is
-/// lost or the call could not start.
+/// zsh `dotrapargs`) on top of its trap frame, the not-found hook
+/// ([`not_found_hook`]). `dollar0`: its `$0` under FUNCTION_ARGZERO when
+/// not `name`. `false` when its body is lost or the call could not start.
 pub fn call_record(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -4656,6 +4702,7 @@ pub fn call_record(
 	rec: &Record,
 	args: Vec<BString>,
 	line: u32,
+	dollar0: Option<BString>,
 ) -> bool {
 	let Record::Func { unit, mode, sticky, file, attrs, .. } = rec else {
 		return false;
@@ -4663,8 +4710,7 @@ pub fn call_record(
 	let body = if attrs.contains(Attrs::ZSH_UNDEFINED) {
 		// An autoload stub's body is zsh's `builtin autoload -X`: it loads
 		// the definition from `$fpath` and runs it with the stub's arguments.
-		let mut src = name.to_vec();
-		src.extend_from_slice(b" () {\n\tbuiltin autoload -X\n}\n");
+		let src = stub_source(&name);
 		let Some(f) = ir::function_from_source(&src, *mode, crate::bash::syntax::Features::ZSH)
 		else {
 			return false;
@@ -4693,8 +4739,61 @@ pub fn call_record(
 		warn_nested: attrs.contains(Attrs::ZSH_WARN_NESTED),
 	};
 	let depth = call_depth(vp);
-	let call = Call { args, vars: VarMap::default(), line, node: 0, depth, argzero: None };
+	let call = Call {
+		args,
+		vars: VarMap::default(),
+		line,
+		node: 0,
+		depth,
+		argzero: None,
+		dollar0,
+		command: false,
+	};
 	matches!(push_call(k, vp, cx, callee, call), Flow::Call)
+}
+
+/// The definition [`call_record`] runs for an autoload stub `name`.
+fn stub_source(name: &[u8]) -> Vec<u8> {
+	let mut src = name.to_vec();
+	src.extend_from_slice(b" () {\n\tbuiltin autoload -X\n}\n");
+	src
+}
+
+/// zsh `doshfunc` of an autoload stub keeps the caller's `scriptname`, and
+/// `execautofn` loads it with no `eval` (exec.c:5529, 5780): when `vp`
+/// runs the `NAME "$@"` that the body of [`call_record`]'s stub `name`
+/// evaluates for a direct call (a function trap, the not-found hook), the
+/// index of the empty frame that made the call.
+fn direct_stub_caller(vp: &Vproc, name: &[u8]) -> Option<usize> {
+	let [.., host, func, top] = vp.frames.as_slice() else {
+		return None;
+	};
+	let eval = matches!(top.kind, FrameKind::Script { what: ScriptKind::Eval, .. });
+	// A function unit's source is its definition's command, without the
+	// newline after it.
+	let stub = matches!(&func.kind, FrameKind::Function { name: f, .. } if f.as_slice() == name)
+		&& func
+			.unit
+			.as_ref()
+			.is_some_and(|u| u.source.trim_ascii_end() == stub_source(name).trim_ascii_end());
+	let direct = matches!(
+		&host.kind,
+		FrameKind::Script { src, pos, stdin: false, what: ScriptKind::Trap { .. } | ScriptKind::Hook, .. }
+			if src.is_empty() && pos.0 == 0
+	);
+	(eval && stub && direct).then(|| vp.frames.len() - 3)
+}
+
+/// Report `d` as the empty frame `host` that made a direct call
+/// ([`direct_stub_caller`]): under its site, at its line.
+fn diag_as_caller(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, host: usize, d: Diag) {
+	let line = match &vp.frames[host].kind {
+		FrameKind::Script { pos, .. } => pos.1,
+		_ => 0,
+	};
+	let above = vp.frames.split_off(host + 1);
+	k.diag(cx, vp, line, d);
+	vp.frames.extend(above);
 }
 
 /// Input parts one step of a builtin answers before it gives the turn
@@ -5709,6 +5808,16 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				match event {
 					Poll::Ready(ProcEvent::Exited(status)) => break Some(status),
 					Poll::Ready(change) => {
+						// zsh's forked shell continues its own child that
+						// stopped (`zwaitjob` in a subshell).
+						if super::jobctl::zsh_job_own_event(vp, &change) {
+							if let (ProcEvent::Stopped(_), Live::Ext(child)) =
+								(&change, &mut scratch(vp).live)
+							{
+								let _ = child.cont();
+							}
+							continue;
+						}
 						if let Some(flow) = super::jobctl::ext_event(k, cx, vp, change) {
 							return Some(flow);
 						}
@@ -6233,6 +6342,19 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		}
 		exec::report_jump(k, vp, cx, 0, jump);
 	}
+	// zsh: whether the shell waits for the process substitutions of the
+	// command's redirections depends on what the command was.
+	exec::zsh_redir_waits_end(vp, vp.frames.len() - 1);
+	// zsh `zexit` runs the `EXIT` trap and the hooks inside the `exit` (or
+	// a `return` that leaves the shell), its redirections still in effect.
+	let leaves = match control {
+		Some(Transfer::Return(_)) => true,
+		Some(Transfer::Exit(_, jump)) => jump != exec::Jump::Errexit,
+		_ => false,
+	};
+	if leaves && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		exec::zsh_keep_exit_fds(k, vp);
+	}
 	let sc = vp
 		.frames
 		.last_mut()
@@ -6497,7 +6619,7 @@ fn exec_failed(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 
 /// The not-found hook function of `vp`'s dialect: bash's
 /// `command_not_found_handle`, zsh's `command_not_found_handler`.
-fn not_found_hook_name(vp: &Vproc) -> &'static [u8] {
+pub(super) fn not_found_hook_name(vp: &Vproc) -> &'static [u8] {
 	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		b"command_not_found_handler"
 	} else {
@@ -6529,51 +6651,143 @@ fn has_not_found_hook(cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 /// (and is not the one running), it runs in a subshell with the command's
 /// words as its arguments, and its status is the command's. `None`: no
 /// handler, else the flow that waits for it.
+///
+/// Both shells call the function directly (bash `execute_shell_function`,
+/// zsh `doshfunc`), not as a command: no DEBUG trap, `BASH_COMMAND` or
+/// trace line of its own, no `eval` level or context. The child's base
+/// frame is an empty [`ScriptKind::Hook`] script the call returns to.
 fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
 	let hook = not_found_hook_name(vp);
 	if in_not_found_hook(vp, hook) {
 		return None;
 	}
-	match state::record(cx.store, vp, Key::Func(BStr::new(hook))) {
-		Ok(Some(Record::Func { .. })) => {},
+	let rec = match state::record(cx.store, vp, Key::Func(BStr::new(hook))) {
+		Ok(Some(rec @ Record::Func { .. })) => rec.clone(),
 		Ok(_) => return None,
 		Err(err) => {
 			k.fail(err);
 			return Some(Flow::Discard(1));
 		},
-	}
-	let mut text = BString::from(hook);
-	for word in &st(vp).argv {
-		text.extend_from_slice(b" '");
-		for &c in word.iter() {
-			if c == b'\'' {
-				text.extend_from_slice(b"'\\''");
-			} else {
-				text.push(c);
-			}
-		}
-		text.push(b'\'');
-	}
-	text.push(b'\n');
+	};
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	// zsh `execautofn` in the handler's `doshfunc`: a stub loads its
+	// definition in the fork and runs it in that one call (context
+	// `loadautofunc`, exec.c:5533), not through `autoload -X`'s `NAME "$@"`.
+	// The file is found here, where a probe can wait; a ksh-style stub and
+	// one whose file is missing go through the stub.
+	let loaded = match handler_file(k, vp, cx, hook, &rec) {
+		Ok(found) => found,
+		Err(key) => return Some(Flow::Block(key)),
+	};
+	// zsh `execute` closes the copy of standard error the command's trace
+	// went to (`closem(FDT_XTRACE)`): the handler's trace goes nowhere.
+	let xtrerr_closed = zsh && xtrace::on(k, cx, vp);
 	if let Some(flow) = super::exec::fork_failed(k, vp, cx, 1, line) {
 		return Some(flow);
 	}
-	let mut child = vp.child_text(k, cx.store, &text, line, vp.fds.clone());
+	let mut child = vp.child_text(k, cx.store, b"", line, vp.fds.clone());
+	if let Some(base) = child.frames.first_mut() {
+		if let FrameKind::Script { what, .. } = &mut base.kind {
+			*what = ScriptKind::Hook;
+		}
+		base.err.set_xtrerr_closed(xtrerr_closed);
+	}
 	// The command's own fork: bash and zsh keep the loop level.
 	child.outer_loops = super::exec::fork_loops(vp, true);
 	// bash runs the hook in `execute_disk_command`'s child, which keeps the
-	// shell's `SUBSHELL_RESETTRAP` as it was (jobs.c:2350 adds another flag).
+	// shell's `SUBSHELL_RESETTRAP` as it was (jobs.c:2350 adds another flag)
+	// and `subshell_level`; zsh's `entersubsh` counts `ZSH_SUBSHELL`.
 	child.own_traps = child
 		.own_traps
 		.with_reset_pending(vp.own_traps.reset_pending());
+	if !zsh {
+		super::set_subshell_depth(&mut child, super::subshell_depth(vp));
+	}
+	// zsh `execcmd_fork`'s child drops the `EXIT` trap (exec.c:2812): a
+	// function's own one does not put it back as it ends, and a `TRAPEXIT`
+	// function is not the trap there
+	// ([`crate::bash::vm::builtins::trap::exit_func_cleared`]).
+	if zsh {
+		state::store_record(
+			&mut k.root,
+			cx.store,
+			&mut child,
+			KeyBuf::Trap(crate::bash::store::TrapKey::Exit),
+			None,
+		);
+		child.own_traps = child.own_traps.with_exit_cleared(true);
+	}
 	let vpid = child.vpid;
 	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
+	let args = st(vp).argv.clone();
+	// zsh `commandnotfound` pushes the command's name before its words:
+	// `$0` under FUNCTION_ARGZERO is that name too.
+	let dollar0 = zsh.then(|| args.first().cloned()).flatten();
+	let mut rec = rec;
+	let mut autoloaded = false;
+	if let (Some((dir, text)), Record::Func { mode, attrs, sticky, .. }) = (loaded, &rec) {
+		let def = Autoloaded {
+			name:   hook,
+			text:   &text,
+			dir:    &dir,
+			mode:   *mode,
+			attrs:  *attrs,
+			sticky: sticky.clone(),
+		};
+		if define_autoloaded(k, &mut child, cx, def)
+			&& let Ok(Some(defined @ Record::Func { .. })) =
+				state::record(cx.store, &child, Key::Func(BStr::new(hook)))
+		{
+			rec = defined.clone();
+			autoloaded = true;
+		}
+	}
+	// A lost body leaves the empty base frame, which ends at once.
+	let pushed = call_record(k, &mut child, cx, BString::from(hook), &rec, args, line, dollar0);
+	mark_autoload_call(&mut child, pushed && autoloaded);
+	if !pushed && let Some(base) = child.frames.first_mut() {
+		super::exec::no_direct_call(base);
+	}
 	k.spawned.push(Box::new(child));
 	let s = st(vp);
 	s.wait_for = vec![vpid];
 	s.waiting = Some(Awaited::Jobs { force: true });
 	s.stage = Stage::Await;
 	Some(Flow::Block(WaitKey::Proc(vpid)))
+}
+
+/// The file of the zsh not-found handler `rec` when it is an autoload stub
+/// (not a ksh-style one) found on its directory or `$fpath`: its directory
+/// and text. `Err`: a probe waits.
+fn handler_file(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	name: &[u8],
+	rec: &Record,
+) -> Result<Option<(BString, BString)>, WaitKey> {
+	let Record::Func { attrs, file, .. } = rec else {
+		return Ok(None);
+	};
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !attrs.contains(Attrs::ZSH_UNDEFINED) {
+		return Ok(None);
+	}
+	let ksh = attrs.contains(Attrs::ZSH_KSHSTORED)
+		|| (!attrs.contains(Attrs::ZSH_ZSHSTORED)
+			&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Kshautoload).unwrap_or(false));
+	if ksh {
+		return Ok(None);
+	}
+	let fpath = state::lookup(&k.root, cx.store, vp, b"FPATH")
+		.ok()
+		.flatten();
+	let fpath = fpath_dirs(fpath.as_ref().and_then(|v| v.as_scalar()), k.engine.config().platform);
+	let cwd = vp.cwd.clone();
+	let mut ask = |p: Probe| command_probe(k, cx, vp, &p);
+	match find_autoload::<WaitKey>(&mut ask, &cwd, name, *attrs, file, &fpath, false)? {
+		FpFound::File { dir, text } => Ok(Some((load_dir::<WaitKey>(&mut ask, &cwd, &dir)?, text))),
+		_ => Ok(None),
+	}
 }
 
 /// The `#!` interpreter of `text` as bash's `getinterp` reads it (a

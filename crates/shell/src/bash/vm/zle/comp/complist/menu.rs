@@ -129,8 +129,9 @@ fn ungetkeycmd(zw: &mut Zw<'_, '_>) {
 /// zsh `zsetterm()`.
 fn zsetterm(zw: &mut Zw<'_, '_>) {
 	let flow = zw.isset(ZshOpt::Flowcontrol);
+	let frozen = crate::bash::vm::jobctl::tty_frozen(zw.cx.store, zw.vp);
 	if let Some(t) = zw.zle.tty.as_mut() {
-		t.zsetterm(zw.k, zw.cx, flow);
+		t.zsetterm(zw.k, zw.cx, flow, frozen);
 	}
 }
 

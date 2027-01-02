@@ -307,8 +307,9 @@ pub fn listlist(zw: &mut Zw<'_, '_>, items: Vec<BString>, next: ListDone) -> WRe
 		return print_list(zw, p);
 	}
 	let flow = zw.isset(ZshOpt::Flowcontrol);
+	let frozen = crate::bash::vm::jobctl::tty_frozen(zw.cx.store, zw.vp);
 	if let Some(t) = zw.zle.tty.as_mut() {
-		t.zsetterm(zw.k, zw.cx, flow);
+		t.zsetterm(zw.k, zw.cx, flow, frozen);
 	}
 	let q = if num > 0 {
 		format!("zsh: do you wish to see all {num} possibilities ({nlines} lines)? ")

@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 68;
+pub const FRAMES_VERSION: u32 = 57;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -260,6 +260,26 @@ impl FdRebuild<'_> {
 			.map(|s| Saved { fd: s.fd, prev: s.prev.map(|i| self.fd(host, i)) })
 			.collect()
 	}
+
+	/// The identity of rebuilt memory object `i`
+	/// ([`crate::bash::mem::MemObj::key`]); 0 for none.
+	fn mem_key(&self, i: u32) -> usize {
+		self.mems.get(i as usize).map_or(0, MemObj::key)
+	}
+}
+
+/// A zsh process substitution the shell waits for
+/// ([`super::proc::ProcsubWait`]).
+#[derive(Serialize, Deserialize)]
+struct ProcsubWaitImage {
+	vpid:        Vpid,
+	/// The memory object of its pipe, when an fd of the image holds it.
+	pipe:        Option<u32>,
+	depth:       u32,
+	fd:          i32,
+	redirection: bool,
+	kept:        bool,
+	scope:       Option<u32>,
 }
 
 /// One vproc. The fields in [`Fields`] are the root vproc's store records
@@ -282,6 +302,8 @@ struct ProcImage {
 	/// compounds bash ends with `sh_exit`.
 	exit_trap_due: bool,
 	procsubs:      Vec<(u32, i32)>,
+	/// [`super::proc::VprocRare::procsub_waits`].
+	procsub_waits: Vec<ProcsubWaitImage>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
 	/// [`super::proc::VprocRare::chld_unreaped`].
@@ -382,15 +404,13 @@ struct FrameImage {
 	return_trap_local: bool,
 	trace_local:       bool,
 	debug_errexit:     bool,
-	err_reported:      bool,
+	err:               super::proc::ErrFlags,
 	ignore_errexit:    bool,
 	command_loop:      bool,
 	fork_line:         Option<u32>,
 	parse_level:       super::proc::ParseLevel,
 	/// [`super::proc::FrameFlags::frozen`].
 	frozen:            bool,
-	/// [`super::proc::FrameFlags::returned`].
-	returned:          bool,
 	/// [`super::proc::FrameFlags::outside_functions`].
 	outside_functions: bool,
 	getopts:           super::proc::GetoptsState,
@@ -662,13 +682,12 @@ impl Shell {
 					return_trap_local: f.return_trap_local,
 					trace_local: f.trace_local,
 					debug_errexit: f.debug_errexit,
-					err_reported: f.err_reported,
+					err: f.err,
 					ignore_errexit: f.ignore_errexit,
 					command_loop: f.flags.command_loop(),
 					fork_line: f.fork_line,
 					parse_level: f.flags.parse_level(),
 					frozen: f.flags.frozen(),
-					returned: f.flags.returned(),
 					outside_functions: f.flags.outside_functions(),
 					getopts: f.getopts.as_deref().cloned().unwrap_or_default(),
 					capture: match &f.kind {
@@ -733,6 +752,20 @@ impl Shell {
 				transient: p.transient,
 				exit_trap_due: p.exit_trap_due,
 				procsubs: p.procsubs().to_vec(),
+				procsub_waits: p
+					.rare()
+					.procsub_waits
+					.iter()
+					.map(|w| ProcsubWaitImage {
+						vpid:        w.vpid,
+						pipe:        fds.by_mem.get(&w.pipe).copied(),
+						depth:       w.depth,
+						fd:          w.fd,
+						redirection: w.redirection,
+						kept:        w.kept,
+						scope:       w.scope,
+					})
+					.collect(),
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
 				chld_unreaped: p.rare().chld_unreaped.clone(),
@@ -1083,12 +1116,27 @@ impl Shell {
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
 			if !p.procsubs.is_empty()
+				|| !p.procsub_waits.is_empty()
 				|| !p.coprocs.is_empty()
 				|| !p.restore_opts.is_empty()
 				|| !p.chld_unreaped.is_empty()
 			{
+				let waits = p
+					.procsub_waits
+					.into_iter()
+					.map(|w| super::proc::ProcsubWait {
+						vpid:        w.vpid,
+						pipe:        w.pipe.map_or(0, |i| objs.mem_key(i)),
+						depth:       w.depth,
+						fd:          w.fd,
+						redirection: w.redirection,
+						kept:        w.kept,
+						scope:       w.scope,
+					})
+					.collect();
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
+				rare.procsub_waits = waits;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
@@ -1312,13 +1360,12 @@ impl Shell {
 				frame.return_trap_local = f.return_trap_local;
 				frame.trace_local = f.trace_local;
 				frame.debug_errexit = f.debug_errexit;
-				frame.err_reported = f.err_reported;
+				frame.err = f.err;
 				frame.ignore_errexit = f.ignore_errexit;
 				frame.flags.set_command_loop(f.command_loop);
 				frame.fork_line = f.fork_line;
 				frame.flags.set_parse_level(f.parse_level);
 				frame.flags.set_frozen(f.frozen);
-				frame.flags.set_returned(f.returned);
 				frame.flags.set_outside_functions(f.outside_functions);
 				frame.getopts =
 					(f.getopts != super::proc::GetoptsState::default()).then(|| Box::new(f.getopts));

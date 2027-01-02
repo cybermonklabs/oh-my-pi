@@ -1026,8 +1026,17 @@ fn procsubst(ex: &mut Expander<'_, '_>, c: u8, body: &[u8]) -> X<Vec<u8>> {
 	if let Some(Atom::Str(Some(p))) = replay(ex) {
 		return Ok(metafy(&p));
 	}
-	let Some(p) = crate::bash::vm::exec::start_zsh_procsub(ex.k, ex.vp, ex.cx, &unmetafy(&b), kind)
-	else {
+	let site = ex.redirection.take();
+	let started = crate::bash::vm::exec::start_zsh_procsub(
+		ex.k,
+		ex.vp,
+		ex.cx,
+		&unmetafy(&b),
+		kind,
+		site.as_ref(),
+	);
+	ex.redirection = site;
+	let Some(p) = started else {
 		return Err(Stop::ForkFailed);
 	};
 	note(ex, || Atom::Str(Some(p.clone())));
