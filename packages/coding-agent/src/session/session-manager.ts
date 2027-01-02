@@ -3343,6 +3343,15 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/** An observer has been told of the current failure episode, so its end is told too. */
+	#diskFailureTold = false;
+	/** When the first write of the current failure episode was refused, in Unix milliseconds. */
+	#diskFailureSince: number | undefined;
+	/**
+	 * The session left a file an observer was told had failed, before the store held every entry of it: no write of
+	 * another file stores those entries, so no end of a failure is told again.
+	 */
+	#diskFailureLeftUnstored = false;
 	/** Lease check timeouts already latched, which the store's drain can hand out again. */
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3401,7 +3410,8 @@ export class SessionManager {
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
-	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
+	#persistenceErrorCallbacks = new Set<(error: Error, since: number) => void>();
+	#persistenceRecoveredCallbacks = new Set<() => void>();
 	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageWarning) => void, SessionStorageWarningOptions>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
 	#persistenceNotices: SessionStorageNotice[] = [];
@@ -3665,17 +3675,28 @@ export class SessionManager {
 	}
 
 	/**
-	 * Unlatch the failure. `stored`: this session's entries reached the store, which ends its unsent episode with a
-	 * line where an earlier line named the session (see {@link #leaveUnsent}). Any other clear is a session that moved
-	 * on (a switch, a reset, a move), whose episode ends without one. A held transcript's episode ends with its hold.
+	 * End the latched failure. `stored`: the store holds every entry of the session again. An observer told of the
+	 * failure hears its end, and so does the log where an earlier line named the session (see {@link #leaveUnsent}).
+	 * `left`: the session leaves the file (a new session, a load, a switch, a fork, a delete) with the entries the
+	 * store refused, so the end of that failure is never told. `retry`: the same entries go to the store again (a
+	 * move, a rollback): the episode an observer heard of stays open until a write holds them all. The unsent episode
+	 * of a held transcript ends with its hold.
 	 */
-	#clearDiskError(outcome?: "stored"): void {
+	#clearDiskError(end: "stored" | "left" | "retry"): void {
+		const told = this.#diskFailureTold;
+		if (end !== "retry") {
+			this.#diskFailureTold = false;
+			this.#diskFailureSince = undefined;
+		}
+		if (end === "left" && told) this.#diskFailureLeftUnstored = true;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
-		if (!this.#heldBasis) this.#leaveUnsent(outcome);
+		if (!this.#heldBasis) this.#leaveUnsent(end === "stored" ? "stored" : undefined);
+		if (end !== "stored" || !told || this.#diskFailureLeftUnstored) return;
+		for (const observer of this.#persistenceRecoveredCallbacks) this.#invokePersistenceObserver(observer);
 	}
 
 	/**
@@ -3815,9 +3836,9 @@ export class SessionManager {
 	 * Deliver one failure or notice to a single observer. Observer failures are
 	 * swallowed: a host surface that throws must not corrupt session teardown.
 	 */
-	#invokePersistenceObserver<T>(observer: (value: T) => void, value: T): void {
+	#invokePersistenceObserver<T extends unknown[]>(observer: (...values: T) => void, ...values: T): void {
 		try {
-			observer(value);
+			observer(...values);
 		} catch (callbackError) {
 			logger.warn("Session persistence observer failed", {
 				error: toError(callbackError).message,
@@ -3826,7 +3847,13 @@ export class SessionManager {
 	}
 
 	#notifyPersistenceErrorObservers(error: Error): void {
-		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error);
+		for (const observer of this.#persistenceErrorCallbacks) this.#tellPersistenceError(observer, error);
+	}
+
+	#tellPersistenceError(observer: (error: Error, since: number) => void, error: Error): void {
+		this.#diskFailureTold = true;
+		this.#diskFailureSince ??= Date.now();
+		this.#invokePersistenceObserver(observer, error, this.#diskFailureSince);
 	}
 
 	/**
@@ -3865,6 +3892,7 @@ export class SessionManager {
 			this.#notedLockTimeouts.add(error);
 		}
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
+		this.#diskFailureSince ??= Date.now();
 		// Only an outage waits for the store to accept writes again. A
 		// write whose lines changed between the store's two passes counts as
 		// one: it replaced nothing. A permission refusal, a conflict or any
@@ -5219,7 +5247,8 @@ export class SessionManager {
 	 */
 	#reportEditConflict(error: SessionEntryEditConflictError): void {
 		if (this.#persistenceErrorCallbacks.size === 0) this.#unheardEditConflicts.push(error);
-		else this.#notifyPersistenceErrorObservers(error);
+		for (const observer of this.#persistenceErrorCallbacks)
+			this.#invokePersistenceObserver(observer, error, Date.now());
 	}
 
 	/**
@@ -7356,7 +7385,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#parentLeaseRefusedFile = undefined;
 		this.#expectFile(null);
 		this.#unansweredFirstPublishes = undefined;
@@ -8024,7 +8053,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
-		this.#clearDiskError();
+		this.#clearDiskError("retry");
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
@@ -8873,7 +8902,7 @@ export class SessionManager {
 		}
 		options?.switched?.onLeave?.();
 		// Only a target that loaded with a valid header clears the outgoing session's latched failure.
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#draftOnlySessionCleanupArmed = false;
 		const archiveNotice: SessionArchiveRestoreNotice | undefined =
 			restored && restored.notRestored.length > 0
@@ -9761,7 +9790,7 @@ export class SessionManager {
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
 		this.#refusedSessionSwitch = undefined;
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#expectFile(null);
 		this.#oversizedLines = new Set();
 		this.#fileIsCurrent = false;
@@ -10004,7 +10033,7 @@ export class SessionManager {
 			throw new SessionForkSourceChangedError();
 		}
 		if (oldSessionFile && options?.beforeCommit) subagentTree = options.beforeCommit();
-		this.#clearDiskError();
+		this.#clearDiskError("left");
 		this.#reconcileSessionDirForFallback();
 		if (!oldSessionFile) return undefined;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
@@ -10336,7 +10365,7 @@ export class SessionManager {
 				// A move off to a sibling copies the left session's artifact tree (its unsent draft among it) into the
 				// sibling's in the background: the tree moved below is the sibling's once that copy has landed.
 				await this.#pendingArtifactCopy?.done;
-				this.#clearDiskError();
+				this.#clearDiskError("retry");
 				this.#moveUnderWay = true;
 
 				const oldSessionFile = this.#sessionFile;
@@ -11803,12 +11832,12 @@ export class SessionManager {
 			this.#diskFailure ??= refusal;
 			return;
 		}
-		this.#clearDiskError();
+		this.#clearDiskError("stored");
 		this.#unhold("published");
 	}
 
 	#heldSent(body: SessionFileBody): void {
-		this.#clearDiskError();
+		this.#clearDiskError("stored");
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = false;
 		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, body.identity);
@@ -12664,18 +12693,33 @@ export class SessionManager {
 	 * A failure latched before this call — a store that failed on its first write,
 	 * before the host wired its observer — is replayed to the new subscriber.
 	 * Without the replay the host sees only a dispose rejection it cannot
-	 * attribute to persistence (issue #11493). The first subscriber also gets
-	 * each {@link SessionEntryEditConflictError} no subscriber heard: an edit
-	 * a whole read refused while none was registered.
+	 * attribute to persistence (issue #11493). `since` is when the first write
+	 * of the episode was refused, in Unix milliseconds. The first subscriber
+	 * also gets each {@link SessionEntryEditConflictError} no subscriber heard:
+	 * an edit a whole read refused while none was registered. The store holds
+	 * the other writer's value of that entry, so it begins no episode.
 	 */
-	onPersistenceError(cb: (error: Error) => void): () => void {
+	onPersistenceError(cb: (error: Error, since: number) => void): () => void {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.getPersistenceFailure();
-		if (latched) this.#invokePersistenceObserver(cb, latched);
+		if (latched) this.#tellPersistenceError(cb, latched);
 		// Refused in-place edits no observer heard (see #reportEditConflict).
-		for (const unheard of this.#unheardEditConflicts.splice(0)) this.#invokePersistenceObserver(cb, unheard);
+		for (const unheard of this.#unheardEditConflicts.splice(0))
+			this.#invokePersistenceObserver(cb, unheard, Date.now());
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
+		};
+	}
+
+	/**
+	 * Subscribe to the end of a failure that {@link onPersistenceError} reported: the store holds every entry of the
+	 * session again. A session that leaves the failed file first (a new session, a load, a switch, a fork, a delete)
+	 * never stored those entries, so this manager reports no end after that.
+	 */
+	onPersistenceRecovered(cb: () => void): () => void {
+		this.#persistenceRecoveredCallbacks.add(cb);
+		return () => {
+			this.#persistenceRecoveredCallbacks.delete(cb);
 		};
 	}
 
