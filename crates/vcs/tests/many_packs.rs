@@ -212,7 +212,7 @@ fn draft_reads_in_a_clone_of_thousands_of_packs_do_not_rescan_them() {
 	assert_eq!(modes.len(), 1);
 	let details =
 		without_rescan(&repo, "commit_details(head)", || repo.commit_details(&head).unwrap());
-	assert_eq!(details.parents, [parent.clone()]);
+	assert_eq!(details.parents, std::slice::from_ref(&parent));
 	let older =
 		without_rescan(&repo, "commit_details(parent)", || repo.commit_details(&parent).unwrap());
 	assert_eq!(older.sha, parent);
