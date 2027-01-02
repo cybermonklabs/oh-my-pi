@@ -8,7 +8,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
-import { isSessionTreeRef, requirePersistedRoster } from "../registry/persisted-agents";
+import { isSessionTreeRef, resolveRootSessionFile } from "../registry/persisted-agents";
+import { treeTranscriptExists } from "../registry/persisted-scan";
 import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import {
 	artifactsTreeScope,
@@ -225,6 +226,11 @@ async function readDirEntries(dir: string): Promise<Dirent[] | null> {
  * or a retained transcript in the caller's backend. Hint surfaces use this
  * so they only advertise `history://<agentId>` links that can actually resolve.
  * A retained key is checked in its own backend, and probing never throws.
+ *
+ * It answers from the registry and from one look for the transcript of exactly that name (see
+ * {@link treeTranscriptExists}) in the caller's tree, or without a saved caller in the temporary artifacts dirs
+ * registered for it. It never starts or waits for the roster scan: in a tree of thousands of saved agents the scan
+ * takes minutes, and no hint is better than a spawn that waits for one.
  */
 export async function hasResolvableTranscript(
 	agentId: string,
@@ -233,10 +239,9 @@ export async function hasResolvableTranscript(
 	try {
 		const storage = callerTranscriptStorage(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const root =
-			storage && context?.sessionFile
-				? await requirePersistedRoster(registry, context.sessionFile, storage)
-				: undefined;
+		const root = context?.sessionFile
+			? await resolveRootSessionFile(registry, context.sessionFile, storage)
+			: undefined;
 		const lower = agentId.toLowerCase();
 		const visible = (ref: AgentRef) => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage);
 		let ref = registry.get(agentId);
@@ -247,9 +252,9 @@ export async function hasResolvableTranscript(
 		if (ref?.status === "running") return true;
 		if (ref?.sessionFile && (await (storage?.exists(ref.sessionFile) ?? isReadableFile(ref.sessionFile))))
 			return true;
-		const files = await transcriptFiles(root, storage);
-		for (const id of files.keys()) {
-			if (id.toLowerCase() === lower) return true;
+		const trees = root ? [root] : [...extraArtifactsDirs].map(dir => `${dir}.jsonl`);
+		for (const tree of trees) {
+			if (await treeTranscriptExists(tree, agentId, storage)) return true;
 		}
 	} catch {
 		// Availability probing is advisory; any filesystem failure means the
