@@ -1133,7 +1133,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 					_ => match i.checked_sub(1).map(|j| &levels[j]) {
 						Some(p) if p.kind != LevelKind::Source => {
 							let after_eval = i64::from(p.kind == LevelKind::Eval);
-							pair(p.file.clone(), p.flineno + l.line - after_eval)
+							pair(p.file.clone(), p.flineno + l.line)
 						},
 						_ => pair(l.caller.clone(), l.line),
 					},
