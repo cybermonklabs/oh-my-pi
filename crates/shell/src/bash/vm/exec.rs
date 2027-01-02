@@ -958,7 +958,7 @@ pub(super) fn exit_shell_at(
 		&& vp.frames.iter().any(|f| f.kind == FrameKind::Stage))
 		|| last1_stage(vp);
 	if !in_exit_trap
-		&& (zsh_level
+		&& (zsh_level && false
 			|| sh_stage
 			|| vp
 				.frames
