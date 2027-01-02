@@ -10019,10 +10019,6 @@ export class SessionManager {
 			// In a move window (see MoveWindow) the delete is compared against the move's proof; a draft's stored
 			// nothing, and whatever row is at its path is another writer's, which the drop leaves.
 			const proof = this.#openMoveWindow()?.row;
-			if (proof === "absent") {
-				this.#endDroppedSessionFile(sessionFile);
-				return;
-			}
 			try {
 				// The delete is compared against the size this manager expects (and, while the adoption pin holds,
 				// the storage sends the pin instead): a refusal is a delete that did not happen.
