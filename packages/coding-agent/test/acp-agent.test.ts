@@ -7,6 +7,7 @@ import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
+import { SQL } from "bun";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -83,7 +84,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { coldDirIn } from "./helpers/account-id";
-import { installFullDisk } from "./helpers/refusing-session-stores";
+import { fsError, installFullDisk } from "./helpers/refusing-session-stores";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
@@ -588,6 +589,13 @@ function chunkTexts(harness: AgentHarness, sessionId?: string, from = 0): string
 	return updatesOf(harness, "agent_message_chunk", sessionId, from).flatMap(update =>
 		update.content.type === "text" ? [update.content.text] : [],
 	);
+}
+
+/** The `_omp/session/persistence` notifications the client got, in order. */
+function persistenceReports(harness: AgentHarness): Array<Record<string, unknown>> {
+	return harness.extNotifications
+		.filter(entry => entry.method === "_omp/session/persistence")
+		.map(entry => entry.params);
 }
 
 function configValue(holder: { configOptions?: ReadonlyArray<{ id: string }> | null }, id: string): unknown {
@@ -1946,10 +1954,7 @@ describe("ACP agent", () => {
 	it("tells the client when the store refuses the session, once per failure, and when every entry is stored again", async () => {
 		const { harness, session } = await openWithFakeTimers({}, false);
 		const manager = session.sessionManager;
-		const reports = () =>
-			harness.extNotifications
-				.filter(entry => entry.method === "_omp/session/persistence")
-				.map(entry => entry.params);
+		const reports = () => persistenceReports(harness);
 		const disk = installFullDisk(() => true, false);
 		onTestFinished(() => void vi.restoreAllMocks());
 		manager.appendMessage(userMessage("stored"));
@@ -1967,7 +1972,7 @@ describe("ACP agent", () => {
 		expect(reports()).toEqual([]);
 
 		await advanceBootstrapGuard();
-		const failed = { sessionId: session.sessionId, failed: true, error: disk.error().message };
+		const failed = { sessionId: session.sessionId, failed: true, error: "ENOSPC" };
 		expect(reports()).toEqual([{ ...failed, since }]);
 		await append("refused again");
 		expect(reports()).toHaveLength(1);
@@ -1984,6 +1989,44 @@ describe("ACP agent", () => {
 		await append("refused in a second failure");
 		expect(later).toBeGreaterThan(since);
 		expect(reports().slice(2)).toEqual([{ ...failed, since: later }]);
+	});
+
+	// A client library can put its connection string in its message, a file store a path: the client gets a code.
+	const secret = "postgres://example:synthetic-secret@db.invalid/example";
+	it.each([
+		{
+			named: "a file store's code",
+			refusal: () => fsError("EACCES", `EACCES: permission denied, open '/synthetic-secret/session.jsonl'`),
+			code: "EACCES",
+		},
+		{
+			named: "a database server's SQLSTATE",
+			refusal: () =>
+				new SQL.PostgresError(`cannot execute INSERT on ${secret}`, {
+					code: "ERR_POSTGRES_SERVER_ERROR",
+					errno: "25006",
+				}),
+			code: "25006",
+		},
+		{
+			named: "the class of an error without a code",
+			refusal: () => Object.assign(new Error(`${secret} refused the write`), { name: "StoreClientError" }),
+			code: "StoreClientError",
+		},
+	])("names a refused write by $named, never by the store's message", async ({ refusal, code }) => {
+		const { harness, session } = await openWithFakeTimers();
+		const manager = session.sessionManager;
+		const disk = installFullDisk(() => true, false);
+		disk.error = refusal;
+		onTestFinished(() => void vi.restoreAllMocks());
+		manager.appendMessage(userMessage("stored"));
+		await manager.ensureOnDisk();
+		disk.full = true;
+		manager.appendMessage(userMessage("refused"));
+		await manager.flush().catch(() => {});
+		const reports = persistenceReports(harness);
+		expect(reports).toEqual([{ sessionId: session.sessionId, failed: true, error: code, since: expect.any(Number) }]);
+		expect(JSON.stringify(reports)).not.toContain("synthetic-secret");
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
