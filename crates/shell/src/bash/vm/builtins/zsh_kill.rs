@@ -376,7 +376,6 @@ fn resume_traps(ctx: &mut Ctx<'_, '_>, rest: &[BString], sig: Option<Signal>) ->
 		return done(status);
 	};
 	if !matches!(left, Some(Transfer::DiscardAll(_)))
-		&& !ctx.held_freed
 		&& usize::try_from(ctx.resumed).is_ok_and(|r| r <= held)
 	{
 		return start_held(ctx, sig, status);
