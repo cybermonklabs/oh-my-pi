@@ -258,6 +258,16 @@ fn is_linked_at(file: &File, path: &str) -> io::Result<bool> {
 	}
 }
 
+#[cfg(target_os = "linux")]
+fn unlock(file: &File) -> io::Result<()> {
+	whole_file_lock(file, libc::F_OFD_SETLK, libc::F_UNLCK as libc::c_short).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unlock(file: &File) -> io::Result<()> {
+	file.unlock()
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{
@@ -355,14 +365,4 @@ mod tests {
 		assert_eq!(std::fs::read(&path).expect("the other file stays"), b"another file".to_vec());
 		std::fs::remove_file(&path).expect("clean up");
 	}
-}
-
-#[cfg(target_os = "linux")]
-fn unlock(file: &File) -> io::Result<()> {
-	whole_file_lock(file, libc::F_OFD_SETLK, libc::F_UNLCK as libc::c_short).map(drop)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unlock(file: &File) -> io::Result<()> {
-	file.unlock()
 }
