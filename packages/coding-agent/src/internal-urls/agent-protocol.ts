@@ -32,7 +32,13 @@ import {
 	agentTranscriptStorage,
 	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
-import { ensurePersistedRoster, requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	hasTreeTranscript,
+	registerRootChildTranscript,
+	requirePersistedRoster,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -50,6 +56,7 @@ import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -291,22 +298,62 @@ function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: s
 }
 
 /**
- * Whether `named` means the same agent before and after the scan of the caller's tree that a subagent no longer
- * runs at startup. That scan registers the tree's parked transcripts. Of the refs a message or a model control can
- * target, it replaces only a cold parked subagent ref (no live session) that another tree registered; it never
- * replaces a live ref or the main session. It may re-register an advisor ref on a newer transcript, but no message
- * or model control can target an advisor before or after the scan. So only `all`, a registered id whose eligibility
- * as a message or model-control target the scan cannot change, and a spawn of that id that has not started yet (an
- * id the scan must not claim before the spawn does) resolve the same without it. Anything else can mean a parked
- * agent only the scan registers or restores to this tree: a miss, a match that ignores case, `parent` without an
- * agent of that exact id, and a cold parked ref another tree may have registered.
+ * Whether the scan of the caller's tree that a subagent no longer runs at startup leaves `ref` as it is. That scan
+ * registers the tree's parked transcripts. Of the refs a message or a model control can target, it replaces only a
+ * cold parked subagent ref (no live session) that another tree registered; it never replaces a live ref or the main
+ * session. It may re-register an advisor ref on a newer transcript, but no message or model control can target an
+ * advisor before or after the scan. So a cold parked ref stays only when its transcript lies in the caller's tree
+ * and store.
  */
-function resolvesWithoutDiscovery(session: ToolSession, registry: AgentRegistryApi, named: string): boolean {
+function scanKeeps(session: ToolSession, registry: AgentRegistryApi, senderId: string, ref: AgentRef): boolean {
+	if (ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null) return true;
+	const sender = registry.get(senderId);
+	const callerFile = session.getSessionFile?.() ?? sender?.sessionFile ?? undefined;
+	return callerTreeScope(registry, ref, callerFile, sender && agentTranscriptStorage(sender)) !== undefined;
+}
+
+/**
+ * Whether `named` means the same agent before and after the scan, judged from the registry alone: `all`, a
+ * registered id whose ref the scan keeps ({@link scanKeeps}), and a spawn of that id that has not started yet (an id
+ * the scan must not claim before the spawn does). A match that ignores case and `parent` can need one look at the
+ * store ({@link resolvesByCaseWithoutDiscovery}). Anything else can mean a parked agent only the scan registers or
+ * restores to this tree: a miss, and a cold parked ref another tree may have registered.
+ */
+function resolvesWithoutDiscovery(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): boolean {
 	if (named === "all") return true;
 	const ref = registry.get(named);
-	if (ref) return ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null;
+	if (ref) return scanKeeps(session, registry, senderId, ref);
 	const job = session.asyncJobManager?.getJob(named);
 	return job?.agentId === named && job.status === "running";
+}
+
+/**
+ * Whether `named`, which no registered ref holds exactly, means the same agent before and after the scan: the
+ * sender's parent for `parent`, or else the one agent whose id matches it ignoring case, when the scan keeps that
+ * ref ({@link scanKeeps}) and the caller's tree holds no transcript of exactly that name. That transcript is the only
+ * one the scan would register under the name, and its exact id would then win. So the main session, a live agent,
+ * or the live parent takes a message or a model control after one look at one folder or key, where the scan reads
+ * the first records of every transcript of the tree. A stored transcript of another letter case that the registry
+ * does not hold would make the name mean two agents after the scan; the output manager never names an agent so beside
+ * another, so this does not look for one.
+ */
+async function resolvesByCaseWithoutDiscovery(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): Promise<boolean> {
+	const to = resolveRecipient(registry, senderId, named);
+	const ref = to === named ? undefined : registry.get(to);
+	if (!ref || !scanKeeps(session, registry, senderId, ref)) return false;
+	const sender = registry.get(senderId);
+	const callerFile = session.getSessionFile?.() ?? sender?.sessionFile;
+	return (await hasTreeTranscript(registry, callerFile, named, sender && agentTranscriptStorage(sender))) === false;
 }
 
 /**
@@ -320,6 +367,32 @@ async function discoverParkedPeers(session: ToolSession, registry: AgentRegistry
 		session.getSessionFile?.() ?? sender?.sessionFile,
 		sender && agentTranscriptStorage(sender),
 	);
+}
+
+/**
+ * Finds the parked agent a message names without the scan of the whole tree ({@link discoverParkedPeers}): the
+ * root's direct child of exactly that name, registered from its own first records. Only the root session itself
+ * looks so, since the scan leaves out the Vibe children its records name, and only it holds them. Whether `named`
+ * is now registered as that agent; false leaves the name to the scan.
+ */
+async function findParkedRootChild(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): Promise<boolean> {
+	const sessionManager = session.sessionManager;
+	const callerFile = session.getSessionFile?.();
+	if (!callerFile || !sessionManager || isSubagentToolSession(session)) return false;
+	const sender = registry.get(senderId);
+	const id = await registerRootChildTranscript(
+		registry,
+		callerFile,
+		named,
+		sender && agentTranscriptStorage(sender),
+		root => (root === callerFile ? persistedVibeChildIds(sessionManager.getEntries()) : undefined),
+	);
+	return id === named;
 }
 
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
@@ -393,40 +466,54 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 }
 
 /**
- * Longest an `agent://<id>` locate or resolve waits before it reports that it did not resolve;
- * `read` runs one of each. A lookup waits on the session store for the climb to the caller's root
- * transcript (one look per level) and for the roster scan of that root, which a first lookup of a
- * tree starts and later ones join. A store that answers does both in far less. A lookup past it
- * waits on a store that does not answer, or on a cold roster scan of a large tree.
+ * Longest an `agent://<id>` locate, resolve or message waits for its recipient to resolve before it
+ * reports that it did not; `read` runs one locate and one resolve. A lookup waits on the session
+ * store for the climb to the caller's root transcript (one look per level) and for the roster scan
+ * of that root, which a first lookup of a tree starts and later ones join. A store that answers does
+ * both in far less. A lookup past it waits on a store that does not answer, or on a cold roster scan
+ * of a large tree.
  */
 const AGENT_READ_DEADLINE_MS = 60_000;
 
+/** What a bounded `agent://<id>` lookup reports when the call aborts or the deadline passes, for each caller. */
+const AGENT_LOOKUP_FAILURES = {
+	read: {
+		aborted: (id: string) => `Read of agent://${id} aborted before it resolved.`,
+		unresolved: (reason: string) => `${reason} Read it again later.`,
+	},
+	message: {
+		aborted: (id: string) => `Message to agent://${id} not sent: the call was aborted before the recipient resolved.`,
+		unresolved: (reason: string, id: string) =>
+			`Message to agent://${id} not sent: ${reason} Nothing was delivered; send it again later.`,
+	},
+	control: {
+		aborted: (id: string) => `Change to agent://${id} not applied: the call was aborted before the agent resolved.`,
+		unresolved: (reason: string, id: string) =>
+			`Change to agent://${id} not applied: ${reason} Nothing was changed; try again later.`,
+	},
+} as const;
+
 /**
  * Runs one `agent://<id>` lookup, `work`, until it settles, the caller's `signal` aborts, or
- * {@link AGENT_READ_DEADLINE_MS} passes. `work` gets a signal that aborts once the read stops
+ * {@link AGENT_READ_DEADLINE_MS} passes. `work` gets a signal that aborts once the caller stops
  * waiting, so a lookup the store releases later stops at its next step instead of listing
- * directories and asking the store again for a read nobody waits for.
+ * directories and asking the store again for a read nobody waits for. A message's or a model
+ * control's error says that nothing was sent or changed.
  */
 async function boundedAgentRead<T>(
 	id: string,
 	signal: AbortSignal | undefined,
 	work: (stop: AbortSignal) => Promise<T>,
+	kind: keyof typeof AGENT_LOOKUP_FAILURES = "read",
 ): Promise<T> {
-	const aborted = () =>
-		new ToolAbortError(`Read of agent://${id} aborted before it resolved.`, { cause: signal?.reason });
+	const failures = AGENT_LOOKUP_FAILURES[kind];
+	const aborted = () => new ToolAbortError(failures.aborted(id), { cause: signal?.reason });
 	if (signal?.aborted) throw aborted();
 	const { promise: stopped, reject } = Promise.withResolvers<never>();
 	const onAbort = () => reject(aborted());
 	signal?.addEventListener("abort", onAbort, { once: true });
-	const timer = setTimeout(
-		() =>
-			reject(
-				new Error(
-					`agent://${id} did not resolve within ${formatDuration(AGENT_READ_DEADLINE_MS)}: the session store or the agent roster did not answer in time. Read it again later.`,
-				),
-			),
-		AGENT_READ_DEADLINE_MS,
-	);
+	const reason = `agent://${id} did not resolve within ${formatDuration(AGENT_READ_DEADLINE_MS)}: the session store or the agent roster did not answer in time.`;
+	const timer = setTimeout(() => reject(new Error(failures.unresolved(reason, id))), AGENT_READ_DEADLINE_MS);
 	const stop = new AbortController();
 	try {
 		return await Promise.race([work(stop.signal), stopped]);
@@ -543,8 +630,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (session.getPlanModeState?.()?.enabled) {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
-			if (!resolvesWithoutDiscovery(session, registry, named)) {
-				await discoverParkedPeers(session, registry, senderId);
+			if (!resolvesWithoutDiscovery(session, registry, senderId, named)) {
+				await boundedAgentRead(
+					named,
+					context?.signal,
+					async () => {
+						if (await resolvesByCaseWithoutDiscovery(session, registry, senderId, named)) return;
+						await discoverParkedPeers(session, registry, senderId);
+					},
+					"control",
+				);
 			}
 			const to = resolveRecipient(registry, senderId, named);
 			const target = controlTarget(session, registry, senderId, to);
@@ -577,14 +672,23 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// Literal `all` is a broadcast whatever the scan finds.
 		if (progress && named === "all") throw new Error(progressBroadcast);
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		let sessionFileHint = session.getSessionFile?.();
-		if (!remote && !resolvesWithoutDiscovery(session, registry, named)) {
-			// A subagent starts without scanning its tree's persisted transcripts: scan them here, before a name
-			// the scan could resolve differently counts.
-			await discoverParkedPeers(session, registry, senderId);
+		if (!remote && !resolvesWithoutDiscovery(session, registry, senderId, named)) {
+			// A subagent starts without scanning its tree's persisted transcripts: find the name here, before a name
+			// the scan could resolve differently counts. The live agent a name means ignoring case, and the root's own
+			// child of that name, need one look or that one transcript; the scan of the whole tree reads every
+			// transcript's first records, which in a large tree takes minutes. A message waits for any of them as long
+			// as a read does.
+			await boundedAgentRead(
+				named,
+				context?.signal,
+				async () => {
+					if (await resolvesByCaseWithoutDiscovery(session, registry, senderId, named)) return;
+					if (await findParkedRootChild(session, registry, senderId, named)) return;
+					await discoverParkedPeers(session, registry, senderId);
+				},
+				"message",
+			);
 			to = resolveRecipient(registry, senderId, named);
-			// The roster is already refreshed; executeSend only needs to deliver.
-			sessionFileHint = null;
 		}
 		// Any other name is a broadcast only if it means `all` once the scan has run: before it, another tree's
 		// parked `all` can match a name the scan resolves to an exact recipient of this tree.
@@ -604,10 +708,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
-		const result = await executeSend(
-			{ registry, senderId, sessionFileHint },
-			{ to, message: content, progress, remote },
-		);
+		// The recipient is found: a registered ref delivers, and a parked one revives from its ref.
+		const result = await executeSend({ registry, senderId }, { to, message: content, progress, remote });
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
 		return {

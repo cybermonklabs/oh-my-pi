@@ -363,6 +363,58 @@ export async function ensurePersistedRoster(
 }
 
 /**
+ * Registers the root's direct child `<root>/<fsId>.jsonl` alone, reading only its first records and the root's
+ * header, where {@link ensurePersistedRoster} reads the first records of every transcript in the tree. The root is
+ * the one `sessionFileHint` (else the main session) lives in. `vibeChildIds` gives the Vibe children the root's own
+ * records name, or undefined when the caller does not hold them; this lookup then gives way to the scan. Returns the
+ * registered id, or undefined when only the scan can tell (see `registerPersistedRootChild`), a fault included.
+ */
+export async function registerRootChildTranscript(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	fsId: string,
+	storage: SessionStorage | undefined,
+	vibeChildIds: (root: string) => ReadonlySet<string> | undefined,
+): Promise<string | undefined> {
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return undefined;
+		const vibe = vibeChildIds(root);
+		if (!vibe) return undefined;
+		// Loaded lazily, as registerPersistedSubagents loads it: the scanner imports this module.
+		const { registerPersistedRootChild } = await import("./persisted-scan");
+		return await registerPersistedRootChild(registry, root, fsId, { storage, vibeChildIds: () => vibe });
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
+		return undefined;
+	}
+}
+
+/**
+ * Whether the session tree `sessionFileHint` (else the main session) lives in holds the transcript the roster scan
+ * would register under exactly `fsId` (see `treeTranscriptExists`), found with a look at one folder or key. False
+ * without a tree, where the scan registers nothing. Undefined when only the scan can tell, a fault included.
+ */
+export async function hasTreeTranscript(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	fsId: string,
+	storage: SessionStorage | undefined,
+): Promise<boolean | undefined> {
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return false;
+		const { treeTranscriptExists } = await import("./persisted-scan");
+		return await treeTranscriptExists(root, fsId, storage);
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
+		return undefined;
+	}
+}
+
+/**
  * Register persisted subagent and advisor transcripts as parked registry refs.
  *
  * `rootParentId` attributes the direct children of `sessionFile`'s own directory to that id instead of the

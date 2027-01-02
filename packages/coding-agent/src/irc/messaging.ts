@@ -4,9 +4,8 @@ import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import type { IrcDeliveryReceipt } from "./irc-types";
-import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
+import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 
 import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
@@ -47,14 +46,15 @@ export const SEND_ANSWER_MS = 1_000;
  * Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. The answer
  * says how each message reached its recipient. When the deliveries take longer than `answerWithinMs` (a parked
  * recipient is revived first), it says the message is on its way instead, and the deliveries go on: a recipient
- * whose delivery then fails tells the sender in a relay ({@link reportLateFailure}).
+ * whose delivery then fails tells the sender in a relay ({@link reportLateFailure}). The caller finds a parked
+ * recipient first (the registry holds it); this finds none.
  */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
+	deps: { registry: AgentRegistryApi; senderId: string },
 	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 	answerWithinMs = SEND_ANSWER_MS,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	const { registry, senderId, sessionFileHint } = deps;
+	const { registry, senderId } = deps;
 	const to = params.to.trim();
 	const message = params.message;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
@@ -70,15 +70,6 @@ export async function executeSend(
 			"Only the main agent can broadcast. Message the one agent that can answer via `agent://<id>`.",
 			{ op: "send", from: senderId, to },
 		);
-	// Restore parked recipients only when needed; never delay delivery to a live peer.
-	if (!isBroadcast && sessionFileHint && !params.remote) {
-		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") {
-			const sender = registry.get(senderId);
-			await ensurePersistedRoster(registry, sessionFileHint, sender && agentTranscriptStorage(sender));
-		}
-	}
-
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
 	const parked = !isBroadcast && registry.get(to)?.status === "parked";
 	const bus = IrcBus.global();
