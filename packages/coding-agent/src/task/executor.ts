@@ -2958,12 +2958,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// and the reply's own retries re-sample without new input.
 					endTodoReminderReply();
 				}
-				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
+				// Extract and accumulate usage (prefer message.usage, fallback to event.usage). A run this drive's prompt
+				// waits out is not this drive's ({@link noteOwnReply}): its tokens and cost are its own drive's, which
+				// counts them. The context it leaves is the session's, which this drive goes on in, so the context size
+				// below still follows it.
+				const ownUsage = !foreignRunOpen;
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
 				const messageUsage = getMessageUsage(event.message) || eventUsage;
 				if (isRecord(messageUsage)) {
 					// Only count assistant messages (not tool results, etc.)
-					if (role === "assistant") {
+					if (role === "assistant" && ownUsage) {
 						const costRecord = isRecord(messageUsage.cost) ? messageUsage.cost : undefined;
 						hasUsage = true;
 						accumulatedUsage.input += getNumberField(messageUsage, "input") ?? 0;
@@ -2983,7 +2987,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}
 					}
 					// Accumulate tokens for progress display
-					progress.tokens += getUsageTokens(messageUsage);
+					if (ownUsage) progress.tokens += getUsageTokens(messageUsage);
 					// Track latest per-turn context size so the UI can show
 					// "current context", not just cumulative billing volume. A
 					// segmented provider response bills every continuation request,
