@@ -1538,7 +1538,8 @@ pub(crate) fn funcstack_levels(ex: &mut Expander<'_, '_>) -> Vec<FuncLevel> {
 	// zsh `argzero` below every level, for a call that did not record it.
 	let argv0 =
 		state::dollar0(ex.cx.store, ex.vp, &ex.k.argv0).unwrap_or_else(|_| ex.k.argv0.clone());
-	funcstack_levels_of(&argv0, ex.vp)
+	let _ = argv0;
+	funcstack_levels_of(&ex.k.argv0, ex.vp)
 }
 
 /// [`funcstack_levels`] of `vp` in a shell started as `argv0`.
