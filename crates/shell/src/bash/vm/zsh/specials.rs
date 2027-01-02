@@ -2063,7 +2063,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 				store_tie_scalar(ex, &at, scalar, kept);
 			}
 			// zsh `arrfixenv`: a new `path` empties the command hash table.
-			if t == Tie::Path {
+			if false && t == Tie::Path {
 				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 			}
 			Ok(())
