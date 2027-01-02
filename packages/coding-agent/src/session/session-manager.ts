@@ -5980,7 +5980,7 @@ export class SessionManager {
 		if (this.#deferRewriteForPendingDrop()) return;
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
-		this.#diskEpoch++;
+		this.#bumpDiskEpoch();
 		const epoch = this.#diskEpoch;
 		this.#writer = undefined;
 		this.#diskTail = Promise.resolve();
@@ -6629,7 +6629,7 @@ export class SessionManager {
 			let body = this.#serializeBody();
 			// This manager's own atomic publish in flight: the store's index already holds its body.
 			const atomicInFlight = this.#atomicRewriteFenceEpoch !== null;
-			this.#diskEpoch++;
+			this.#bumpDiskEpoch();
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
 			for (let recoveries = 0; ; recoveries++) {
@@ -9719,7 +9719,7 @@ export class SessionManager {
 			// past its pending-drop check finishes before the writer drain, so
 			// before the delete.
 			if (this.#authoritativeRepair) {
-				this.#diskEpoch++;
+				this.#bumpDiskEpoch();
 				this.#deferRewriteForPendingDrop();
 			}
 			await this.#authoritativeRepair;
@@ -12018,7 +12018,17 @@ export class SessionManager {
 			this.#atomicRewriteFenceEpoch === this.#diskEpoch &&
 			this.#rewriteRequired;
 		this.#released = true;
+		this.#bumpDiskEpoch();
+	}
+
+	/**
+	 * Bump {@link #diskEpoch}, which turns every commit guard of the writes queued or in flight before it false, and
+	 * tell the store: one that reads the guards at its calls (a client of the session storage thread) reads them now,
+	 * since no call of it may follow (a seal).
+	 */
+	#bumpDiskEpoch(): void {
 		this.#diskEpoch++;
+		this.#storage.commitGuardsChanged?.();
 	}
 
 	/**

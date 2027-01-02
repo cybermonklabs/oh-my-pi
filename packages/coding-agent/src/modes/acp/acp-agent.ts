@@ -108,9 +108,9 @@ import {
 	SessionManager,
 	SessionPersistenceIndeterminateError,
 } from "../../session/session-manager";
+import { serverSqlState } from "../../session/session-open-failure";
 import { loadPinnedSessionIds } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
-import { serverSqlState } from "../../session/session-storage-config";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHost, SlashCommandHostFeature } from "../../slash-commands/types";
