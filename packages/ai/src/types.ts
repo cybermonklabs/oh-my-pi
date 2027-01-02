@@ -2115,8 +2115,10 @@ export interface AssistantMessage {
 	 */
 	errorRequiresCompaction?: boolean;
 	/**
-	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
-	 * judged it, whatever `errorMessage` says. Kept in the session file; read it through `AIError.isHeldModelCall`.
+	 * The reply of a model call a model-call guard held (`addModelCallGuard`): the held request did not go out, so no
+	 * provider judged it, whatever `errorMessage` says. Earlier requests of the same call may have, when the guard held
+	 * a provider's own resend; they are then in {@link providerRetries}. Kept in the session file; read it through
+	 * `AIError.isHeldModelCall`.
 	 */
 	heldByModelCallGuard?: true;
 	/**

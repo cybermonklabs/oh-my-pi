@@ -9287,7 +9287,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await endRun(true);
 				return;
 			}
-			if (this.#recovery.takeBackHeldReply(msg)) {
+			if (await this.#recovery.takeBackHeldReply(msg)) {
 				this.#routeLeft = { run: loopEpoch, generation: this.#promptGeneration };
 			}
 			if (this.#routeLeft?.run === loopEpoch) {

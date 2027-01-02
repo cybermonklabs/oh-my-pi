@@ -2646,10 +2646,14 @@ export class TurnRecovery {
 
 	/**
 	 * Takes back a reply whose request a guard held (`heldByModelCallGuard`): its model started to cool while a pause
-	 * held the run, and nothing was sent. True when the next run must send that request, on the route it chooses.
+	 * held the run. True when the next run must send that request, on the route it chooses. The held send did not go
+	 * out, but earlier sends of the same call may have, since a pause holds a provider's own resend too: the reply then
+	 * carries them as its provider retries, and goes into the session file first, as each failed reply the retry path
+	 * drops does.
 	 */
-	takeBackHeldReply(message: AssistantMessage): boolean {
+	async takeBackHeldReply(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error" || !message.heldByModelCallGuard || !isEmptyErrorTurn(message)) return false;
+		if (message.providerRetries?.length) await this.persistTerminalEmptyErrorTurn(message);
 		this.removeAssistantMessageFromActiveContext(message, "held-by-cooldown");
 		return true;
 	}
