@@ -10612,6 +10612,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (answer?.outcome === "replayed" && !swapRan) {
 				await fenced(transaction => this.#deleteParts(transaction, staging)).catch(() => undefined);
 			}
+			// MUTANT: a replayed swap answers the row's current revision in place of its receipt's result.
+			if (answer?.outcome === "replayed" && swapRan) {
+				const current = await this.readStoredRevision(path);
+				return {
+					...answer,
+					result: current === "absent" ? { size: -1 } : { size: current.size, tag: current.tag },
+				};
+			}
 			return answer;
 		} catch (err) {
 			const removeStaged = (transaction: SqlSessionStorageTransaction) => this.#deleteParts(transaction, staging);
