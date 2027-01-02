@@ -145,6 +145,12 @@ export interface GoalCommandOptions {
 	onGoalCommitted?: () => void;
 	/** Hands the host the release of the hold a returned first-turn prompt takes on goal continuation. */
 	onFirstTurnReserved?: (release: () => void) => void;
+	/**
+	 * `/guided-goal` only: hands the host a function that removes the goal tool this setup turned on, for the host to
+	 * call when the kickoff prompt is not admitted. Not called when the tool was already on; the function keeps the tool
+	 * when a goal uses it by then.
+	 */
+	onGoalToolAdded?: (takeBack: () => Promise<void>) => void;
 }
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };

@@ -2446,6 +2446,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
 			let goalCommandPrompt = false;
+			let takeBackGoalTool: (() => Promise<void>) | undefined;
+			let promptAdmitted = false;
 			try {
 				// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 				if (text.trim() || images?.length) agentMesh()?.noteUserInput();
@@ -2521,7 +2523,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							},
 							startGuidedGoal: initial => {
 								goalCommandPrompt = true;
-								return goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined });
+								return goalController.startGuided(initial, {
+									queued: command.streamingBehavior !== undefined,
+									onGoalToolAdded: takeBack => {
+										takeBackGoalTool = takeBack;
+									},
+								});
 							},
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
@@ -2576,7 +2583,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								...(releaseGoalFirstTurn ? { expandPromptTemplates: false } : {}),
 								...(goalCommandPrompt ? { isCurrent: () => inputGate.isCurrent(command) } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-								onPromptAdmitted,
+								onPromptAdmitted: () => {
+									promptAdmitted = true;
+									onPromptAdmitted();
+								},
 								onPromptReachedAgent,
 								onRunClaim,
 								// A queued prompt the host takes back is no longer the loop prompt.
@@ -2592,6 +2602,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return "admitted";
 			} finally {
 				releaseGoalFirstTurn?.();
+				if (!promptAdmitted) await takeBackGoalTool?.();
 			}
 		});
 	// Abort controllers for builtin commands whose work outlives the prompt

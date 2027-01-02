@@ -668,8 +668,9 @@ export interface PromptOptions {
 	throwOnDrop?: boolean;
 	/**
 	 * False once the caller no longer wants the prompt sent, as when its host aborted after the prompt arrived.
-	 * Checked after the waits before admission (a plugin reload, startup-deferred extensions); a prompt that fails it
-	 * is dropped as a prompt that an abort overtakes is.
+	 * Checked after the waits before admission (a plugin reload, startup-deferred extensions), and again when a prompt
+	 * sent behind a running turn is queued or published as an aside; a prompt that fails it is dropped as a prompt that
+	 * an abort overtakes is.
 	 */
 	isCurrent?: () => boolean;
 	/** Image attachments. */

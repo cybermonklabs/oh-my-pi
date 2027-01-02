@@ -321,6 +321,7 @@ export class RpcGoalController {
 			case "resume":
 				if (!paused) throw new Error("No paused goal to resume.");
 				await this.#resume(scope);
+				this.#assertInScope(scope);
 				return { message: "Goal mode resumed." };
 			case "drop":
 				if (!current) throw new Error("No goal to drop.");
@@ -366,6 +367,7 @@ export class RpcGoalController {
 				await this.#takeBackGoalTool(true);
 				throw error;
 			}
+			options?.onGoalToolAdded?.(() => this.#takeBackGoalTool(true));
 		}
 		return renderGuidedGoalInterview(initial);
 	}
@@ -630,7 +632,10 @@ export class RpcGoalController {
 		if (this.#aborted(scope)) return;
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {
-			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+			await this.#session.sendGoalModeContext({
+				deliverAs: "steer",
+				isCurrent: () => !this.#transcriptChanged(scope) && !this.#aborted(scope),
+			});
 			return;
 		}
 		if (options?.scheduleContinuation !== false) this.#scheduleContinuation();

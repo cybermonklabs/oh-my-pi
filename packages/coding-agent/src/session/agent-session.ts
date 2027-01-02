@@ -16367,6 +16367,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				inputAdmission: admission,
 				inputEffects,
 				turnEnd: this.#runningSubmissionTurnEnd(),
+				isCurrent: options?.isCurrent,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -16459,6 +16460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				isCurrent: options?.isCurrent,
 				turnEnd: this.#runningSubmissionTurnEnd(),
 			});
 			if (admission?.withdrawn) return false;
@@ -18452,6 +18454,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * reached on its way is not queued, even once the dispose has ended, and goes back as on abort().
 			 */
 			turnEnd?: AbortSignal;
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		// On its way from here until it is queued or gives up: a move that requires an idle session refuses meanwhile,
@@ -18526,7 +18529,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) ||
-			options?.turnEnd?.aborted
+			options?.turnEnd?.aborted ||
+			options?.isCurrent?.() === false
 		) {
 			options?.inputAdmission?.finish();
 			return false;
@@ -18570,6 +18574,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
+			if (options?.isCurrent?.() === false) {
+				options?.inputAdmission?.finish();
+				return false;
+			}
 			options?.inputAdmission?.finish(true);
 			if (options?.inputEffects) this.#ownTaggedInputEffects(userMessage, options.inputEffects);
 			this.#irc.queueAside(records);
@@ -19184,6 +19192,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnRequested?: boolean;
 			onDropped?: () => void;
 			inputAdmission?: QueuedInputAdmission;
+			isCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -19217,7 +19226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			prepared = wake?.messages;
 			if (wake) giveBackPreparation = this.#holdUntilSent(wake.messages, wake.rollback);
-			if (inputAdmission?.withdrawn) return false;
+			if (inputAdmission?.withdrawn || options?.isCurrent?.() === false) return false;
 			// A transition stopped the preparation, or began during it.
 			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
@@ -19463,7 +19472,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 			/**
 			 * False once the sender no longer wants the message delivered, as when its host aborted after the send.
-			 * Checked after the waits before the message is queued or recorded; a message that fails it is not delivered.
+			 * Checked after the waits before the message is queued or recorded, again when an aside is queued, and when a
+			 * turn the message starts has been prepared; a message that fails it is not delivered. A message that a session
+			 * transition holds, or that waits for the client's next turn, is not checked again when it is delivered.
 			 */
 			isCurrent?: () => boolean;
 		},
@@ -19671,7 +19682,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
-				if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+				if (
+					(await this.#sessionGenerationChanged(sessionGeneration)) ||
+					inputAdmission?.withdrawn ||
+					options.isCurrent?.() === false
+				) {
+					return false;
+				}
 				inputAdmission?.finish();
 				// The record lands below, where the run check can see it: this send no longer holds the run open.
 				admission?.settle();
@@ -19706,13 +19723,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 					onDropped: options.onDropped,
 					inputAdmission,
+					isCurrent: options.isCurrent,
 				});
 				return outcome.sessionClaimed;
 			}
 		}
 
 		if (options?.deliverAs === "aside") {
-			if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+			if (
+				(await this.#sessionGenerationChanged(sessionGeneration)) ||
+				inputAdmission?.withdrawn ||
+				options.isCurrent?.() === false
+			) {
+				return false;
+			}
 			inputAdmission?.finish();
 			if (this.#resetWindowDepth > 0) {
 				this.#dispatchInResetWindow(normalizedAppMessage, options, sessionGeneration);
@@ -19768,6 +19792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				turnRequested,
 				onDropped: options.onDropped,
 				inputAdmission,
+				isCurrent: options.isCurrent,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -19780,6 +19805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 				onDropped: options.onDropped,
 				inputAdmission,
+				isCurrent: options.isCurrent,
 			});
 			return outcome.sessionClaimed;
 		}

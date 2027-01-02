@@ -229,6 +229,13 @@ async function submitUserInput(
 		}
 		let releaseGoalFirstTurn: (() => void) | undefined;
 		using _firstTurnReservation = { [Symbol.dispose]: () => releaseGoalFirstTurn?.() };
+		let takeBackGoalTool: (() => Promise<void>) | undefined;
+		let kickoffAdmitted = false;
+		await using _goalToolAddition = {
+			[Symbol.asyncDispose]: async () => {
+				if (!kickoffAdmitted) await takeBackGoalTool?.();
+			},
+		};
 		const printed: string[] = [];
 		const result = await builtin.handle(parsed, {
 			session,
@@ -247,7 +254,14 @@ async function submitUserInput(
 						})
 				: undefined,
 			startGuidedGoal: startGuidedGoal
-				? (initial, goalOptions) => startGuidedGoal(initial, { ...goalOptions, ...goalInput })
+				? (initial, goalOptions) =>
+						startGuidedGoal(initial, {
+							...goalOptions,
+							...goalInput,
+							onGoalToolAdded: takeBack => {
+								takeBackGoalTool = takeBack;
+							},
+						})
 				: undefined,
 			// The caller's origin overrides the typed-input host's origin.
 			origin: route.origin,
@@ -283,6 +297,13 @@ async function submitUserInput(
 						: {}),
 					...(releaseGoalFirstTurn
 						? { expandPromptTemplates: false, onPromptAdmitted: releaseGoalFirstTurn }
+						: {}),
+					...(takeBackGoalTool
+						? {
+								onPromptAdmitted: () => {
+									kickoffAdmitted = true;
+								},
+							}
 						: {}),
 				}),
 			);

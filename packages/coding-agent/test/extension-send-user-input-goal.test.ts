@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { RpcGoalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { useSessionHarness } from "./helpers/agent-session-9";
+import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const TAG = "bridge-input";
 const h = useSessionHarness();
@@ -23,6 +23,35 @@ function userInputs(messages: readonly AgentMessage[]): { text: string; tag?: st
 					: content.map(part => (part.type === "text" ? part.text : "")).join(""),
 			tag,
 		}));
+}
+
+function goalContextsNaming(messages: readonly AgentMessage[], text: string, after = -1): string[] {
+	return messages.flatMap((message, index) =>
+		index > after &&
+		message.role === "custom" &&
+		message.customType === "goal-mode-context" &&
+		JSON.stringify(message.content).includes(text)
+			? [message.customType]
+			: [],
+	);
+}
+
+function customTypes(messages: readonly AgentMessage[]): string[] {
+	return messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+}
+
+function turnsFalseAfterFirstCheck(): () => boolean {
+	let current = true;
+	let checked = false;
+	return () => {
+		if (!checked) {
+			checked = true;
+			queueMicrotask(() => {
+				current = false;
+			});
+		}
+		return current;
+	};
 }
 
 function nextMacrotask(): Promise<void> {
@@ -67,9 +96,11 @@ async function start(options: { holdInput?: boolean } = {}) {
 	}, sessionManager);
 	let stall: PromiseWithResolvers<void> | undefined;
 	let stalled = Promise.withResolvers<void>();
+	const goalTool = stubTool("goal");
 	const created = h.create({
 		sessionManager,
 		extensionRunner,
+		toolRegistry: new Map([[goalTool.name, goalTool]]),
 		streamFn: async (model, context, streamOptions) => {
 			const gate = stall;
 			if (gate) {
@@ -90,7 +121,8 @@ async function start(options: { holdInput?: boolean } = {}) {
 		controller,
 		mock: created.mock,
 		probeRuns,
-		send: (text: string): Promise<SendUserInputResult> => sendSessionUserInput(session, text, { tag: TAG }, host),
+		send: (text: string, deliverAs?: "steer" | "aside"): Promise<SendUserInputResult> =>
+			sendSessionUserInput(session, text, { tag: TAG, deliverAs }, host),
 		async stallTurn(text: string): Promise<() => Promise<void>> {
 			const gate = Promise.withResolvers<void>();
 			stall = gate;
@@ -416,6 +448,45 @@ describe("pi.sendUserInput with /goal in a host with a goal controller", () => {
 		expect(customTypes).not.toContain("goal-budget-limit");
 	});
 
+	it("sends no goal context for a new goal when the host aborts while extensions load before it is sent", async () => {
+		const { session, send, stallTurn, hostAbort, holdExtensionLoad } = await start();
+		const finishTurn = await stallTurn("first, stalls");
+		const load = holdExtensionLoad();
+		const sending = send("/goal sort the colors");
+		await load.held;
+		const aborting = hostAbort();
+		load.release();
+		await finishTurn();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
+		expect(goalContextsNaming(session.messages, "sort the colors")).toEqual([]);
+	});
+
+	it("answers that /goal resume was aborted and sends no goal context when the host aborts while extensions load before it is sent", async () => {
+		const { session, send, stallTurn, hostAbort, holdExtensionLoad } = await start();
+		expect(await send("/goal sort the colors")).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect((await send("/goal pause")).handled).toBe("command");
+		const finishTurn = await stallTurn("second, stalls");
+		const load = holdExtensionLoad();
+		const sending = send("/goal resume");
+		await load.held;
+		const aborting = hostAbort();
+		load.release();
+		await finishTurn();
+		await aborting;
+		expect(await sending).toEqual({ handled: "command", output: "The goal command was aborted." });
+		await session.waitForIdle();
+		expect(session.getGoalModeState()?.goal.status).toBe("paused");
+		const stalledPrompt = session.messages.findIndex(
+			message => message.role === "user" && userInputs([message])[0]?.text === "second, stalls",
+		);
+		expect(stalledPrompt).toBeGreaterThan(0);
+		expect(goalContextsNaming(session.messages, "sort the colors", stalledPrompt)).toEqual([]);
+	});
+
 	it("answers that goal mode is unavailable in a host without a goal controller", async () => {
 		const { session, mock } = await start();
 		const result = await sendSessionUserInput(
@@ -457,8 +528,10 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
 	});
 
-	it("sends no kickoff when the host aborts while a plugin reload holds it", async () => {
+	it("sends no kickoff and gives back the goal tool when the host aborts while a plugin reload holds it", async () => {
 		const { session, mock, send, hostAbort, holdReload, nextPrompt } = await start();
+		const toolsBefore = session.getEnabledToolNames();
+		expect(toolsBefore).not.toContain("goal");
 		const reload = holdReload();
 		await reload.held;
 		const prompted = nextPrompt();
@@ -470,5 +543,79 @@ describe("pi.sendUserInput with /guided-goal in a host with a goal controller", 
 		await session.waitForIdle();
 		expect(userInputs(session.messages)).toEqual([]);
 		expect(mock.calls).toHaveLength(0);
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+	});
+
+	it("keeps a goal tool that was on before when the host aborts while a plugin reload holds the kickoff", async () => {
+		const { session, send, hostAbort, holdReload, nextPrompt } = await start();
+		await session.setActiveToolsByName([...session.getEnabledToolNames(), "goal"], { modeSwitch: true });
+		const toolsBefore = session.getEnabledToolNames();
+		expect(toolsBefore).toContain("goal");
+		const reload = holdReload();
+		await reload.held;
+		const prompted = nextPrompt();
+		const sending = send("/guided-goal tighten the tests");
+		await prompted;
+		await hostAbort();
+		await reload.release();
+		expect(await sending).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([]);
+		expect(session.getEnabledToolNames()).toEqual(toolsBefore);
+	});
+
+	it("publishes no aside kickoff when the host aborts after the kickoff's last queue wait", async () => {
+		const { session, send, stallTurn, hostAbort } = await start();
+		const finishTurn = await stallTurn("first, stalls");
+		const aborted = Promise.withResolvers<{ done: Promise<void> }>();
+		let armed = false;
+		Object.defineProperty(session, "activeVoiceCall", {
+			configurable: true,
+			get: () => {
+				if (armed) {
+					armed = false;
+					aborted.resolve({ done: hostAbort() });
+				}
+				return undefined;
+			},
+		});
+		const prompt = session.prompt.bind(session);
+		session.prompt = (text, promptOptions) => {
+			session.prompt = prompt;
+			armed = true;
+			return prompt(text, promptOptions);
+		};
+		const sending = send("/guided-goal tighten the tests", "aside");
+		const { done } = await aborted.promise;
+		await finishTurn();
+		await done;
+		expect(await sending).toEqual({ handled: "prompt" });
+		await session.waitForIdle();
+		expect(userInputs(session.messages)).toEqual([{ text: "first, stalls", tag: undefined }]);
+	});
+});
+
+describe("sendCustomMessage with isCurrent", () => {
+	it("queues no aside whose sender stops wanting it after the first check", async () => {
+		const { session, stallTurn } = await start();
+		const finishTurn = await stallTurn("first, stalls");
+		await session.sendCustomMessage(
+			{ customType: "probe-aside", content: "probe", display: false, attribution: "agent" },
+			{ deliverAs: "aside", isCurrent: turnsFalseAfterFirstCheck() },
+		);
+		await finishTurn();
+		await session.waitForIdle();
+		expect(customTypes(session.messages)).not.toContain("probe-aside");
+	});
+
+	it("starts no turn for a message whose sender stops wanting it while the turn is prepared", async () => {
+		const { session, mock } = await start();
+		await session.sendCustomMessage(
+			{ customType: "probe-turn", content: "probe", display: false, attribution: "agent" },
+			{ triggerTurn: true, isCurrent: turnsFalseAfterFirstCheck() },
+		);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		expect(customTypes(session.messages)).not.toContain("probe-turn");
 	});
 });

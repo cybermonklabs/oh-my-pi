@@ -739,8 +739,7 @@ describe("RPC goal command", () => {
 		expect(await taggedUserInputs(rpc)).toEqual([{ text: "/goaltest-vibe", tag: "goaltest-input" }]);
 	}, 30_000);
 
-	test("a typed /goal sends no objective when the host aborts while a plugin reload holds it", async () => {
-		const rpc = await start({ continuation: false, script: "idle" });
+	async function abortWhileReloadHolds(rpc: RpcClient, text: string): Promise<string> {
 		using prompts = watchPromptResults(rpc);
 		const reloadHeld = Promise.withResolvers<void>();
 		const promptWaits = Promise.withResolvers<void>();
@@ -752,17 +751,31 @@ describe("RPC goal command", () => {
 		try {
 			await rpc.promptAndWait("/goaltest-hold-reload");
 			await withTimeout(reloadHeld.promise, 10_000, "The reload never held new input");
-			const sending = rpc.prompt("/goal sort the colors");
-			await withTimeout(promptWaits.promise, 10_000, "The objective never waited for the reload");
+			const sending = rpc.prompt(text);
+			await withTimeout(promptWaits.promise, 10_000, "The prompt never waited for the reload");
 			await rpc.abort();
 			await Bun.write(path.join(directory!, "goaltest-release-reload"), "");
 			const sent = await withTimeout(sending, 10_000, "The prompt frame was never answered");
-			expect(await prompts.statusOf(sent)).not.toBe("completed");
+			return await prompts.statusOf(sent);
 		} finally {
 			unsubscribe();
 		}
+	}
+
+	test("a typed /goal sends no objective when the host aborts while a plugin reload holds it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		expect(await abortWhileReloadHolds(rpc, "/goal sort the colors")).not.toBe("completed");
 		expect(await taggedUserInputs(rpc)).toEqual([]);
 		expect((await rpc.getMessages()).filter(message => message.role === "assistant")).toEqual([]);
+	}, 30_000);
+
+	test("a typed /guided-goal sends no kickoff and gives back the goal tool when the host aborts while a plugin reload holds it", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const toolsBefore = toolsOf(await rpc.getState());
+		expect(toolsBefore).not.toContain("goal");
+		expect(await abortWhileReloadHolds(rpc, "/guided-goal tighten the tests")).not.toBe("completed");
+		expect(await taggedUserInputs(rpc)).toEqual([]);
+		expect(toolsOf(await rpc.getState())).toEqual(toolsBefore);
 	}, 30_000);
 
 	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
